@@ -174,3 +174,21 @@ del sistema con el nombre `colab-tunnel-<sesion>-<puerto>`.
 | 4.05 bpw | 131K | 71.8 tok/s | 819 / 2164 tok/s |
 
 Consumo medido: **10.05 CU/hora**. Carga en frío: 10–20 min según el quant.
+
+## Coste de referencia: G4 frente a H100
+
+Otra razón para usar la G4 es económica: **tiene más VRAM que una H100 y sale
+más barata** por hora. Cifras orientativas (precios aproximados, pueden variar
+según plan, región y proveedor; Colab factura en Compute Units, de ahí el
+consumo de 10.05 CU/hora medido arriba):
+
+| GPU | VRAM | Precio aprox. / hora |
+|---|---:|---:|
+| NVIDIA H100 | 80 GB | **~$2.50** |
+| Colab G4 (RTX PRO 6000 Blackwell) | **96 GB** | **~$2.00** |
+
+Para un MoE de 321B parámetros como GLM-5.3-Flash, esos 16 GB extra de VRAM
+permiten mantener más expertos residentes y mandar menos a RAM por PCIe; junto
+con el menor precio, la G4 es la opción natural de este launcher. Recuerda que
+el precio real depende del plan de Colab y de que la sesión siga viva: por eso
+importan el watchdog y el comando `stop` para cortar la facturación.
