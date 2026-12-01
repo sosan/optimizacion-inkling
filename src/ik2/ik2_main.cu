@@ -410,6 +410,9 @@ inline bool dual() { return g_ep || g_tp; }
 std::vector<uint8_t> g_ep_own;
 inline int ep_owner(int l, int e) { return g_ep_own[(size_t) l * g_pop_E_ep + e]; }
 bool g_flash = true;   // IK2_FLASH=0: the prefill's attention (FP16 KV) through the logits in memory and cuBLAS, not fused
+// IK2_FA_PREFILL: gfx12 prompt attention in one WMMA launch with the relative bias in the kernel (gfx12 default).
+// 0: the relative-bias GEMM + attn_flash in 512-row blocks; 2: both on the same inputs, compared (instrument).
+int g_fa_prefill = 1;
 int g_n_sm = 0;
 bool g_group = true;   // IK2_GROUP=0: 2 .. 8 tokens' experts a slot at a time, their attention a head at a time
 bool g_group_exp = true, g_group_attn = true;   // (IK2_GROUP=1: the experts grouped only, 2: the attention only)
@@ -2567,6 +2570,31 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                                   c.d_rel, Ly.rel_proj, extent, window, sink_p + (size_t) ts * c.H, g_s);
             }
         };
+        // gfx12 (IK2_FA_PREFILL): the chunk's attention in one WMMA launch, the bias made in the kernel.
+        // The ring must hold every key of a 128-query block (pos % kv_cap is one subtraction there).
+        const bool fa_new = g_fa_prefill && g_flash && c.D == 128 && c.d_rel == 16 && k::attn_prefill_ok() &&
+                            (attn_kv_cap == 0 || attn_kv_cap >= std::min(T, 128) + c.window - 1);
+        std::vector<float> fa_saved;
+        auto run_fa_prefill = [&] {
+            if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
+            const int k_lo = Ly.sliding ? std::max(0, pos0 + T - 128 - c.window + 1) : 0;
+            const int ns = k::attn_prefill_splits(T, c.H, pos0 + T - k_lo, g_n_sm);
+            if (g_kv_fp8)
+                k::attn_prefill_fp8(W.x16, HD, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, T, pos0, qk_scale * k_inv,
+                                    v_inv, r_p, HR, c.d_rel, Ly.rel_proj, extent, window, sink_p, W.o, HD, W.lg,
+                                    W.lg_cap, ns, g_s);
+            else
+                k::attn_prefill_f16(W.x16, HD, Ly.kc, Ly.vc, attn_kv_cap, c.H, c.KV, c.D, T, pos0, qk_scale, r_p, HR,
+                                    c.d_rel, Ly.rel_proj, extent, window, sink_p, W.o, HD, W.lg, W.lg_cap, ns, g_s);
+        };
+        if (fa_new && g_fa_prefill == 2) {
+            run_fa_prefill();
+            fa_saved.resize((size_t) T * HD);
+            CU(cudaMemcpyAsync(fa_saved.data(), W.o, fa_saved.size() * 4, cudaMemcpyDeviceToHost, g_s));
+        }
+        if (fa_new && g_fa_prefill != 2) {
+            run_fa_prefill();
+        } else
         if ((g_flash || Ly.page_table) && c.D == 128 && W.relb && extent <= W.relb_ext) {
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
             // IK2_FA_BIAS=1: the relative bias made inside the flash kernel from r and rel_proj (no [Tq * H][extent]
@@ -2719,6 +2747,22 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             }
         }
 #endif  // STRATA_USE_HIP
+        if (fa_new && g_fa_prefill == 2) {
+            std::vector<float> fa_old((size_t) T * HD);
+            CU(cudaMemcpyAsync(fa_old.data(), W.o, fa_old.size() * 4, cudaMemcpyDeviceToHost, g_s));
+            CU(cudaStreamSynchronize(g_s));
+            double mx = 0, md = 0, s2 = 0, d2 = 0;
+            for (size_t i = 0; i < fa_saved.size(); ++i) {
+                const double d = (double) fa_saved[i] - fa_old[i];
+                mx = std::max(mx, (double) std::fabs(fa_old[i]));
+                md = std::max(md, std::fabs(d));
+                s2 += (double) fa_old[i] * fa_old[i], d2 += d * d;
+            }
+            std::fprintf(stderr, "fa-check layer %d (%s) T %d pos0 %d: max|old| %.3g, max|new-old|/max|old| %.3e, rel L2 %.3e\n",
+                         l, Ly.sliding ? "sliding" : "full", T, pos0, mx, md / std::max(mx, 1e-30),
+                         std::sqrt(d2 / std::max(s2, 1e-300)));
+            CU(cudaMemcpyAsync(W.o, fa_saved.data(), fa_saved.size() * 4, cudaMemcpyHostToDevice, g_s));
+        }
     }
     g_pf.lap(g_pf.core);
     k::gate_mul_f16(W.o, gate_p, (size_t) T * HD, W.x16, g_dense_q8 && T == 1, g_s);
@@ -6144,6 +6188,7 @@ int main(int argc, char** argv) {
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
 #endif  // STRATA_USE_HIP
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
+    if (getenv("IK2_FA_PREFILL")) g_fa_prefill = std::atoi(getenv("IK2_FA_PREFILL"));
     g_mv = !getenv("IK2_MV") || std::atoi(getenv("IK2_MV"));
     g_group = !getenv("IK2_GROUP") || std::atoi(getenv("IK2_GROUP"));
     if (getenv("IK2_GROUP")) {
