@@ -2537,6 +2537,12 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s, Ly.page_table);
         }
     } else {
+        // gfx12 (IK2_FA_PREFILL): the chunk's attention in one WMMA launch, the bias made in the kernel.
+        // The ring must hold every key of a 128-query block (pos % kv_cap is one subtraction there).
+        const bool fa_new = g_fa_prefill && g_flash && c.D == 128 && c.d_rel == 16 && k::attn_prefill_ok() &&
+                            (attn_kv_cap == 0 || attn_kv_cap >= std::min(T, 128) + c.window - 1);
+        std::vector<float> fa_saved;
+        // A/B instrument: keep the new output while the old path runs underneath (g_fa_prefill == 2).
 #if defined(STRATA_USE_HIP)
         // IK2_HBPF bit 2: one flash pass over the cache (attn_old: the GEMMs + softmax rows below, as before); with bit 8
         // over a turbo6 cache too: its keys decoded once into W.kv_k16 / kv_v16, the pass state in W.lg
@@ -2572,9 +2578,6 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
         };
         // gfx12 (IK2_FA_PREFILL): the chunk's attention in one WMMA launch, the bias made in the kernel.
         // The ring must hold every key of a 128-query block (pos % kv_cap is one subtraction there).
-        const bool fa_new = g_fa_prefill && g_flash && c.D == 128 && c.d_rel == 16 && k::attn_prefill_ok() &&
-                            (attn_kv_cap == 0 || attn_kv_cap >= std::min(T, 128) + c.window - 1);
-        std::vector<float> fa_saved;
         auto run_fa_prefill = [&] {
             if (!g_n_sm) CU(cudaDeviceGetAttribute(&g_n_sm, cudaDevAttrMultiProcessorCount, Ly.dev));
             const int k_lo = Ly.sliding ? std::max(0, pos0 + T - 128 - c.window + 1) : 0;
