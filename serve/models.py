@@ -39,7 +39,7 @@ DELETE_FILE = ".inkling-custom-engine-delete.json"           # ... and to the ne
 CONTEXTS = [8192, 32768, 65536, 131072]       # the setup's choices (a config's own size is offered too)
 DS4_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # ... for DeepSeek (inkling_custom_engine.py's DS4_CONTEXTS)
 MM3_CONTEXTS = DS4_CONTEXTS                                       # ... and MiniMax (inkling_custom_engine.py's MM3_CONTEXTS)
-QWEN_CONTEXTS = [32768, 65536, 131072, 262144]                    # ... and CYBER-FROST (inkling_custom_engine.py's QWEN_CONTEXTS)
+QWEN_CONTEXTS = [32768, 65536, 131072, 262144]                    # ... and CYBER-FROST / Qwen4-35B-A3B (inkling_custom_engine.py's QWEN_CONTEXTS)
 HY4_CONTEXTS = [4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]          # ... and Hy4-Flash (inkling_custom_engine.py's HY4_CONTEXTS)
 CONTEXT_MIN = 4096          # the dashboard's Context size: the smallest it offers ...
 CONTEXT_FALLBACK_MAX = 262144   # ... and the largest when the model file does not say what it was trained for
@@ -128,7 +128,7 @@ def _float(v, default=None):
 
 
 def family(cfg: dict) -> str:
-    """"minimax", "deepseek", "qwen", "hy4" or "glm" (inkling_custom_engine_quants.family_of, as inkling_custom_engine.py and the server read it)."""
+    """"minimax", "deepseek", "qwen", "qwen4", "hy4" or "glm" (inkling_custom_engine_quants.family_of, as inkling_custom_engine.py and the server read it)."""
     return inkling_custom_engine_quants.family_of(cfg)
 
 
@@ -372,7 +372,7 @@ def _choices(cfg: dict) -> dict:
     if family(cfg) == "hy4":                           # (images: the pack's mmproj file)
         return {"draft": (["mtp"] if hy4_has_mtp(cfg) else []) + (["dfly2"] if hy4_has_dfly2(cfg) else []) + ["none"],
                 "images": hy4_has_vision(cfg)}
-    if family(cfg) == "qwen":                          # (images: the setup's inkling-custom-engine-vision entry, on or kept off)
+    if family(cfg) in ("qwen", "qwen4"):                # (images: the setup's inkling-custom-engine-vision entry, on or kept off)
         return {"draft": ["mtp", "none"] if qwen_mtp(cfg) is not None else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off"))}
     if G53.config_is_glm_dsa(cfg):
@@ -412,7 +412,7 @@ def settings_of(cfg: dict) -> dict:
                    prefill_chunk=_int(flag(args, "--chunk")), cpu_threads=_int(flag(args, "--cpu-threads")),
                    kv=flag(args, "--kv", "auto"))     # (the latent cache's rows: auto, the engine's default)
         return out
-    if family(cfg) == "qwen":
+    if family(cfg) in ("qwen", "qwen4"):
         ec, pf = flag(args, "--expert-cache", "auto"), flag(args, "--prefill", "auto")
         ram = inkling_custom_engine_names.lookup(env, "INKLING-CUSTOM-ENGINE_EXPERT_RAM_GB")
         out.update(images=bool(cfg.get("vision")), reserve_mib=_int(flag(args, "--vram-reserve-mib")),
@@ -504,7 +504,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         raise ValueError("the settings must be a JSON object")
     fam = family(cfg)
     ds4 = fam == "deepseek"
-    known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "hy4": HY4_KEYS}.get(fam, GLM_KEYS)
+    known = {"minimax": MM3_KEYS, "deepseek": DS4_KEYS, "qwen": QWEN_KEYS, "qwen4": QWEN_KEYS, "hy4": HY4_KEYS}.get(fam, GLM_KEYS)
     known += ("ablate",)
     if fam == "hy4":
         not_yet = sorted(k for k in set(settings) & set(HY4_NOT_YET)
@@ -563,7 +563,7 @@ def apply(cfg: dict, settings: dict) -> dict:
         out.pop("env", None)
 
     reserve = _num(s, "reserve_mib", 0, 65536, "VRAM kept free") if fam not in ("minimax", "hy4") else None
-    if fam == "qwen":
+    if fam in ("qwen", "qwen4"):
         if s.get("draft") not in can["draft"]:
             raise ValueError("Drafting: this pack has no MTP drafter (the setup builds it)" if s.get("draft") == "mtp"
                              else "Drafting: MTP or none")
@@ -902,7 +902,7 @@ def describe(path: Path, running: str | None) -> dict:
             "size": folder_size(pack), "ok": why is None, "missing": why,
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
             # (Hy4-Flash: only the contexts that fit this config's cards - hy4_contexts; the slider ends at the largest)
-            "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS,
+            "contexts": {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS, "qwen": QWEN_CONTEXTS, "qwen4": QWEN_CONTEXTS,
                          "hy4": hy4_fits}.get(family(cfg), CONTEXTS),
             # (the Engine settings' Context size slider: the same range as Settings > Model's for this model)
             "context_range": rng}
@@ -1367,7 +1367,7 @@ TURBO_ENV = {"glm": {"INKLING-CUSTOM-ENGINE_GLM_MISS_SKIP_W": "0.16", "INKLING-C
 TURBO_ENV_G53 = {"INKLING-CUSTOM-ENGINE_GLM_ROUTE_AFFINITY": "0.2"}
 # the drafter that goes fastest where the pack has it: DSpark (DeepSeek, MiniMax), MTP (Qwen).  GLM keeps the drafter the
 # setup measured for this PC (MTP or DFlash2: which is faster depends on the GPUs).
-TURBO_DRAFT = {"deepseek": "dspark", "minimax": "dspark", "qwen": "mtp"}
+TURBO_DRAFT = {"deepseek": "dspark", "minimax": "dspark", "qwen": "mtp", "qwen4": "mtp"}
 # DSpark's draft confidence floor (default 0.7), lowered so that longer windows are verified
 TURBO_DSPARK_CONF = 0.3
 TURBO_DSPARK_FAMILIES = ("deepseek", "minimax")

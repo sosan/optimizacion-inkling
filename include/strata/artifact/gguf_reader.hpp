@@ -500,6 +500,15 @@ struct Qwen4ExpGuard {
     uint32_t block_count = 48, hidden = 2560, experts = 0, experts_used = 0, head_count = 24,
              head_count_kv = 2;   // 0 = presence-only: pruned variants (the Qwen Coder) legitimately ship
                                   // fewer experts than the canonical 512; the graph reads the true value
+    // Named profiles of the qwen4exp family, so a caller checks the model it actually serves instead of
+    // one hardcoded shape.  block_count counts the MTP block in (check_architecture allows want + nextn).
+    static Qwen4ExpGuard qwen3_8_flash_next() { return {}; }   // the default: 48 blocks, embd 2560, 24/2 heads
+    static Qwen4ExpGuard qwen4_35b_a3b() {                     // Qwen4-35B-A3B: 40 layers + 1 MTP block
+        Qwen4ExpGuard g;
+        g.block_count = 41; g.hidden = 2048; g.experts = 256; g.experts_used = 8;
+        g.head_count = 16; g.head_count_kv = 2;                // head dim 256 (attention.key_length)
+        return g;
+    }
 };
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {

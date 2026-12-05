@@ -16,12 +16,14 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-FAMILIES = ("glm", "deepseek", "minimax", "qwen", "hy4")
-# ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `inkling-custom-engine` engine's own Qwen path)
+FAMILIES = ("glm", "deepseek", "minimax", "qwen", "qwen4", "hy4")
+# ("qwen": CYBER-FROST-3.8-PS, the Qwen3.8-Flash-Next fine-tune - qwen4exp, on the `inkling-custom-engine` engine's own Qwen path;
+#  "qwen4": Qwen4-35B-A3B - also qwen4exp, same engine path, its own dims: 41 blocks (40 + MTP), embd 2048, 16/2 heads of
+#  256, 256 experts 8 a token; see docs/QWEN4-35B-A3B.md)
 MODEL = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek-V4.1-Flash-1017", "minimax": "MiniMax-M3.1-Flash",
-         "qwen": "CYBER-FROST-3.8-PS", "hy4": "Hy4-Flash"}   # ("hy4": Tencent's Hy4-flash, on inkling-custom-engine-hy4)
+         "qwen": "CYBER-FROST-3.8-PS", "qwen4": "Qwen4-35B-A3B", "hy4": "Hy4-Flash"}   # ("hy4": Tencent's Hy4-flash, on inkling-custom-engine-hy4)
 SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": "DeepSeek V4.1", "minimax": "MiniMax M3.1",
-         "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "hy4": "Hy4-Flash"}   # the model's name on screen (the chat header: serve/web/lib.js's
+         "qwen": "Qwen-3.8-Flash-Next (CYBER-FROST)", "qwen4": "Qwen4-35B-A3B", "hy4": "Hy4-Flash"}   # the model's name on screen (the chat header: serve/web/lib.js's
                                                          # modelName(id, true), "Qwen-3.8-Flash-Next"); its ids stay
 SEP = " · "
 
@@ -41,6 +43,9 @@ MODEL_DEFAULTS = {
     # CYBER-FROST-3.8-PS: Blackfrost-AI/CYBER-FROST-3.8-BF16 generation_config.json and card - temperature 1.0, top_p
     # 0.95, top_k 20; thinking on, its template's default effort xhigh
     "qwen": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "xhigh"),
+    # Qwen4-35B-A3B: Qwen/Qwen4-35B-A3B generation_config.json - temperature 1.0, top_p 0.95, top_k 20 (the GGUF's
+    # general.sampling agrees); its card names no default reasoning effort, so "auto" (the template's own)
+    "qwen4": ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "auto"),
     # Hy4-flash: tencent/Hy4-flash generation_config.json and card ("Recommended sampling parameters") - temperature
     # 0.9, top_p 1.0, no top-k (its -1); reasoning_effort high its template's default (no_think: direct answers)
     "hy4": ({"temperature": 0.9, "top_p": 1.0}, "high"),
@@ -203,6 +208,12 @@ OTHERS = {("deepseek", "gguf-q8"): "UD-Q8_K_XL", ("deepseek", "gguf-q4"): "UD-Q4
           ("deepseek", "abliterated-256g"): "orcarouter Abliterated Mix-256G",
           ("minimax", "exl3"): "EXL3 3.5 bpw", ("qwen", "q5_k_m"): "Q5_K_M",
           ("qwen", "ud-iq2_xs"): "unsloth UD-IQ2_XS",   # (the base model in unsloth's GGUF: inkling-custom-engine.QWEN_UD)
+          # Qwen4-35B-A3B (unsloth/Qwen4-35B-A3B-GGUF, two shards each; the second shard 11.5 GB is shared by every
+          # quant): UD-IQ2_XS 24.5 GB fits a 24 GB card, UD-IQ3_S 29.8 GB and UD-Q4_K_S 34.2 GB a 32 GB one,
+          # UD-Q4_K_M 35.2 GB and up need more (docs/QWEN4-35B-A3B.md)
+          ("qwen4", "ud-iq2_xs"): "unsloth UD-IQ2_XS", ("qwen4", "ud-iq3_s"): "unsloth UD-IQ3_S",
+          ("qwen4", "ud-q4_k_s"): "unsloth UD-Q4_K_S", ("qwen4", "ud-q4_k_m"): "unsloth UD-Q4_K_M",
+          ("qwen4", "q8_0"): "Q8_0",
           ("hy4", "q4_k_m"): "Q4_K_M"}                  # (AngelSlim's Q4_K_M of Hy4-flash: inkling-custom-engine.HY4)
 # files of the base model rather than CYBER-FROST: the model's name on screen without "(CYBER-FROST)"
 SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next"}
@@ -210,6 +221,10 @@ SHOWN_KEY = {("qwen", "ud-iq2_xs"): "Qwen-3.8-Flash-Next"}
 QWEN_IDS = ("cyber-frost", "cyber-frost-3.8", "cyber-frost-3.8-ps", "cyber-frost-3.8-ps-q5_k_m", "cyber-frost-q5_k_m")
 # unsloth's UD-IQ2_XS of Qwen3.8-Flash-Next: the setup ids it is asked for by (the first: the Models page's)
 QWEN_UD_IDS = ("qwen-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2_xs", "qwen3.8-ud-iq2_xs", "qwen3.8-flash-next-ud-iq2-xs")
+# Qwen4-35B-A3B (unsloth's GGUFs) - the setup ids it is asked for by (the first: the Models page's); the default
+# quant is UD-IQ2_XS, the largest that fits a 24 GB card
+QWEN4_IDS = ("qwen4-35b-a3b", "qwen4-35b-a3b-ud-iq2_xs", "qwen4-35b-a3b-ud-iq3_s", "qwen4-35b-a3b-ud-q4_k_s",
+             "qwen4-35b-a3b-ud-q4_k_m", "qwen4-35b-a3b-q8_0", "qwen4")
 # Hy4-flash: AngelSlim's Q4_K_M GGUF (two shards) - the setup ids it is asked for by (the first: the Models page's).
 # "hy4-flash" and "hy4" alone are the model: its files are then asked (Inkling-custom-engine's quants and this one), or --hy4-quant
 HY4_IDS = ("hy4-flash-q4_k_m", "hy4-q4_k_m")
@@ -247,6 +262,8 @@ def config_stem(family: str, key: str | None) -> str | None:
     their run scripts point at them; a second DeepSeek quant beside the first: inkling-custom-engine.ds4_config_path's own name).  MiniMax's GGUFs, new with the scheme, are the first named by it."""
     if family == "qwen":
         return "inkling-custom-engine-qwen-ud-iq2_xs" if key == "ud-iq2_xs" else "inkling-custom-engine-cyber-frost"
+    if family == "qwen4":
+        return f"inkling-custom-engine-qwen4-35b-a3b-{key}" if key and key != "ud-iq2_xs" else "inkling-custom-engine-qwen4-35b-a3b"
     if family == "hy4" and key == "q4_k_m":            # (AngelSlim's Q4_K_M: the config's name since its first setup)
         return "inkling-custom-engine-hy4-flash"
     return f"inkling-custom-engine-{setup_id(family, key)}" if family in ("minimax", "hy4") and setup_id(family, key) else None
@@ -269,11 +286,14 @@ def resolve(name: str, glm_downloads=()) -> tuple | None:
         return "qwen", "q5_k_m"
     if low in QWEN_UD_IDS:
         return "qwen", "ud-iq2_xs"
+    if low in QWEN4_IDS:
+        quant = next((k for k in ("ud-iq2_xs", "ud-iq3_s", "ud-q4_k_s", "ud-q4_k_m", "q8_0") if low.endswith(k)), "ud-iq2_xs")
+        return "qwen4", quant
     if low in HY4_IDS:
         return "hy4", "q4_k_m"
     if low == "hy4":                                   # (the model by its short name: its files then asked)
         return "hy4", None
-    for f in ("deepseek", "minimax", "qwen", "hy4"):
+    for f in ("deepseek", "minimax", "qwen", "qwen4", "hy4"):
         if low == MODEL[f].lower():
             return f, None
     return None
@@ -294,6 +314,8 @@ def family_of(cfg: dict) -> str:
     if inst.get("family") == "minimax" or exe.startswith("inkling-custom-engine-mm3"):
         return "minimax"
     args = cfg.get("args") or []
+    if inst.get("family") == "qwen4":
+        return "qwen4"
     if inst.get("family") == "qwen" or "--ple-gguf" in args[:-1]:
         return "qwen"
     return "deepseek" if inst.get("family") == "deepseek" or "--pack" in args[:-1] or \
@@ -315,6 +337,8 @@ def config_key(cfg: dict) -> str | None:
         return inst.get("hy4_quant") or "inkling-custom-engine-xs"
     if fam == "qwen":   # (its keys are lower case: a hand-edited "UD-IQ2_XS" is the same files and the same name)
         return str(inst.get("qwen_quant") or "q5_k_m").lower()
+    if fam == "qwen4":
+        return str(inst.get("qwen4_quant") or "ud-iq2_xs").lower()
     if fam == "hy4":
         return str(inst.get("hy4_quant") or "q4_k_m").lower()
     return inst.get("quant")

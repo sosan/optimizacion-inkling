@@ -1,0 +1,75 @@
+# Qwen4-35B-A3B cuantizado (rama `pr/qwen4-35b-a3b`)
+
+Objetivo: arrancar **Qwen4-35B-A3B** (`Qwen/Qwen4-35B-A3B`, publicado 2026-12-03) con un GGUF cuantizado de forma
+eficiente en las GPUs de esta máquina (sm_89 24 GB, sm_120 32 GB), por el mismo path Qwen (`qwen4exp`) que
+CYBER-FROST-3.8.
+
+## Hechos del GGUF (leídos del header de `unsloth/Qwen4-35B-A3B-GGUF` UD-Q4_K_M)
+
+- `general.architecture = qwen4exp` (el único arch que el motor Qwen acepta).
+- `block_count = 41` (40 capas + 1 bloque MTP, `nextn_predict_layers = 1`), `context_length = 1048576`.
+- `embedding_length = 2048`, `attention.head_count = 16`, `head_count_kv = 2`, `key_length = value_length = 256`.
+- MoE: `expert_count = 256`, `expert_used_count = 8`, `expert_feed_forward_length = 512`,
+  `expert_shared_feed_forward_length = 512`.
+- Híbrido: `attention.recurrent_layers` (41 entradas) marca GDN (linear attention) cada 3 de 4; las de atención
+  completa llevan QSA. `ssm.*`: state 128, group 16, rank 32, inner 4096, conv 4.
+- PLE (n-gram) en la capa 2, MTP 1 capa, visión (mmproj aparte), vocab 248320,
+  `rope.dimension_sections = [11, 11, 10, 0]`, `rope.freq_base = 1e7`.
+- Sampling de la card (`generation_config.json`): temperature 1.0, top_p 0.95, top_k 20; eos `[248046, 248044]`.
+
+## Quants y VRAM (tamaños reales de Hugging Face)
+
+| Quant | Repo | Tamaño | sm_89 24 GB | sm_120 32 GB |
+|---|---|---|---|---|
+| UD-IQ2_XS | unsloth (2 shards, 12.95+11.52 GB) | 24.5 GB | **sí** (justo; expertos a RAM) | sí |
+| IQ2_XS | bartowski (1 archivo) | 23.6 GB | **sí** (justo) | sí |
+| UD-IQ3_S | unsloth (2 shards) | 29.8 GB | no | **sí** |
+| UD-Q4_K_S | unsloth (2 shards) | 34.2 GB | no | sí (justo) |
+| UD-Q4_K_M | unsloth (2 shards) | 35.2 GB | no | no (>32 GiB) |
+| Q8_0 | unsloth (2 shards) | 60.0 GB | no | no |
+
+El segundo shard de 11.5 GB es común a todos los UD de unsloth. Con 24 GB la carga útil queda en ~22.8 GiB, así
+que los expertos que no caben en VRAM van a RAM (`INKLING-CUSTOM-ENGINE_EXPERT_RAM_GB`, ver el config de ejemplo).
+Recomendación: **UD-IQ2_XS en sm_89**, **UD-IQ3_S en sm_120**.
+
+## Estado del motor (lo que bloquea arrancar hoy)
+
+El engine que sirve `qwen4exp` es el de `local/` (binario `maya`); la raíz del fork solo compila ik2 (`inkling2`,
+D=128) y no sirve qwen4exp. Ese engine está especializado a las dims de Qwen3.8-Flash-Next; los sitios con la
+geometría fija que hay que generalizar a las del GGUF (41/2048/16/2/256/8, head_dim 256, FF 512):
+
+- `local/include/strata/artifact/gguf_reader.hpp` — `Qwen4ExpGuard` con defaults 48/2560/24/2; llamado con defaults
+  en `local/src/artifact/gguf_reader.cpp:57`, `local/src/core/native_dense.cpp:93`, `local/src/core/native_head.cpp:30`.
+- `local/include/strata/core/layout.hpp` — `ModelGeometry` con `n_embd = 2560`, `n_layers = 48`, `n_ff = 640`,
+  ssm/qsa hardcodeados; en `local/src/program/generate.cpp:5424` se construye con defaults y solo la forma MoE se
+  lee del GGUF (`generate.cpp:5446`).
+- `local/include/strata/kernels/ngram.hpp` — `NG_N_EMBD = 2560`, `PLE_HEAD_DIM = 160`, `NGRAM_SIZE = 3`,
+  `HEADS_PER_NGRAM = 8`.
+- `local/include/strata/kernels/native_ple_postops.hpp` — "embd=2560, streams=4, history=9".
+- `local/include/strata/kernels/cpu/expert.hpp` — `H = 2560`, `FF = 640`; `cpu/native_expert.hpp` —
+  `kNativeActBytes`/`kNativeHBytes` medidos para 2560/640.
+- `local/include/strata/core/expert_source.hpp` — `H = 2560`, `FF = 640`, `BLOB` fijo.
+- `local/src/ik2/ik2_main.cu:5539` — offsets fijos de un buffer (2560) en la ruta de expertos.
+
+La ruta ik2 de la raíz lee sus dims del GGUF (`ik2_main.cu:6196+`, prefijo `inkling2.`) pero exige `D == 128`
+(`ik2_main.cu:6234`); Qwen4-35B-A3B tiene `key_length = 256`, así que ik2 no sirve para este modelo sin portar
+los kernels de atención a D=256.
+
+## Cambios de esta rama (lado repo)
+
+- `include/strata/artifact/gguf_reader.hpp`: perfiles nombrados en `Qwen4ExpGuard` —
+  `qwen3_8_flash_next()` (el default, sin cambio) y `qwen4_35b_a3b()` (41/2048/256/8/16/2; `block_count` incluye
+  el bloque MTP, el check ya lo permite vía `nextn_predict_layers`).
+- `tools/inkling_custom_engine_quants.py`: family nueva `"qwen4"` — modelo `Qwen4-35B-A3B`, defaults de sampling de
+  su card, quants `ud-iq2_xs` / `ud-iq3_s` / `ud-q4_k_s` / `ud-q4_k_m` / `q8_0`, ids `QWEN4_IDS`,
+  `resolve`/`family_of`/`config_key`/`config_stem`.
+- `serve/models.py`: `"qwen4"` tratado como `"qwen"` en keys, contextos, KV, MTP, draft turbo (mismo engine path).
+- `docs/config/qwen4-35b-a3b-ud-iq2_xs.json`: config de ejemplo (24 GB).
+
+## Pendiente (siguiente PR)
+
+1. Port del engine qwen4exp al fork (o build del de `local/`) con geometría leída del GGUF en los sitios de arriba.
+2. MTP drafter desde el bloque NextN (`tools/mtp_from_gguf.py`, como CYBER-FROST); visión opcional con el mmproj.
+3. Validación en CI (CUDA Linux/Windows sm_89/sm_120, HIP) y en la GPU del owner antes de release.
+
+Nada de esto se sube a GitHub sin permiso explícito.
