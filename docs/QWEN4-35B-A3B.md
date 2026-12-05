@@ -66,9 +66,20 @@ los kernels de atención a D=256.
 - `serve/models.py`: `"qwen4"` tratado como `"qwen"` en keys, contextos, KV, MTP, draft turbo (mismo engine path).
 - `docs/config/qwen4-35b-a3b-ud-iq2_xs.json`: config de ejemplo (24 GB).
 
-## Pendiente (siguiente PR)
+## Estado del port del engine (rama `pr/qwen4-35b-a3b`)
 
-1. Port del engine qwen4exp al fork (o build del de `local/`) con geometría leída del GGUF en los sitios de arriba.
+Slice 1 hecho: el set qwen4exp dormido de `include/strata/kernels/` ya está cableado al build principal —
+`src/ik2/ik2_qwen4.cuh` lo incluye todo y `src/ik2/ik2_qwen4.cu` (nuevo TU en `CMakeLists.txt` y
+`engine-inkling-custom/CMakeLists.txt`) lo compila dentro de `inkling-custom-engine`. Lee la geometría completa
+de las claves `qwen4exp.*` del GGUF (`load_dims`) y elige el perfil del guard por `general.name`
+(`guard_for`: Qwen4-35B-A3B → `qwen4_35b_a3b()`). `ik2_main.cu` detecta `general.architecture == qwen4exp`,
+imprime el resumen y rechaza con mensaje preciso hasta que llegue el compute path.
+
+Pendiente (siguiente slice):
+
+1. Compute path sobre esos headers: GDN/QSA/PLE/HC/MoE con las dims del GGUF (los sitios hardcodeados de
+   `local/` de arriba son la lista de trabajo; en la raíz los constexpr equivalentes están en
+   `include/strata/kernels/ngram.hpp`, `native_ple_postops.hpp`, `cpu/expert.hpp`, `core/expert_source.hpp`).
 2. MTP drafter desde el bloque NextN (`tools/mtp_from_gguf.py`, como CYBER-FROST); visión opcional con el mmproj.
 3. Validación en CI (CUDA Linux/Windows sm_89/sm_120, HIP) y en la GPU del owner antes de release.
 

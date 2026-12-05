@@ -29,6 +29,7 @@
 #include "ik2_turbo6.h"
 #endif  // STRATA_USE_HIP
 #include "strata/artifact/gguf_reader.hpp"
+#include "ik2_qwen4.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -6184,6 +6185,16 @@ int main(int argc, char** argv) {
     Shards S(model);
     Model M;
     Config& c = M.c;
+    // a qwen4exp file (Qwen4-35B-A3B, CYBER-FROST's base family) takes the qwen4 path: dims from its qwen4exp.*
+    // keys and the named guard profile, not the inkling2 ones (its head dim is 256, not 128)
+    if (const auto* arch = S.get("general.architecture"); arch && arch->s == "qwen4exp") {
+        ik2::qwen4::Dims d;
+        std::string err;
+        const std::string summary = ik2::qwen4::probe(*S.files[0], d, err);
+        if (summary.empty()) die("qwen4exp: " + err);
+        std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
+        die("qwen4exp: dims and guard OK (src/ik2/ik2_qwen4.cu); the compute path is the next slice");
+    }
     const std::string a = "inkling2.";
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal
     // values) read as one

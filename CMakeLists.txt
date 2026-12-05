@@ -18,7 +18,7 @@ option(STRATA_HIP_IK2_SPIKE "Also build the RDNA4 expert GEMM benchmark" OFF)
 
 find_package(Threads REQUIRED)
 
-set(IK2_GPU_SOURCES src/ik2/ik2_kernels.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu)
+set(IK2_GPU_SOURCES src/ik2/ik2_kernels.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_qwen4.cu)
 # llama.cpp's IQ / native GGUF dot kernels (issue #19: the fused path for small quants).
 set(IQ_GPU_SOURCES src/kernels/cuda/iq_kernels.cu src/kernels/cuda/native_mmvq.cu)
 
@@ -61,6 +61,7 @@ target_include_directories(inkling_custom_kernels PUBLIC
 add_executable(inkling-custom-engine
   src/ik2/ik2_main.cu
   src/ik2/ik2_draft.cu
+  src/ik2/ik2_qwen4.cu
   src/ik2/ik2_cpu.cpp
 )
 target_include_directories(inkling-custom-engine PRIVATE

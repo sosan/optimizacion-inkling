@@ -28,6 +28,7 @@ target_link_libraries(inkling_custom_kernels PUBLIC CUDA::cudart)
 add_executable(inkling-custom-engine
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_main.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_draft.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_cpu.cpp"
 )
 
