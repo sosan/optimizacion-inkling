@@ -694,7 +694,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
             if _has_media(message.get("content")):
                 message["content"] = _parts_of(message["content"])
             for call in message.get("tool_calls") or []:
-                function = call.get("function") or {}
+                # some clients rename the payload key `function` -> `function_call`; read either (the standard
+                # key wins when both are present), and a call with neither degrades to empty instead of crashing
+                function = call.get("function") or call.get("function_call") or {}
                 if "arguments" not in function:
                     continue
                 original = arguments = function["arguments"]
@@ -753,7 +755,7 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         if m.get("tool_calls"):
             calls = []
             for c in m["tool_calls"]:
-                fn = c.get("function", c)
+                fn = c.get("function") or c.get("function_call") or c
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template requires a mapping, not a JSON string
                     args = json.loads(args) if args.strip() else {}
@@ -1358,6 +1360,8 @@ def inkling_messages(messages: list[dict]) -> list[dict]:
             calls = []
             for tc in m["tool_calls"]:
                 tc = copy.deepcopy(tc)
+                if "function" not in tc and "function_call" in tc:
+                    tc["function"] = tc["function_call"]
                 fn = tc.setdefault("function", {})
                 args = fn.get("arguments")
                 if isinstance(args, str):

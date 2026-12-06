@@ -105,7 +105,16 @@ def _content(value, name, *, assistant=False):
         elif kind == "input_image" and not assistant:
             # "detail" (auto, low, high, original...) is only a resolution hint: every picture goes through
             # the model's own vision preprocessing, so any value is accepted and treated like auto.
-            parts.append({"type": "input_image", "image_url": _string(part.get("image_url"), name + ".image_url")})
+            if "image_url" in part:
+                parts.append({"type": "input_image", "image_url": _string(part.get("image_url"), name + ".image_url")})
+            else:
+                # an upload reference (file_id) cannot be rendered here; keep it as a text handle so the part
+                # is not dropped (the stored input still carries the raw part verbatim)
+                fid = part.get("file_id")
+                if isinstance(fid, str) and fid:
+                    parts.append({"type": "input_text", "text": f"[image file_id={fid}]"})
+                else:
+                    raise ValueError(f"{name} input_image needs image_url or file_id")
         else:
             raise ValueError(f"unsupported {name} content type: {kind!r}")
     return parts
@@ -171,7 +180,8 @@ def normalize_request(req):
     allowed = {"model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls", "reasoning",
                "max_output_tokens", "temperature", "top_p", "stream", "store", "metadata", "previous_response_id",
                "background", "text", "truncation", "include", "service_tier", "prompt_cache_key", "client_metadata",
-               "top_logprobs", "ablate"}   # (ablate: Inkling-custom-engine's refusal-ablation switch, as on Chat Completions)
+               "top_logprobs", "ablate", "strata_context_compress"}   # (ablate: Inkling-custom-engine's refusal-ablation switch, as on Chat
+                                                                      # Completions; strata_context_compress: the context tools)
     for key in req:
         if key not in allowed:
             raise ValueError(f"unsupported Responses parameter: {key}")
@@ -340,7 +350,8 @@ def normalize_request(req):
     instruction = validation.prompt()
     if instruction:
         messages = with_system_note(messages, instruction)
-    normalized = {k: req[k] for k in ("temperature", "top_p", "reasoning", "stream", "parallel_tool_calls", "ablate")
+    normalized = {k: req[k] for k in ("temperature", "top_p", "reasoning", "stream", "parallel_tool_calls", "ablate",
+                                      "strata_context_compress")
                   if k in req}
     normalized.update(messages=messages, tools=tools, tool_choice=choice, _response_validation=validation)
     if "max_output_tokens" in req:

@@ -58,6 +58,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, gpu_map, hy4_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
+from serve import context_compress  # noqa: E402  long-session context compression (folds + summaries on the wire)
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
@@ -5553,7 +5554,7 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
             cur["id"] = tc.get("id") or cur["id"]
             if tc.get("namespace") is not None:
                 cur["namespace"] = tc["namespace"]
-            fn = tc.get("function") or {}
+            fn = tc.get("function") or tc.get("function_call") or {}
             cur["function"]["name"] += fn.get("name") or ""
             cur["function"]["arguments"] += fn.get("arguments") or ""
         last = c
@@ -5577,7 +5578,7 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------ Anthropic
-def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel):
+def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, run=None):
     mid = "msg_" + uuid.uuid4().hex[:24]
     yield "message_start", {"type": "message_start", "message": {
         "id": mid, "type": "message", "role": "assistant", "model": svc.model, "content": [],
@@ -5588,7 +5589,7 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
 
     streamed = set()
-    for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel):
+    for kind, x in run if run is not None else svc.run(ids, thinking, tools, max_new, req, cancel):
         if kind == "ping":
             yield None
             continue
@@ -6301,6 +6302,12 @@ def make_handler(svc: Service):
             if path.startswith("/v1/responses/"):
                 self._response_resource()
                 return
+            if path == "/__context/sessions":
+                if self._authorized():
+                    # context-compression debug: live sessions (memory + disk) plus a GC pass
+                    self._json(200, {"sessions": context_compress.manager.list_sessions(),
+                                     "gc_removed": context_compress.manager.gc()})
+                return
             if path == "/metrics":
                 if self._authorized():
                     # the last 12 requests; `?requests=all` every one kept (the Monitor's "Show all", issue #35)
@@ -6824,9 +6831,32 @@ def make_handler(svc: Service):
             sampling["_api"] = "openai"
             sampling["_responses"] = True
             svc.check_request(sampling)
+            cc_sess = None
+            if context_compress.enabled(sampling):
+                # long-session context compression on the Responses wire (serve/context_compress.py): the
+                # normalized request is chat-style, so the same apply/preflight/nudge path as chat completions
+                cc_sess = context_compress.manager.session(context_compress.session_key(sampling, self.headers))
+                sampling = context_compress.apply_request(sampling, cc_sess, api="responses")
+                sampling = context_compress.preflight(svc, cc_sess, sampling, api="responses",
+                                                     count=lambda r: svc.count_tokens(r)["tokens"],
+                                                     max_context=svc.engine.max_context)
+                over = context_compress.over_limit(cc_sess, sampling, api="responses",
+                                                   count=lambda r: svc.count_tokens(r)["tokens"],
+                                                   max_context=svc.engine.max_context)
+                if over:
+                    e = ContextOverflow(f"the prompt (~{over} tokens) still exceeds the context "
+                                        f"({svc.engine.max_context} tokens) after folding everything foldable; "
+                                        "requests are never truncated")
+                    e.code = "context_too_large"
+                    raise e
+                nudge = cc_sess.nudge()
+                if nudge:
+                    sampling = {**sampling, "messages": list(sampling.get("messages") or []) +
+                                [{"role": "system", "content": nudge}]}
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
-                work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False)
+                work = lambda cancel, rid: self._response_work(req, sampling, history, validation, owner, cancel, rid, False,
+                                                               cc_sess)
                 svc.response_jobs.store = svc.responses
                 out = svc.response_jobs.submit(owner, initial, history, work)
                 if req.get("stream"):
@@ -6834,7 +6864,7 @@ def make_handler(svc: Service):
                 return self._json(200, out)
             cancel = threading.Event()
             watch_client(self, cancel)
-            events = self._response_work(req, sampling, history, validation, owner, cancel)
+            events = self._response_work(req, sampling, history, validation, owner, cancel, cc_sess=cc_sess)
             try:
                 if not req.get("stream"):
                     out = response_collect(events)
@@ -6860,7 +6890,8 @@ def make_handler(svc: Service):
             finally:
                 events.close()
 
-        def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True):
+        def _response_work(self, req, sampling, history, validation, owner, cancel, response_id=None, persist=True,
+                           cc_sess=None):
             sampling = dict(sampling)
             # Shared thinking defaults must be resolved by the same normalizer as request values.
             messages, tools, kw = openai_to_messages(sampling, glm_dsa=getattr(svc.template, "glm_dsa", False),
@@ -6873,6 +6904,8 @@ def make_handler(svc: Service):
                     raise ValueError("generation was cancelled before preparation")
                 ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, cancel=cancel,
                                                      guard=svc._loop_guard_on(sampling))
+                if cc_sess is not None:
+                    cc_sess.note_prompt_tokens(len(ids))
                 if kw.get("_prefill"):
                     sampling["_prefill"] = kw["_prefill"]
                 sampling["_blocked"] = kw.get("_blocked")
@@ -6881,6 +6914,9 @@ def make_handler(svc: Service):
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
+                if cc_sess is not None:
+                    run = context_compress.run_with_context(svc, cc_sess, messages, tools, kw, ids, thinking,
+                                                           max_new, max_new, sampling, cancel)
                 save = (lambda out: svc.responses.put(owner, out, history)) if req.get("store") and persist else None
                 events = response_events(svc.model, config, run, len(ids), persist=save, response_id=response_id,
                                          validation=validation, cancel=cancel)
@@ -6897,6 +6933,30 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
+            cc_sess = None
+            if context_compress.enabled(req) and not (req.get("strata_mcp") is True and svc.mcp is not None):
+                # long-session context compression (serve/context_compress.py): record the conversation, rebuild
+                # the wire messages from live blocks plus summaries, inject the four context tools, run the
+                # preflight backstop, and append a growth nudge when due.  Not combined with strata_mcp (one
+                # server-side tool loop per request)
+                cc_sess = context_compress.manager.session(context_compress.session_key(req, self.headers))
+                req = context_compress.apply_request(req, cc_sess, api="openai")
+                req = context_compress.preflight(svc, cc_sess, req, api="openai",
+                                                count=lambda r: svc.count_tokens(r)["tokens"],
+                                                max_context=svc.engine.max_context)
+                over = context_compress.over_limit(cc_sess, req, api="openai",
+                                                   count=lambda r: svc.count_tokens(r)["tokens"],
+                                                   max_context=svc.engine.max_context)
+                if over:
+                    e = ContextOverflow(f"the prompt (~{over} tokens) still exceeds the context "
+                                        f"({svc.engine.max_context} tokens) after folding everything foldable; "
+                                        "requests are never truncated")
+                    e.code = "context_too_large"
+                    raise e
+                nudge = cc_sess.nudge()
+                if nudge:
+                    req = {**req, "messages": list(req.get("messages") or []) +
+                           [{"role": "system", "content": nudge}]}
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False),
                                               tool_ids=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -6911,6 +6971,8 @@ def make_handler(svc: Service):
                 tools = (tools or []) + extra or None
             turn_mark("prepare_start")
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            if cc_sess is not None:
+                cc_sess.note_prompt_tokens(len(ids))
             turn_mark("prepared")
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
@@ -6923,6 +6985,9 @@ def make_handler(svc: Service):
                 watch_client(self, cancel)
             run = run_with_mcp(svc, svc.mcp, messages, tools, kw, ids, thinking, max_new, max_req, req, cancel,
                                {t["name"] for t in extra}) if use_mcp else None
+            if cc_sess is not None:
+                run = context_compress.run_with_context(svc, cc_sess, messages, tools, kw, ids, thinking, max_new,
+                                                       max_req, req, cancel)
             chunks = openai_chunks(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, openai_collect(with_partial(chunks, openai_texts),
@@ -7007,10 +7072,34 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             svc.check_request(req)                             # a bad sampling field: a 400, now
+            cc_sess = None
+            if context_compress.enabled(req):
+                # long-session context compression on the Anthropic wire (serve/context_compress.py): summary
+                # messages are user turns (Anthropic's messages have no system role), the nudge too
+                cc_sess = context_compress.manager.session(context_compress.session_key(req, self.headers))
+                req = context_compress.apply_request(req, cc_sess, api="anthropic")
+                req = context_compress.preflight(svc, cc_sess, req, api="anthropic",
+                                                count=lambda r: svc.count_tokens(r)["tokens"],
+                                                max_context=svc.engine.max_context)
+                over = context_compress.over_limit(cc_sess, req, api="anthropic",
+                                                   count=lambda r: svc.count_tokens(r)["tokens"],
+                                                   max_context=svc.engine.max_context)
+                if over:
+                    e = ContextOverflow(f"the prompt (~{over} tokens) still exceeds the context "
+                                        f"({svc.engine.max_context} tokens) after folding everything foldable; "
+                                        "requests are never truncated")
+                    e.code = "context_too_large"
+                    raise e
+                nudge = cc_sess.nudge()
+                if nudge:
+                    req = {**req, "messages": list(req.get("messages") or []) +
+                           [{"role": "user", "content": nudge}]}
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), glm_dsa=getattr(svc.template, "glm_dsa", False),
                                               tool_ids=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
             ids, thinking, max_new = svc.prepare(messages, tools, kw, max_new, guard=svc._loop_guard_on(req))
+            if cc_sess is not None:
+                cc_sess.note_prompt_tokens(len(ids))
             if kw.get("_prefill"):                             # a required tool call starts the answer
                 req = {**req, "_prefill": kw["_prefill"]}
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
@@ -7019,7 +7108,11 @@ def make_handler(svc: Service):
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             watch_client(self, cancel)
-            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel)
+            run = None
+            if cc_sess is not None:
+                run = context_compress.run_with_context(svc, cc_sess, messages, tools, kw, ids, thinking,
+                                                       max_new, max_new, req, cancel)
+            events = anthropic_events(svc, req, ids, thinking, tools, max_new, cancel, run=run)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(with_partial(events, anthropic_texts)))
             self._sse()
