@@ -1,0 +1,86 @@
+name: Build strata-q4-lite (Ubuntu)
+
+on:
+  push:
+    branches: ['pr/**', 'exp/**']
+    paths:
+      - 'engine/**'
+      - '.github/workflows/build-strata-q4lite-linux.yml'
+  workflow_dispatch:
+    inputs:
+      cuda_arch:
+        description: "Arquitectura CUDA (80=Ampere, 86=RTX 30, 89=RTX 40, 90a=Hopper, 100=B200/GB200, 103=B300/GB300, 120=RTX 50, 121=DGX Spark GB10)"
+        required: true
+        default: "86"
+        type: choice
+        options:
+          - "all"
+          - "80"
+          - "86"
+          - "89"
+          - "90a"
+          - "100"
+          - "103"
+          - "120"
+          - "121"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: strata-q4lite-${{ github.ref }}-${{ inputs.cuda_arch }}
+  cancel-in-progress: true
+
+jobs:
+  build-q4lite:
+    name: strata-q4-lite Ubuntu CUDA ${{ inputs.cuda_arch }} (${{ github.ref_name }})
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.0-devel-ubuntu24.04
+
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y build-essential cmake ninja-build git ca-certificates python3
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Verify vendored engine sources
+        run: |
+          test -f engine/src/q4lite/CMakeLists.txt
+          test -f engine/src/q4lite/q4_main.cpp
+          test -f engine/include/strata/core/geometries/q4_lite.hpp
+          test -f engine/LICENSE
+
+      - name: Set CUDA architecture list
+        id: arches
+        run: |
+          if [ "${{ inputs.cuda_arch }}" = "all" ]; then
+            echo "list=80;86;89;90a;100;120" >> "$GITHUB_OUTPUT"   # supported by CUDA 12.8 in the container; 103/121 need a newer toolkit
+          else
+            echo "list=${{ inputs.cuda_arch }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Configure strata-q4-lite (q4_lite geometry)
+        run: |
+          cmake -S engine/src/q4lite -B build-q4lite -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQ4LITE_CUDA_ARCH="${{ steps.arches.outputs.list }}"
+
+      - name: Build strata-q4-lite
+        run: cmake --build build-q4lite --target strata-q4-lite -j "$(nproc)"
+
+      - name: Smoke (no GPU on the runner: CLI only)
+        run: |
+          ./build-q4lite/strata-q4-lite --version
+          ./build-q4lite/strata-q4-lite --help | head -5
+
+      - name: Python tool checks
+        run: |
+          python3 tools/qwen4/test_make_profile.py
+          python3 tools/qwen4/test_qwen4_mtp_rt.py

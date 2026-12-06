@@ -84,3 +84,50 @@ Pendiente (siguiente slice):
 3. Validación en CI (CUDA Linux/Windows sm_89/sm_120, HIP) y en la GPU del owner antes de release.
 
 Nada de esto se sube a GitHub sin permiso explícito.
+
+## Slice 2: engine `strata-q4-lite` vendorizado (q4_lite geometry, no ik2)
+
+El compute path de ik2 exige `D == 128` y Qwen4-35B-A3B tiene `key_length = 256`, así que en vez de
+generalizar ik2 se vendoriza el engine `q4_lite` (MIT, licencia en `engine/LICENSE`) que ya corre
+`qwen4exp` de forma nativa (GDN/QSA/PLE/HC/MoE 256 expertos/MTP):
+
+- `engine/`: árbol del engine vendorizado a revisión fija, con el stack CUDA consolidado para
+  Qwen4-35B-A3B en sm_75/86/89/120 (prefill, drafter DFlash2, decode Wide-64 y UBTree; gates por arch
+  y tests de paridad por `STRATA_EMULATE_CC`). Slice 2b.
+- `tools/qwen4/`: tools de conversión y packing (`qwen4_split_gguf.py`, `iq_pack.py`, `make_profile.py`,
+  `qwen4_mtp_rt.py`, `dflash2_pack.py`, …) con sus tests (`test_make_profile.py`, `test_qwen4_mtp_rt.py`, verdes).
+- `.github/workflows/build-strata-q4lite-linux.yml`: CI del engine q4_lite (push a `pr/**` con cambios en
+  `engine/**`, o `workflow_dispatch` con `cuda_arch`).
+
+### Build (CUDA, tu sm_89 / sm_120)
+
+```sh
+cmake -S engine/src/q4lite -B build-q4lite -G Ninja -DCMAKE_BUILD_TYPE=Release -DQ4LITE_CUDA_ARCH="89;120"
+cmake --build build-q4lite --target strata-q4-lite -j "$(nproc)"
+```
+
+### Conversión del GGUF unsloth (trunk 40 bloques + pack; el PLE de 11.5 GB queda en el shard 2)
+
+```sh
+python3 tools/qwen4/qwen4_split_gguf.py --gguf Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf --out qwen4-35b-a3b-trunk40.gguf
+python3 tools/qwen4/iq_pack.py --gguf qwen4-35b-a3b-trunk40.gguf --out pack-trunk40 --compat-bf16
+python3 tools/qwen4/make_profile.py --no-base --n-layer 40 --n-expert 256 --out pack-trunk40/expert-profile.bin
+```
+
+(`--n-layer 40 --n-expert 256` es la shape de Qwen4-35B-A3B; el default 48x512 es de Flash-Next.)
+
+### Lanzamiento (API OpenAI-compatible propia del engine; el proxy `serve/` de ik2 no aplica aquí)
+
+```sh
+./build-q4lite/strata-q4-lite --serve --pack pack-trunk40 \
+  --native qwen4-35b-a3b-trunk40.gguf --native-dense-gguf qwen4-35b-a3b-trunk40.gguf \
+  --ple-gguf Qwen4-35B-A3B-UD-Q4_K_M-00002-of-00002.gguf \
+  --expert-profile pack-trunk40/expert-profile.bin --expert-cache auto \
+  --prefill 4096 --max-context 131072 --kv fp16 --spec 4 --spec-min-p 0.5
+```
+
+VRAM: UD-IQ2_XS 23.6 GB (sm_89 24 GB, justo) / UD-IQ3_S 29.8 GB o UD-Q4_K_S 34.2 GB (sm_120 32 GB con
+`--kv int8` y expert-cache parcial).
+
+Pendiente: validación real en GPU (sm_89/sm_120) de los binarios CI; cablear el proxy `serve/`
+(compresión de contexto) delante del engine q4_lite si se quiere unificar APIs.
