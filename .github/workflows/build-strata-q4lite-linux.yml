@@ -9,20 +9,10 @@ on:
   workflow_dispatch:
     inputs:
       cuda_arch:
-        description: "Arquitectura CUDA (80=Ampere, 86=RTX 30, 89=RTX 40, 90a=Hopper, 100=B200/GB200, 103=B300/GB300, 120=RTX 50, 121=DGX Spark GB10)"
+        description: "Arquitecturas CUDA separadas por punto y coma (89;120 = RTX 40 + RTX 50), o 'all' para la lista completa"
         required: true
-        default: "86"
-        type: choice
-        options:
-          - "all"
-          - "80"
-          - "86"
-          - "89"
-          - "90a"
-          - "100"
-          - "103"
-          - "120"
-          - "121"
+        default: "89;120"
+        type: string
 
 permissions:
   contents: read
@@ -60,10 +50,14 @@ jobs:
       - name: Set CUDA architecture list
         id: arches
         run: |
-          if [ "${{ inputs.cuda_arch }}" = "all" ]; then
+          ARCH="${{ inputs.cuda_arch }}"
+          if [ -z "$ARCH" ]; then
+            ARCH="89;120"     # push events carry no inputs: build for the owner's cards (RTX 40 + RTX 50)
+          fi
+          if [ "$ARCH" = "all" ]; then
             echo "list=80;86;89;90a;100;120" >> "$GITHUB_OUTPUT"   # supported by CUDA 12.8 in the container; 103/121 need a newer toolkit
           else
-            echo "list=${{ inputs.cuda_arch }}" >> "$GITHUB_OUTPUT"
+            echo "list=$ARCH" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Configure strata-q4-lite (q4_lite geometry)
