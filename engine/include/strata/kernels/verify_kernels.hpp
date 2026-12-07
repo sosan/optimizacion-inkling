@@ -48,13 +48,14 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 /// The recurrence + output norm for T tokens (h = (T, conv_channels) as q|k|v, gate/beta (T, h_v), z/y
 /// (T, value_dim)).  With `n_keep == nullptr` the state is read and NOT written (verify); otherwise the first
 /// *n_keep tokens are run and the state is written (commit; `y` may be scratch).  Bitwise `fused_gdn_step_norm`.
-/// Batch windows: up to 8 slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
+/// Batch windows: up to kGdnGroupsMax slot groups in one launch - group i is rows [first[i], first[i] + ntok[i]) of the
 /// window's buffers, recurring over its own slot's state[i] (and committing keep[i] tokens when keep is given).
+constexpr int kGdnGroupsMax = 16;   ///< slot groups one gdn_step_norm_groups launch takes (the CUDA batch path chunks by STRATA_BATCH_GDN_GROUPS_MAX, default 8)
 struct GdnGroups {
-    float* state[8] = {};
-    const int32_t* keep[8] = {};
-    int first[8] = {};
-    int ntok[8] = {};
+    float* state[kGdnGroupsMax] = {};
+    const int32_t* keep[kGdnGroupsMax] = {};
+    int first[kGdnGroupsMax] = {};
+    int ntok[kGdnGroupsMax] = {};
     int n = 0;
 };
 /// gdn_step_norm_multi over several slots' groups at once (the generic kernel, grid.y = group; per group the

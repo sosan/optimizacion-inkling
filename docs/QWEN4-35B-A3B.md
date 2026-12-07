@@ -131,3 +131,14 @@ VRAM: UD-IQ2_XS 23.6 GB (sm_89 24 GB, justo) / UD-IQ3_S 29.8 GB o UD-Q4_K_S 34.2
 
 Pendiente: validación real en GPU (sm_89/sm_120) de los binarios CI; cablear el proxy `serve/`
 (compresión de contexto) delante del engine q4_lite si se quiere unificar APIs.
+
+## Slice 3: GDN batch chunking configurable (arch-agnostic)
+
+- `engine/include/strata/kernels/verify_kernels.hpp`: `GdnGroups` pasa de 8 a `kGdnGroupsMax = 16` grupos por launch.
+- `engine/src/kernels/cuda/verify_kernels.cu`: chequeos `groups.n > kGdnGroupsMax`; `gdn_step_norm_groups_q8`
+  selecciona kernel por `commit` (con xq_out) y valida `commit && !keep[i]`; el avance de `xq` pasa a `if constexpr (Q)`.
+- `engine/src/core/verify.cpp`: `batch_gdn_groups_max()` (env `STRATA_BATCH_GDN_GROUPS_MAX`, default 8, tope 16);
+  el window de verify trocea los slot-runs en chunks de ese tamaño en vez de caer a recurrencia por slot cuando
+  hay más de 8. El 0-ULP skip de dflash2 y el guard residual pre-PLE ya venían con el stack consolidado (slice 2b).
+
+El window de batch en sí es compile-time (`STRATA_WINDOW_MAX_T=64` en el build W64), no hace falta knob runtime.
