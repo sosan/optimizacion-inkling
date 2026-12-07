@@ -274,6 +274,8 @@ src/ik2/                 fuentes del motor
 serve/                   servidor HTTP y dashboard
 tools/                   tokenizer, lector GGUF, nombres/quants
 docs/config/             configs JSON
+third_party/MFlashKV/    MFlashKV vendorizado (KV en SSD, ver sección 9)
+mflashkv/                paquete Go con la UAPI de /dev/mflashkv_target
 .github/workflows/       builds Linux/Windows y publicación de releases
 build/                   binarios (ignorado por git)
 models/                  pesos (ignorado por git)
@@ -282,3 +284,17 @@ models/                  pesos (ignorado por git)
 Ramas: `main` (motor autocontenido, la que usa el workflow), `dev` (árbol completo para experimentar con el CMake).
 
 Créditos y proyectos relacionados: [Project Maya](https://github.com/mw00/project-maya) (base de `maya-ik2` y del motor DS4), [Strata](https://github.com/Niko1221/Strata) (origen de Maya), [DS4](https://github.com/antirez/ds4) (motor DeepSeek 4 Flash), Thinking Machines y Unsloth.
+
+## 9. MFlashKV — KV cache en SSD (experimental, solo referencia)
+
+[MFlashKV](https://github.com/MiniMax-AI/MFlashKV) (MiniMax) permite leer/escribir bloques de 4 KiB en un SSD NVMe directamente desde la GPU, sin CPU por I/O. Está vendorizado en `third_party/MFlashKV/` (licencia MIT) con el paper en `third_party/MFlashKV/docs/MFlashKV-MiniMax.pdf`; resumen en `docs/MFLASHKV.md`. El paquete Go `mflashkv/` refleja la UAPI de `/dev/mflashkv_target`.
+
+**Estado: NO está cableado con el servidor.** Hoy la KV cache vive en VRAM FP8 (`IK2_KV=fp8`, gestionada en `src/ik2/ik2_main.cu`) y el contexto máximo lo fija la HBM. Para integrarlo haría falta:
+
+1. Un gestor de bloques KV de 4 KiB alineados (LRU) en el motor que, en evicción, envíe el bloque al SSD con `mflashkv::cuda::submit_batches`/`finish_batches` (`third_party/MFlashKV/include/mflashkv/cuda.hpp`) en el mismo stream CUDA, y en miss lo lea antes de la capa.
+2. Linkear `libmflashkv_cuda.a` (build con `make -j cuda` en `third_party/MFlashKV/`) desde `CMakeLists.txt`.
+3. Cargar `mflashkv_target.ko` en el host del SSD y exportar su endpoint a la GPU.
+
+**Requisito de hardware que no cumple este repo**: el backend CUDA de MFlashKV exige GPU sm_90+ (Hopper), DOCA GPUNetIO, NIC RoCEv2 y host SSD separado. La RTX 3090 (sm_86) de las configs actuales no vale; en local solo serviría la variante `target-hbm` (target en DRAM) para desarrollar el planner.
+
+**Aviso de seguridad**: `mflashkv_target.ko` desvincula el driver `nvme` nativo y toma control exclusivo del controlador — hay que desmontar todos los filesystems de ese SSD y desactivar el swap antes de cargarlo. Un `write` escribe directamente el bloque LBA indicado, sin pasar por ningún filesystem: si ese bloque contiene la tabla de particiones o metadatos del fs, el disco queda ilegible y no se recupera rebindando el driver. Usar solo en un SSD dedicado, offline, cuyo contenido se pueda perder.
