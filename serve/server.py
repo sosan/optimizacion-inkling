@@ -7164,7 +7164,8 @@ SERVER_ENV = ("INKLING-CUSTOM-ENGINE_ENGINE_STALL_S", "INKLING-CUSTOM-ENGINE_REQ
               "INKLING-CUSTOM-ENGINE_MAX_BODY_MIB", "INKLING-CUSTOM-ENGINE_FAIR_SLICE_S", "INKLING-CUSTOM-ENGINE_DS4_KEEP_THINKING",
               "INKLING-CUSTOM-ENGINE_SERVER_LOG", "INKLING-CUSTOM-ENGINE_GLM_THINK_RESERVE", "INKLING-CUSTOM-ENGINE_LOOP_GUARD", "INKLING-CUSTOM-ENGINE_QUEUE_PING_S",
               "INKLING-CUSTOM-ENGINE_UPDATE_CHECK", "INKLING-CUSTOM-ENGINE_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
-    tuple(inkling_custom_engine_names.read_as(k) for k in ("INKLING-CUSTOM-ENGINE_DS4_RESTORE_POINTS", "INKLING-CUSTOM-ENGINE_DS4_RESTORE_TAIL"))
+    tuple(inkling_custom_engine_names.read_as(k) for k in ("INKLING-CUSTOM-ENGINE_DS4_RESTORE_POINTS", "INKLING-CUSTOM-ENGINE_DS4_RESTORE_TAIL")) + \
+    ("INKLING_CONTEXT_COMPRESS", "INKLING_CONTEXT_COMPRESS_DIR")   # (long-session context compression, pr/billion-context)
 
 
 def apply_server_env(cfg: dict) -> None:
@@ -7175,6 +7176,9 @@ def apply_server_env(cfg: dict) -> None:
         v = (cfg.get("env") or {}).get(k)
         if v is not None:
             inkling_custom_engine_names.export_env(os.environ, {k: v})      # (under both names: the server reads some by INKLING-CUSTOM-ENGINE_ alone)
+    for k, v in (cfg.get("env") or {}).items():                             # (INKLING_CC_* tunables of context_compress)
+        if inkling_custom_engine_names.read_as(k).startswith("INKLING_CC_"):
+            inkling_custom_engine_names.export_env(os.environ, {k: v})
     ENGINE_STALL_S = _stall_seconds()
     REQUEST_QUIET_S = _quiet_seconds()
     DRAIN_S = _drain_seconds()

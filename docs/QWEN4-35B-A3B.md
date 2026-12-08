@@ -129,8 +129,22 @@ python3 tools/qwen4/make_profile.py --no-base --n-layer 40 --n-expert 256 --out 
 VRAM: UD-IQ2_XS 23.6 GB (sm_89 24 GB, justo) / UD-IQ3_S 29.8 GB o UD-Q4_K_S 34.2 GB (sm_120 32 GB con
 `--kv int8` y expert-cache parcial).
 
-Pendiente: validación real en GPU (sm_89/sm_120) de los binarios CI; cablear el proxy `serve/`
-(compresión de contexto) delante del engine q4_lite si se quiere unificar APIs.
+Pendiente: validación real en GPU (sm_89/sm_120) de los binarios CI.
+
+## Compresión de contexto (pr/billion-context, mergeada)
+
+El proxy `serve/` ya va delante del engine qwen4 (`build/maya`): `serve/context_compress.py` inyecta las
+herramientas `compress` / `decompress` / `search_context` / `acp_status` en las tres APIs
+(`/v1/chat/completions`, `/v1/responses`, `/v1/messages`), pliega rangos viejos del historial en
+resúmenes (generados con el mismo engine entre rondas de tools) y reenvía el prompt reconstruido —
+el engine solo ve tokens. Estado por sesión persistido en disco (`INKLING_CONTEXT_COMPRESS_DIR`,
+por defecto `$XDG_STATE_HOME/inkling-custom-engine/context-sessions`).
+
+Activado para este modelo en `docs/config/qwen4-35b-a3b-ud-iq2_xs.json` vía
+`"env": {"INKLING_CONTEXT_COMPRESS": "1"}` (el server lo aplica a su proceso desde `SERVER_ENV`;
+también vale por request con `"strata_context_compress": true`). Tunables `INKLING_CC_*`
+(nudge, reserve, preflight, protección) también desde el `env` del config. Detalles:
+`docs/CONTEXT-COMPRESS.md`.
 
 ## Slice 3: GDN batch chunking configurable (arch-agnostic)
 

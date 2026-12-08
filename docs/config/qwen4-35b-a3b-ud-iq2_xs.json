@@ -17,7 +17,8 @@
   "1024"
  ],
  "env": {
-  "INKLING-CUSTOM-ENGINE_EXPERT_RAM_GB": "16"
+  "INKLING-CUSTOM-ENGINE_EXPERT_RAM_GB": "16",
+  "INKLING_CONTEXT_COMPRESS": "1"
  },
  "tokenizer": "models/qwen4-35b-a3b-ud-iq2_xs/pack/tokenizer",
  "model_name": "qwen4-35b-a3b",
