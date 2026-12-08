@@ -133,7 +133,8 @@ def _options(req: dict, out: dict):
 def _tool_calls_in(msg: dict) -> list:
     out = []
     for i, tc in enumerate(msg.get("tool_calls") or []):
-        fn = (tc or {}).get("function") or {}
+        # some clients rename the payload key `function` -> `function_call`; read either (standard wins)
+        fn = (tc or {}).get("function") or (tc or {}).get("function_call") or {}
         args = fn.get("arguments")
         if not isinstance(args, str):
             import json

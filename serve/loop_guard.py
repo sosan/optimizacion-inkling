@@ -367,7 +367,8 @@ def _tool_calls(messages: list[dict]) -> list[tuple]:
         if role == "user" and not go_on(m):    # the user spoke: what came before is not this loop
             calls, pending = [], []
         elif role == "assistant":
-            pending = [((c.get("function") or c).get("name"), args_key((c.get("function") or c).get("arguments")))
+            pending = [((c.get("function") or c.get("function_call") or c).get("name"),
+                        args_key((c.get("function") or c.get("function_call") or c).get("arguments")))
                        for c in m.get("tool_calls") or []]
         elif role == "tool" and pending:        # results answer the calls in their order
             name, args = pending.pop(0)

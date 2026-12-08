@@ -130,11 +130,12 @@ def tool_calls_from_openai_format(tool_calls):
     """Convert OpenAI-format tool calls to internal format."""
     calls = []
     for tool_call in tool_calls:
-        function = tool_call["function"]
+        # some clients rename the payload key `function` -> `function_call`; read either (standard wins)
+        function = tool_call.get("function") or tool_call.get("function_call") or {}
         namespace, name = _split_tool_name(
-            function["name"], tool_call.get("namespace") or function.get("namespace")
+            function.get("name"), tool_call.get("namespace") or function.get("namespace")
         )
-        call = {"name": name, "arguments": function["arguments"]}
+        call = {"name": name, "arguments": function.get("arguments")}
         if namespace is not None:
             call["namespace"] = namespace
         calls.append(call)
