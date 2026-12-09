@@ -164,6 +164,27 @@
   ranges acp_status reports"; now the status actually reports them. Stale (rewound) ranges stay listed
   separately under `stale_folds` and are never offered as live.
 
+## Slice 13 (this branch): T1/T2/T3 hierarchy
+
+- Folds carry `tier` (1 = summary of raw messages, 2 = summary of tier-1 summaries, 3 = summary of tier-2
+  summaries, `MAX_TIER=3`) and, above tier 1, `children` (the folds they cover). Old session files without
+  `tier` load as tier 1.
+- `compress` takes an optional `tier`; omitted, a range that exactly covers a contiguous run of same-tier
+  **live** folds auto-detects as tier+1, anything else is tier 1. A T2/T3 range must exactly cover its child
+  folds (live messages or other-tier folds inside are refused), needs at least `HIER_MIN_FOLDS=2` children,
+  and the max tier is refused. The summary call for tier>1 receives the child summaries (not raw messages)
+  with a re-summary clause in the system prompt.
+- `rebuild` hides a live parent's children, so only the top of each ladder goes on the wire
+  (`[compressed messages s..e-1 (T2)]` label). `status` counts only top-of-ladder folds as folded and reports
+  `hierarchical_ranges` (the runs a higher-tier compress may target).
+- `decompress` peels the ladder: removing a T2 restores its T1 summaries; removing a child orphans (and
+  drops) its parent. A client rewind that drops a child drops the parent too (children are hash-anchored in
+  `note_request`).
+- `search_context` labels summary hits with their tier (`fold[s,e) T2`).
+- Tests: `serve/test_context_compress.py` (14 cases: T1/T2/T3 folds, auto-detect, exact-cover and overlap
+  gates, max tier, decompress peeling + orphan pruning, search, status, persistence round-trip + legacy
+  files, rewind cascade, no-room gate).
+
 ## Enable
 
 - Env `INKLING_CONTEXT_COMPRESS=1` (or `true`/`yes`/`on`), or per request `"strata_context_compress": true`.
@@ -181,4 +202,5 @@
 
 ## Next
 
-1. Validate end-to-end on the owner's GPU (nested `svc.prepare`/`svc.run` reentrancy between tool rounds).
+1. Validate end-to-end on the owner's GPU (nested `svc.prepare`/`svc.run` reentrancy between tool rounds),
+   including a real T2/T3 ladder driven by the model through the injected `compress` tool.

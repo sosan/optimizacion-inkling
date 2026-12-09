@@ -63,6 +63,16 @@ the same refused call; system-role messages are pinned like the first user messa
 in force); session files idle longer than INKLING_CC_SESSION_TTL_S (default 7d) are GC'd lazily every 64
 session lookups, and GET /__context/sessions (authorized) lists live sessions and runs a GC pass.
 
+Slice 10: hierarchical folds (the billion-context T1/T2/T3 ladder).  A fold carries `tier` (1 = summary of
+raw messages, 2 = summary of tier-1 summaries, 3 = summary of tier-2 summaries, MAX_TIER) and, above tier 1,
+`children` (the folds it covers).  `compress` takes an optional `tier`; omitted, a range that exactly covers
+a contiguous run of same-tier folds auto-detects as tier+1, anything else is tier 1.  `rebuild` hides a
+parent's children while the parent is live, so only the top of each ladder goes on the wire.  `decompress`
+peels the ladder: removing a T2 restores its T1 summaries, removing a T1 child orphans (and drops) its
+parent.  A client rewind that drops a child drops the parent too (children are hash-anchored).  acp_status
+reports each fold's tier and `hierarchical_ranges` (the runs a higher-tier compress may target).  Old session
+files without `tier` load as tier 1.
+
 Enable: env INKLING_CONTEXT_COMPRESS=1 (or "true"/"yes"), or per request `"strata_context_compress": true`.
 Session key: the X-Strata-Session header, else the request's `user`, else "default".
 Session dir: env INKLING_CONTEXT_COMPRESS_DIR, else $XDG_STATE_HOME/inkling-custom-engine/context-sessions.
@@ -91,12 +101,18 @@ TOOLS = [
         "description": "Fold a range of earlier messages (indexes into the conversation, start inclusive, end "
                        "exclusive) into a detailed summary kept in the context. The folded messages stop being "
                        "sent to the model; the summary stays. Call this as the conversation grows so the prompt "
-                       "stays small. Never fold the last two messages. Compress receipts are authoritative stop "
-                       "signals: after a no-op, an already-folded, or a no-compressible-ranges receipt, issue no "
-                       "further compress calls until a receipt or nudge names ranges to fold or the user "
-                       "explicitly asks to compress.",
+                       "stays small. Never fold the last two messages. With tier 2 (or 3) the range must "
+                       "exactly cover a contiguous run of tier-1 (tier-2) summaries and re-summarizes them into "
+                       "one higher-tier summary; omit tier to auto-detect. Compress receipts are authoritative "
+                       "stop signals: after a no-op, an already-folded, or a no-compressible-ranges receipt, "
+                       "issue no further compress calls until a receipt or nudge names ranges to fold or the "
+                       "user explicitly asks to compress.",
         "parameters": {"type": "object",
-                       "properties": {"start": {"type": "integer"}, "end": {"type": "integer"}},
+                       "properties": {"start": {"type": "integer"}, "end": {"type": "integer"},
+                                      "tier": {"type": "integer",
+                                               "description": "1 = fold raw messages (default), 2 = re-fold "
+                                                              "tier-1 summaries, 3 = re-fold tier-2 summaries; "
+                                                              "omit to auto-detect"}},
                        "required": ["start", "end"]}}},
     {"type": "function", "function": {
         "name": "decompress",
@@ -151,6 +167,9 @@ REBASE_GRACE_S = 30 * 60          # after a client rewind drops folds, failures 
 GATE_REFUSAL_THRESHOLD = 3        # consecutive gate refusals that arm the nudge damper
 GATE_REFUSAL_DECAY_S = 10 * 60    # damper decay: quiet time that disarms it
 DEFAULT_SESSION_TTL_S = 7 * 24 * 3600   # INKLING_CC_SESSION_TTL_S: session files idle longer than this are GC'd
+
+MAX_TIER = 3                  # hierarchy depth: T1 folds raw messages, T2 folds T1 summaries, T3 folds T2
+HIER_MIN_FOLDS = 2            # a higher-tier fold needs at least this many child folds to be worth a re-summary
 
 
 def _pinned_indexes(messages: list) -> set[int]:
@@ -388,6 +407,22 @@ class Session:
         except (OSError, ValueError, TypeError):
             return None
 
+    def _prune_orphans_locked(self) -> None:
+        """Drop parent folds whose children are no longer all live (a decompress or rewind removed one)."""
+        changed = True
+        while changed:
+            changed = False
+            live = {(int(f["start"]), int(f["end"])): f for f in self.folds}
+            keep = []
+            for f in self.folds:
+                if int(f.get("tier", 1)) > 1:
+                    kids = f.get("children") or []
+                    if not kids or any((int(c["start"]), int(c["end"])) not in live for c in kids):
+                        changed = True
+                        continue
+                keep.append(f)
+            self.folds = keep
+
     def note_request(self, messages: list) -> None:
         with self.lock:
             self.requests += 1
@@ -395,16 +430,27 @@ class Session:
             self.history = list(messages)
             # folds are anchored by hash: a client rewind/rewrite of a folded range drops its fold.  A rebase
             # restarts the conversation the folds were computed against, so the failure accounting is void too:
-            # the breaker streak resets and stale-ref failures inside the grace window do not re-arm it
+            # the breaker streak resets and stale-ref failures inside the grace window do not re-arm it.
+            # A parent fold (tier>1) is only as good as its children: every child must still be live under
+            # the hash it was folded with, else the parent drops too.
             keep, dropped = [], []
+            live = {(int(f["start"]), int(f["end"])): f for f in self.folds}
             for f in self.folds:
                 s, e, h = int(f["start"]), int(f["end"]), f.get("hash")
-                if h and 0 <= s < e <= len(self.history) and _range_hash(self.history, s, e) != h:
+                ok = (not h) or (0 <= s < e <= len(self.history) and _range_hash(self.history, s, e) == h)
+                if ok and int(f.get("tier", 1)) > 1:
+                    kids = f.get("children") or []
+                    ok = bool(kids) and all(
+                        (int(c["start"]), int(c["end"])) in live
+                        and live[(int(c["start"]), int(c["end"]))].get("hash") == c.get("hash")
+                        for c in kids)
+                if ok:
+                    keep.append(f)
+                else:
                     dropped.append(f)
-                    continue
-                keep.append(f)
             if dropped:
                 self.folds = keep
+                self._prune_orphans_locked()
                 self.rebase_at = time.time()
                 self.fail_streak = 0
                 self.fail_cause = ""
@@ -486,22 +532,58 @@ class Session:
 
     def rebuild(self, messages: list, summary_role: str = "system") -> list:
         """The outgoing prompt: the folded ranges replaced by their summary messages, everything else untouched
-        (the stable prefix stays byte-identical, so the prefix cache holds)."""
+        (the stable prefix stays byte-identical, so the prefix cache holds).  Hierarchy: a live parent fold
+        hides its children, so only the top of each T1/T2/T3 ladder goes on the wire."""
         with self.lock:
-            folds = sorted(self.folds, key=lambda f: f["start"])
+            folds = sorted(self.folds, key=lambda f: (int(f["start"]), -int(f.get("tier", 1))))
+            hidden = set()
+            for f in folds:
+                if int(f.get("tier", 1)) > 1:
+                    for c in f.get("children") or []:
+                        hidden.add((int(c["start"]), int(c["end"])))
         if not folds:
             return list(messages)
         out, pos = [], 0
         for f in folds:
             s, e = max(0, int(f["start"])), min(len(messages), int(f["end"]))
-            if s < pos or s >= e:                       # overlaps an earlier fold, or out of range now: skip
+            if (s, e) in hidden or s < pos or s >= e:   # hidden child, overlaps an earlier fold, or out of range
                 continue
+            tier = int(f.get("tier", 1))
+            label = f"[compressed messages {s}..{e - 1}]" if tier <= 1 else f"[compressed messages {s}..{e - 1} (T{tier})]"
             out.extend(messages[pos:s])
-            out.append({"role": summary_role,
-                        "content": f"[compressed messages {s}..{e - 1}]\n{f['summary']}"})
+            out.append({"role": summary_role, "content": f"{label}\n{f['summary']}"})
             pos = e
         out.extend(messages[pos:])
         return out
+
+    def hier_ranges(self) -> list[dict]:
+        """Maximal contiguous runs of live (not hidden under a parent) same-tier folds that a higher-tier
+        compress may target: a run of tier-t folds covering [start,end) can become one T(t+1) fold.  Runs
+        shorter than HIER_MIN_FOLDS are not worth a re-summary.  acp_status reports these."""
+        with self.lock:
+            n = len(self.history)
+            hidden = set()
+            for f in self.folds:
+                if int(f.get("tier", 1)) > 1:
+                    for c in f.get("children") or []:
+                        hidden.add((int(c["start"]), int(c["end"])))
+            out = []
+            for t in range(1, MAX_TIER):
+                fs = sorted((f for f in self.folds
+                             if int(f.get("tier", 1)) == t
+                             and (int(f["start"]), int(f["end"])) not in hidden),
+                            key=lambda f: int(f["start"]))
+                i = 0
+                while i < len(fs):
+                    j = i
+                    while j + 1 < len(fs) and int(fs[j]["end"]) == int(fs[j + 1]["start"]):
+                        j += 1
+                    run = fs[i:j + 1]
+                    if len(run) >= HIER_MIN_FOLDS and int(run[-1]["end"]) <= max(0, n - 2):
+                        out.append({"start": int(run[0]["start"]), "end": int(run[-1]["end"]),
+                                    "tier": t + 1, "folds": len(run)})
+                    i = j + 1
+            return out
 
     def compressible_ranges(self) -> list[dict]:
         """The maximal live ranges a compress call may target: contiguous runs of messages that are neither
@@ -545,20 +627,31 @@ class Session:
 
     def status(self) -> dict:
         with self.lock:
-            folded = sum(f["end"] - f["start"] for f in self.folds)
+            folds = sorted(self.folds, key=lambda f: int(f["start"]))
+            hidden = set()
+            for f in folds:
+                if int(f.get("tier", 1)) > 1:
+                    for c in f.get("children") or []:
+                        hidden.add((int(c["start"]), int(c["end"])))
+            # only top-of-ladder folds count as folded: a parent's span already includes its children
+            folded = sum(int(f["end"]) - int(f["start"]) for f in folds
+                         if (int(f["start"]), int(f["end"])) not in hidden)
             prot = len(protected_indexes(self.history) & set(range(max(0, len(self.history) - 2))))
             return {"session": self.sid, "requests": self.requests,
                     "messages": len(self.history),
                     "visible_after_rebuild": len(self.rebuild(self.history)),
-                    "folds": [{"start": f["start"], "end": f["end"], "summary_chars": len(f["summary"]),
-                               "hash": f.get("hash")}
-                              for f in sorted(self.folds, key=lambda f: int(f["start"]))],
+                    "folds": [{"start": f["start"], "end": f["end"], "tier": int(f.get("tier", 1)),
+                               "children": len(f.get("children") or []) if int(f.get("tier", 1)) > 1 else 0,
+                               "summary_chars": len(f["summary"]), "hash": f.get("hash")}
+                              for f in folds],
                     "compress_calls": self.compress_calls,
                     "summary_breaker_armed": self.breaker_armed(),
                     "last_seen": self.last_seen,
                     "compressible": max(0, len(self.history) - 2 - folded - prot),
                     # the live ranges a compress call may target right now (dead/stale ranges are NOT listed)
                     "compressible_ranges": self.compressible_ranges(),
+                    # contiguous runs of live same-tier folds a higher-tier (T2/T3) compress may target
+                    "hierarchical_ranges": self.hier_ranges(),
                     # folds the client's rewind/rewrite invalidated: those ranges no longer apply - target
                     # only the live compressible ranges above
                     "stale_folds": list(self.stale)}
@@ -575,16 +668,20 @@ class Session:
             except (TypeError, ValueError):
                 return "decompress needs integer start and end"
             with self.lock:
-                keep, removed = [], None
-                for f in self.folds:
-                    if int(f["start"]) == start and int(f["end"]) == end:
-                        removed = f
-                    else:
-                        keep.append(f)
-                self.folds = keep
+                matches = [f for f in self.folds if int(f["start"]) == start and int(f["end"]) == end]
+                if not matches:
+                    self.save()
+                    return f"decompress: no fold exactly on [{start},{end})"
+                # several tiers can share a range (a T2 over exactly one T1): peel the top of the ladder
+                removed = max(matches, key=lambda f: int(f.get("tier", 1)))
+                self.folds = [f for f in self.folds if f is not removed]
+                self._prune_orphans_locked()     # a removed child orphans its parent fold
                 self.save()
-            if removed is None:
-                return f"decompress: no fold exactly on [{start},{end})"
+            tier = int(removed.get("tier", 1))
+            if tier > 1:
+                return (f"decompressed the T{tier} fold [{start},{end}): its {len(removed.get('children') or [])} "
+                        f"tier-{tier - 1} summaries are sent to the model again (decompress one of those ranges to "
+                        f"restore its exact messages)")
             return f"restored messages [{start},{end}); they are sent to the model again"
         if name == "search_context":
             q = str(args.get("query", "")).lower()
@@ -600,8 +697,9 @@ class Session:
                         hits.append({"index": i, "role": m.get("role"), "text": _text(m.get("content"))[:400]})
                 for f in self.folds:
                     if q in str(f["summary"]).lower():
-                        hits.append({"index": f"fold[{f['start']},{f['end']})", "role": "summary",
-                                     "text": str(f["summary"])[:400]})
+                        t = int(f.get("tier", 1))
+                        hits.append({"index": f"fold[{f['start']},{f['end']})" + (f" T{t}" if t > 1 else ""),
+                                     "role": "summary", "text": str(f["summary"])[:400]})
             # report the total when the hit list is capped, with the limit that shows the rest
             out = {"query": q, "total": len(hits), "limit": limit, "hits": hits[:limit]}
             if len(hits) > limit:
@@ -852,12 +950,18 @@ def _truncate_summary(text: str, max_chars: int) -> str:
     return text[:cut] + marker
 
 
-def _summarize(svc, msgs: list, cancel, max_new: int = SUMMARY_MAX_NEW) -> str:
+def _summarize(svc, msgs: list, cancel, max_new: int = SUMMARY_MAX_NEW, tier: int = 1) -> str:
     """A nested generation through the same engine: the range in, one high-fidelity summary out.  Runs between
     tool rounds, when the engine is idle (the outer round's "done" already arrived).  `max_new` is the summary
-    budget - proportional to the span's mass, never the flat cap alone."""
+    budget - proportional to the span's mass, never the flat cap alone.  `tier` > 1 means the input is earlier
+    summaries, not raw conversation, and the prompt says so."""
     body = "\n\n".join(f"[{m.get('role')}]\n{_text(m.get('content'))}" for m in msgs)
-    prompt = [{"role": "system", "content": SUMMARY_SYSTEM},
+    sys_prompt = SUMMARY_SYSTEM
+    if tier > 1:
+        sys_prompt += (f" The input below is not raw conversation but earlier T{tier - 1} summaries of "
+                       f"conversation ranges; produce one summary that preserves everything they contain, "
+                       f"merging and deduplicating where they overlap.")
+    prompt = [{"role": "system", "content": sys_prompt},
               {"role": "user", "content": "Summarize this conversation range:\n\n" + body}]
     ids, thinking, _ = svc.prepare(prompt, None, {}, max_new, cancel=cancel)
     out = []
@@ -876,6 +980,12 @@ def _compress(svc, sess: Session, messages: list, args, cancel, force: bool = Fa
         start, end = int(args.get("start", -1)), int(args.get("end", -1))
     except (TypeError, ValueError):
         return "compress needs integer start and end"
+    try:
+        tier = int(args.get("tier", 0)) or None
+    except (TypeError, ValueError):
+        tier = None
+    if tier is not None and not 1 <= tier <= MAX_TIER:
+        return f"compress: tier must be 1..{MAX_TIER}"
     def gate(msg: str) -> str:
         # a recoverable refusal (not a breaker/empty failure): it arms the nudge damper, not the breaker
         sess.note_gate_refusal()
@@ -902,9 +1012,56 @@ def _compress(svc, sess: Session, messages: list, args, cancel, force: bool = Fa
                 f"failed summaries); no summary request was sent and nothing was folded.{cause} It disarms on "
                 f"one successful fold or after {int(BREAKER_DECAY_S // 60)} minutes without a failing call")
     with sess.lock:
-        for f in sess.folds:
+        folds = list(sess.folds)
+    # folds hidden under a live parent are not candidates: only the top of each ladder can be re-folded
+    hidden = set()
+    for f in folds:
+        if int(f.get("tier", 1)) > 1:
+            for c in f.get("children") or []:
+                hidden.add((int(c["start"]), int(c["end"])))
+    live_folds = [f for f in folds if (int(f["start"]), int(f["end"])) not in hidden]
+    if tier is None:
+        # auto-detect: a range that exactly covers a contiguous run of same-tier live folds is a re-summary
+        # (tier t+1); anything else is a tier-1 fold of raw messages
+        inside = [f for f in live_folds if start < int(f["end"]) and end > int(f["start"])]
+        covered = set()
+        for f in inside:
+            covered.update(range(max(start, int(f["start"])), min(end, int(f["end"]))))
+        tiers = {int(f.get("tier", 1)) for f in inside}
+        if inside and len(tiers) == 1 and covered == set(range(start, end)):
+            if max(tiers) >= MAX_TIER:
+                return gate(f"compress: range [{start},{end}) is already folded at the maximum tier T{MAX_TIER}")
+            tier = max(tiers) + 1
+        else:
+            tier = 1
+    if tier == 1:
+        for f in folds:
             if start < int(f["end"]) and end > int(f["start"]):
-                return gate(f"compress: range [{start},{end}) overlaps the existing fold [{f['start']},{f['end']})")
+                t = int(f.get("tier", 1))
+                return gate(f"compress: range [{start},{end}) overlaps the existing fold "
+                            f"[{f['start']},{f['end']})" + (f" (T{t})" if t > 1 else ""))
+    else:
+        children = sorted((f for f in live_folds
+                           if int(f.get("tier", 1)) == tier - 1
+                           and start <= int(f["start"]) and int(f["end"]) <= end),
+                          key=lambda f: int(f["start"]))
+        others = [f for f in live_folds
+                  if not any(f is c for c in children)
+                  and start < int(f["end"]) and end > int(f["start"])]
+        if others:
+            f = others[0]
+            return gate(f"compress: range [{start},{end}) overlaps fold [{f['start']},{f['end']}) which is not a "
+                        f"tier-{tier - 1} fold - a T{tier} fold must cover only tier-{tier - 1} folds")
+        covered = set()
+        for f in children:
+            covered.update(range(int(f["start"]), int(f["end"])))
+        if not children or covered != set(range(start, end)):
+            return gate(f"compress: a T{tier} fold's range must exactly cover a contiguous run of tier-{tier - 1} "
+                        f"folds - [{start},{end}) also holds live messages or folds of another tier; fold those "
+                        f"first (acp_status lists the folds and the hierarchical_ranges)")
+        if len(children) < HIER_MIN_FOLDS and not force:
+            return gate(f"compress: a T{tier} fold needs at least {HIER_MIN_FOLDS} tier-{tier - 1} folds to be "
+                        f"worth a re-summary; [{start},{end}) covers only {len(children)}")
     prot = sorted((protected_indexes(messages) | _pinned_indexes(messages) | protected_tool_indexes(messages))
                   & set(range(start, end)))
     if prot:
@@ -928,7 +1085,13 @@ def _compress(svc, sess: Session, messages: list, args, cancel, force: bool = Fa
         # turn's sibling tool outputs; older compress exchanges fold like ordinary messages
         return gate(f"compress: range [{start},{end}) contains one of the newest {COMPRESS_KEEP_RECENT} compress "
                     f"exchanges (messages {hit}) - those stay unfolded as working memory; fold an older range")
-    span = messages[start:end]
+    if tier == 1:
+        span = messages[start:end]
+    else:
+        # a higher-tier fold replaces the children's summary messages on the wire: summarize those
+        span = [{"role": "system",
+                 "content": f"[compressed messages {int(f['start'])}..{int(f['end']) - 1}]\n{f['summary']}"}
+                for f in children]
     span_chars = sum(len(_text(m.get("content"))) for m in span)
     # the span's full wire mass (roles, tool_calls JSON, everything the fold replaces): a landed summary
     # longer than this would GROW the prompt, so it is capped at it
@@ -945,7 +1108,7 @@ def _compress(svc, sess: Session, messages: list, args, cancel, force: bool = Fa
                 f"current compressible ranges), or continue the task without compressing. "
                 f"Rejected payload starts: {preview!r}")
     max_new = max(SUMMARY_MIN_NEW, min(SUMMARY_MAX_NEW, span_chars // SUMMARY_SPAN_DIVISOR))
-    summary = _summarize(svc, span, cancel, max_new)
+    summary = _summarize(svc, span, cancel, max_new, tier=tier)
     if cancel.is_set():
         # client teardown is not a provider failure: it must not feed the breaker streak (a cancelled summary
         # would otherwise arm the breaker on disconnects and block real retries); the one-shot re-inject still
@@ -970,14 +1133,22 @@ def _compress(svc, sess: Session, messages: list, args, cancel, force: bool = Fa
         # so no part (a tool call's multi-line JSON) is sliced mid-brace
         summary = _truncate_summary(summary, span_mass)
     with sess.lock:
-        sess.folds.append({"start": start, "end": end, "summary": summary,
-                           "hash": _range_hash(messages, start, end)})
+        fold = {"start": start, "end": end, "summary": summary,
+                "hash": _range_hash(messages, start, end), "tier": tier}
+        if tier > 1:
+            fold["children"] = [{"start": int(f["start"]), "end": int(f["end"]), "hash": f.get("hash")}
+                                for f in children]
+        sess.folds.append(fold)
         sess.folds.sort(key=lambda f: int(f["start"]))
         sess.fail_streak = 0
         sess.fail_cause = ""
         sess.gate_streak = 0            # a landed fold disarms the nudge damper
         sess.reinject = False
         sess.save()
+    if tier > 1:
+        return (f"folded {len(children)} tier-{tier - 1} summaries covering messages [{start},{end}) into a "
+                f"T{tier} summary of {len(summary)} chars; the tier-{tier - 1} summaries are no longer sent "
+                f"(decompress [{start},{end}) restores them; decompress a child range restores its exact messages)")
     return (f"folded messages [{start},{end}) into a {len(summary)}-char summary; "
             "they are no longer sent to the model (decompress restores them)")
 
