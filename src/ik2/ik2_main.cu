@@ -30,6 +30,7 @@
 #endif  // STRATA_USE_HIP
 #include "strata/artifact/gguf_reader.hpp"
 #include "ik2_qwen4.cuh"
+#include "ik2_tma.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -1853,18 +1854,23 @@ struct ExpertCache {
     }
     bool has(int l, int e) const { return loc[l * E + e] >= 0; }
     void copy_in(const Layer& Ly, int e, uint8_t* dst, cudaStream_t st) {
+        // (SM120+ with IK2_TMA_H2D=1: cp.async.bulk host->VRAM, 52.2 GB/s per blackwellsmatter.com note #011;
+        // Ly.host is pinned, so it is TMA-eligible.  Anything unaligned / small falls back to the DMA copy)
+        auto h2d = [&](void* d, const void* h, size_t b) {
+            if (!ik2_tma_h2d_async(d, h, b, st)) CU(cudaMemcpyAsync(d, h, b, cudaMemcpyHostToDevice, st));
+        };
         if (tp >= 0) {   // (gate's half, up's half, down's half, packed)
             size_t off = 0;
             for (int r = 0; r < 3; ++r) {
                 size_t o, b;
                 tp_part(Ly, tp, r, o, b);
-                CU(cudaMemcpyAsync(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r] + o, b, cudaMemcpyHostToDevice, st));
+                h2d(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r] + o, b);
                 off += b, bytes_up += b;
             }
             return;
         }
         if (Ly.host_contig) {
-            CU(cudaMemcpyAsync(dst, Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes, cudaMemcpyHostToDevice, st));
+            h2d(dst, Ly.host[0] + (size_t) e * Ly.slot_bytes, Ly.slot_bytes);
             bytes_up += Ly.slot_bytes;
             return;
         }
@@ -1924,7 +1930,7 @@ struct ExpertCache {
 #else
         size_t off = 0;
         for (int r = 0; r < 3; ++r) {
-            CU(cudaMemcpyAsync(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r], cudaMemcpyHostToDevice, st));
+            h2d(dst + off, Ly.host[r] + (size_t) e * Ly.stride[r], Ly.eb[r]);
             off += Ly.eb[r];
             bytes_up += Ly.eb[r];
         }

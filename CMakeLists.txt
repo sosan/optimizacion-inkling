@@ -18,7 +18,7 @@ option(STRATA_HIP_IK2_SPIKE "Also build the RDNA4 expert GEMM benchmark" OFF)
 
 find_package(Threads REQUIRED)
 
-set(IK2_GPU_SOURCES src/ik2/ik2_kernels.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_qwen4.cu)
+set(IK2_GPU_SOURCES src/ik2/ik2_kernels.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_qwen4.cu src/ik2/ik2_tma.cu)
 # llama.cpp's IQ / native GGUF dot kernels (issue #19: the fused path for small quants).
 set(IQ_GPU_SOURCES src/kernels/cuda/iq_kernels.cu src/kernels/cuda/native_mmvq.cu)
 
@@ -62,6 +62,7 @@ add_executable(inkling-custom-engine
   src/ik2/ik2_main.cu
   src/ik2/ik2_draft.cu
   src/ik2/ik2_qwen4.cu
+  src/ik2/ik2_tma.cu
   src/ik2/ik2_cpu.cpp
 )
 target_include_directories(inkling-custom-engine PRIVATE
@@ -96,6 +97,11 @@ else()
   target_include_directories(ik2_pf_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" ${IK2_GPU_INCLUDE})
   target_link_libraries(ik2_pf_bench PRIVATE inkling_custom_kernels ${IK2_GPU_BLAS} Threads::Threads)
+  # sm_120+ TMA host->VRAM parity (src/ik2/ik2_tma.cu); passes trivially off Blackwell / without IK2_TMA_H2D
+  add_executable(ik2_tma_test tests/ik2_tma_test.cu src/ik2/ik2_tma.cu)
+  target_include_directories(ik2_tma_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" ${IK2_GPU_INCLUDE})
+  target_link_libraries(ik2_tma_test PRIVATE ${IK2_GPU_BLAS} Threads::Threads)
 endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
