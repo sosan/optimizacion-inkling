@@ -15,6 +15,17 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_kernels.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/iq_kernels.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/native_mmvq.cu"
+  # Strata kernel set the qwen4 path calls (same list as root CMakeLists STRATA_KERNEL_SOURCES):
+  # gdn recurrence/conv/norms, qsa cache+selection, elementwise, bf16 gemv, rope, router top-k.
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/gdn.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/qsa.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/elementwise.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/bf16_gemv.cu"
+  # fp32-activation bf16-weight GEMV used by the qwen4 router/MTP/PLE paths (naive impl;
+  # the optimized one lives in engine/src/kernels/cuda/native_bf16.cu with engine-only deps).
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/bf16_gemv_fp32.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/rope.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/router_top10.cu"
   # qwen4-35b-a3b compute path (Etapa 1 GDN + Etapa 2 proj/binding/state/QSA/MoE + layer/model + MTP + PLE + prefill)
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_gdn.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_proj.cu"

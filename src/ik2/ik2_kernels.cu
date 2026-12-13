@@ -31,6 +31,8 @@ void check(const char* what) {
     }
 }
 
+}  // namespace (anonymous): gemm16 must have external linkage to match ik2_kernels.cuh
+
 void gemm16(cublasHandle_t blas, const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy,
             float beta) {
     const float one = 1.0f;
@@ -42,6 +44,8 @@ void gemm16(cublasHandle_t blas, const uint16_t* W, int N, int Kd, const uint16_
         std::abort();
     }
 }
+
+namespace {
 
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ uint16_t f2h(float f) { return __half_as_ushort(__float2half_rn(f)); }
