@@ -233,11 +233,36 @@ y el MoE, el `layout.hpp` del engine (que es el que trae `qsa_shapes`) hace falt
 Sincronizar **todo** `include/strata/` con el engine es un trabajo aparte, y conviene hacerlo antes de que
 la ruta qwen4 dependa de mas cabeceras: cada `.cu` que se trae del engine arrastra las suyas.
 
+## PLE (n-gram) de la capa 2
+
+`src/ik2/ik2_qwen4_ple.cuh` + `ik2_qwen4_ple_ref.cuh` (host) + `ik2_qwen4_ple_device.cu` (device, copia de
+`engine/src/kernels/cuda/ple.cu`). El hash canónico vive en `src/ik2/ik2_qwen4_ngram.cpp`
+(`strata::kernels::ngram_rows` / `ngram_mixed` / `iq4nl_dequant_row`), sacado de
+`engine/src/kernels/ngram.cpp`: la ventana es `[token, predicción más reciente, predicción anterior]`
+(token PRIMERO), `prev` va del más viejo al más nuevo, el corte guarda EOS 248044, y las ventanas se usan
+como PREFIJOS (bigram heads 0..7, trigram 8..15). La conv es dilación 3, layout `hist[row + NG_HIST*canal]`,
+y ya aplica SiLU. Test: `tests/ik2_qwen4_ple_test.cpp`.
+
+## Bloque MTP
+
+`src/ik2/ik2_qwen4_mtp.{cuh,cu}` + `ik2_qwen4_mtp_ref.cuh`. Pipeline: `enorm(emb) + hnorm(hidden previo)` →
+concat 2d → `eh_proj` (BF16, `bf16_gemv_fp32_mmvf`) → bloque de atención → `hnorm` → cabeza compartida.
+`kPleEosTokenId = 248044`. Test: `tests/ik2_qwen4_mtp_test.cpp`.
+
+## Prefill (chunk de T tokens)
+
+`src/ik2/ik2_qwen4_prefill.{cuh,cu}` + `ik2_qwen4_prefill_ref.cuh`. Cuatro kernels, cada uno la forma por
+lotes de su contraparte de decode: `gdn_gates` (softplus saturado a 20), `gdn_conv` (4 taps causales, SiLU
+sobre la salida completa, history `hist[ch*3 + k]`), `gdn_l2` (solo cabezas q/k, las v no), `gdn_recurrence`
+(cadena serial por chunk, pairing q/k→v por MÓDULO, estado `(S, HV, S)` con j más rápido, salida × 1/√S) y
+`route` (softmax sobre todos los expertos, top-k con empate al id MENOR, pesos renormalizados sobre los
+seleccionados; una warp por token, probabilidades en registros). Test: `tests/ik2_qwen4_prefill_test.cpp`.
+
 ## Compilar y probar
 
 ```bash
 cmake -S . -B build && cmake --build build          # los .cu nuevos van en inkling_custom_kernels
-ctest --test-dir build -R ik2_qwen4_gdn            # la semantica de la capa, sin GPU
+ctest --test-dir build -R ik2_qwen4                 # semantica de capa/PLE/MTP/prefill, sin GPU
 ```
 
-La mitad de device (`src/ik2/ik2_qwen4_gdn.cu`) necesita CUDA; la de referencia y el test, no.
+La mitad de device (`src/ik2/ik2_qwen4_*.cu`) necesita CUDA; la de referencia y los tests, no.

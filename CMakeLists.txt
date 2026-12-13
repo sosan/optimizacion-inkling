@@ -84,9 +84,13 @@ add_executable(inkling-custom-engine
   src/ik2/ik2_qwen4_moe.cu
   src/ik2/ik2_qwen4_experts.cu
   src/ik2/ik2_qwen4_layer.cu
+  src/ik2/ik2_qwen4_mtp.cu
+  src/ik2/ik2_qwen4_ple_device.cu
+  src/ik2/ik2_qwen4_prefill.cu
   src/ik2/ik2_qwen4_model.cu
   src/ik2/ik2_qwen4_geom.cpp
   src/ik2/ik2_qwen4_bind.cpp
+  src/ik2/ik2_qwen4_ngram.cpp
   src/ik2/ik2_cpu.cpp
 )
 target_include_directories(inkling-custom-engine PRIVATE
@@ -220,6 +224,22 @@ add_executable(ik2_qwen4_layer_test tests/ik2_qwen4_layer_test.cpp)
 target_include_directories(ik2_qwen4_layer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 target_sources(ik2_qwen4_layer_test PRIVATE src/ik2/ik2_qwen4_geom.cpp)
 add_test(NAME ik2_qwen4_layer_test COMMAND ik2_qwen4_layer_test)
+
+add_executable(ik2_qwen4_ple_test
+  tests/ik2_qwen4_ple_test.cpp
+  src/ik2/ik2_qwen4_ngram.cpp)
+target_include_directories(ik2_qwen4_ple_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_ple_test COMMAND ik2_qwen4_ple_test)
+
+add_executable(ik2_qwen4_prefill_test tests/ik2_qwen4_prefill_test.cpp)
+target_include_directories(ik2_qwen4_prefill_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_prefill_test COMMAND ik2_qwen4_prefill_test)
+
+add_executable(ik2_qwen4_mtp_test tests/ik2_qwen4_mtp_test.cpp)
+target_include_directories(ik2_qwen4_mtp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_mtp_test COMMAND ik2_qwen4_mtp_test)
 
 add_executable(ik2_qwen4_proj_test tests/ik2_qwen4_proj_test.cpp)
 target_include_directories(ik2_qwen4_proj_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
