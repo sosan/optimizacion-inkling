@@ -1,0 +1,224 @@
+// ik2_qwen4_ple_test.cpp - the PLE's hash and its block, on the host.
+//
+// The hash is the one place in this model where a wrong bit is silently plausible, so the test asserts each
+// of its properties as OBSERVABLE behaviour - not the implementation.
+#include "ik2_qwen4_ple_ref.cuh"
+
+#include <cstdio>
+#include <vector>
+
+#define CHECK(cond) do { if (!(cond)) { std::fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); return 1; } } while (0)
+
+namespace {
+
+constexpr float kEps = 1e-6f;
+
+}  // namespace
+
+int main() {
+    using namespace ik2::qwen4;
+
+    // ---- the hash is XOR, not sum.
+    {
+        const uint64_t mult[3] = {5, 5, 7};
+        const int64_t ctx[3] = {1, 1, 2};
+        // Under XOR: (1*5) ^ (1*5) ^ (2*7) = 0 ^ 14 = 14.
+        // Under sum: 5 + 5 + 14 = 24.
+        CHECK(ref::ngram_mixed(ctx, mult, 3) == 14);
+    }
+
+    // ---- the rows: the modulo, not a mask.  The vocab sizes are not powers of two, so `& (v-1)` would be
+    // a different function; with a vocab of 20000003 the two disagree on most inputs.
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        // A vocab that is not a power of two, so a mask is visibly wrong.
+        strata::kernels::PleConsts t = c;
+        t.vocab[0] = 20000003;
+        t.offset[0] = 0;
+        const int32_t tokens[1] = {7};
+        const int32_t prev[2] = {3, 5};
+        uint32_t out[kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev, 1, t, out);
+        CHECK(out[0] < t.vocab[0]);
+        // Recompute by hand: the window is [token, newest predecessor, older predecessor], and `prev` is
+        // OLDEST FIRST, so the newest predecessor is prev[1].  The bigram window is the window's first two.
+        const int64_t ctx[2] = {tokens[0], prev[1]};
+        const uint64_t m = ref::ngram_mixed(ctx, t.mult, 2);
+        CHECK(out[0] == static_cast<uint32_t>(t.offset[0] + m % t.vocab[0]));
+        // A mask would give a different answer for at least one of the heads.
+        const uint64_t masked = m & (t.vocab[0] - 1);
+        CHECK(masked != m % t.vocab[0]);
+    }
+
+    // ---- a missing predecessor is TOKEN_NULL (t < 0), and token id 0 is a REAL token.
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        const int32_t tokens[1] = {0};          // token id 0 is real
+        const int32_t prev[2] = {kPleTokenNull, 4};
+        uint32_t out[kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev, 1, c, out);
+        // The null is at the OLDEST position, so the cut reaches only the trigram window: the bigram window
+        // is [token, newest predecessor], which the null does not touch.
+        const int32_t prev2[2] = {3, 4};
+        uint32_t out2[kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev2, 1, c, out2);
+        CHECK(out[0] == out2[0]);                       // the bigram heads are untouched
+        CHECK(out[kPleNHeads - 1] != out2[kPleNHeads - 1]);   // the trigram heads see the cut
+    }
+
+    // ---- the cut propagates BACKWARDS through the window: an EOS at the NEWEST position reaches the
+    // older one too, so the bigram window changes as well.
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        const int32_t tokens[1] = {5};
+        const int32_t eos_newest[2] = {4, kPleEosTokenId};
+        const int32_t plain[2] = {4, 9};
+        uint32_t a[kPleNHeads] = {}, b[kPleNHeads] = {};
+        ref::ngram_rows(tokens, eos_newest, 1, c, a);
+        ref::ngram_rows(tokens, plain, 1, c, b);
+        CHECK(a[0] != b[0]);                                   // the bigram window changed
+        CHECK(a[kPleNHeads - 1] != b[kPleNHeads - 1]);         // and the trigram one
+    }
+
+    // ---- an EOS at the OLDEST position reaches only the trigram window (the bigram window is
+    // [token, newest predecessor]).
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        const int32_t tokens[1] = {11};
+        const int32_t with_eos[2] = {kPleEosTokenId, 4};
+        const int32_t without[2] = {3, 4};
+        uint32_t a[kPleNHeads] = {}, b[kPleNHeads] = {};
+        ref::ngram_rows(tokens, with_eos, 1, c, a);
+        ref::ngram_rows(tokens, without, 1, c, b);
+        CHECK(a[0] == b[0]);
+        CHECK(a[kPleNHeads - 1] != b[kPleNHeads - 1]);
+    }
+
+    // ---- the token's OWN eos does not cut its own context: only the predecessors are examined.
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        const int32_t eos_token[1] = {kPleEosTokenId};
+        const int32_t prev[2] = {3, 4};
+        uint32_t a[kPleNHeads] = {};
+        ref::ngram_rows(eos_token, prev, 1, c, a);
+        const int32_t other[1] = {12};
+        uint32_t b[kPleNHeads] = {};
+        ref::ngram_rows(other, prev, 1, c, b);
+        CHECK(a[0] != b[0]);   // the token itself is in the mix, so the rows differ
+    }
+
+    // ---- the IQ4_NL codebook has no -8 in this version of ggml.
+    {
+        CHECK(ref::iq4nl_code(0) == -127);
+        CHECK(ref::iq4nl_code(7) == -10);
+        CHECK(ref::iq4nl_code(8) == 1);
+        CHECK(ref::iq4nl_code(15) == 113);
+    }
+
+    // ---- the nibble order is SPLIT-HALF: byte j carries elements j and j+16, not 2j and 2j+1.
+    {
+        std::vector<uint8_t> row(90, 0);
+        // Block 0: the scale is an FP16 (1.0 is 0x3C00).  Two bytes with four DIFFERENT codebook values, so
+        // the split-half order and the interleaved order cannot be confused:
+        //   byte 0 = 0x08 -> low nibble 8 (value 1),   high nibble 0 (value -127)
+        //   byte 1 = 0x72 -> low nibble 2 (value -83),  high nibble 7 (value -10)
+        row[0] = 0x00;
+        row[1] = 0x3C;
+        row[2] = 0x08;
+        row[3] = 0x72;
+        std::vector<float> out(kPleHeadDim, 0.0f);
+        ref::iq4nl_dequant_row(row.data(), out.data());
+        // The nibble order is SPLIT-HALF: byte j carries element j and element j+16 - not 2j and 2j+1.  The
+        // interleaved reading would put the high nibble on element 1, and produce a perfectly plausible
+        // embedding of the wrong 160 values.
+        CHECK(out[0] == 1.0f);      // byte 0's low nibble
+        CHECK(out[1] == -83.0f);    // byte 1's low nibble, NOT byte 0's high nibble
+        CHECK(out[16] == -127.0f);  // byte 0's high nibble, on element 16 and not on element 1
+        CHECK(out[17] == -10.0f);   // byte 1's high nibble
+    }
+
+    // ---- the block: the result is hidden + gated + silu(conv), and the conv input is NORMALIZED.
+    {
+        const int n_embd = kPleNEmbD, hc_dim = kPleHcDim;
+        strata::kernels::PleWeights w;
+        std::vector<uint16_t> key(static_cast<size_t>(hc_dim) * n_embd, 0);
+        std::vector<uint16_t> val(static_cast<size_t>(n_embd) * n_embd, 0);
+        std::vector<float> nkey(static_cast<size_t>(hc_dim), 1.0f);
+        std::vector<float> nquery(static_cast<size_t>(hc_dim), 1.0f);
+        std::vector<float> nconv(static_cast<size_t>(hc_dim), 1.0f);
+        std::vector<uint16_t> conv_w(static_cast<size_t>(kPleConvKernel) * hc_dim, 0);
+        w.key_bf16 = key.data();
+        w.value_bf16 = val.data();
+        w.norm_key = nkey.data();
+        w.norm_query = nquery.data();
+        w.norm_conv = nconv.data();
+        w.conv1d_f16 = conv_w.data();
+
+        // The key projection's row 0 is all ones, so key[0] is the sum of the embedding.
+        for (int i = 0; i < n_embd; ++i) key[static_cast<size_t>(i)] = 0x3F80;
+        // The value projection's row 0 is all ones too.
+        for (int i = 0; i < n_embd; ++i) val[static_cast<size_t>(i)] = 0x3F80;
+
+        std::vector<float> emb(static_cast<size_t>(n_embd), 1.0f);
+        std::vector<float> hidden(static_cast<size_t>(hc_dim), 0.0f);
+        std::vector<float> hist(static_cast<size_t>(kPleHist) * hc_dim, 0.0f);
+
+        strata::kernels::PleOut out;
+        std::vector<float> key_o(static_cast<size_t>(hc_dim)), value_o(static_cast<size_t>(n_embd));
+        std::vector<float> gate_o(static_cast<size_t>(kPleHc)), gated_o(static_cast<size_t>(hc_dim));
+        std::vector<float> norm_o(static_cast<size_t>(hc_dim)), conv_o(static_cast<size_t>(hc_dim));
+        std::vector<float> result_o(static_cast<size_t>(hc_dim));
+        out.key = key_o.data();
+        out.value = value_o.data();
+        out.gate = gate_o.data();
+        out.gated = gated_o.data();
+        out.normalized = norm_o.data();
+        out.conv = conv_o.data();
+        out.result = result_o.data();
+
+        ref::ple_block(w, emb.data(), hidden.data(), hist.data(), out, kEps);
+
+        // The embedding is all ones and the key weight's row 0 is all ones, so the key's row 0 is n_embd
+        // before the norm.  The grouped norm divides the STREAM by its RMS, and the stream holds one
+        // non-zero out of n_embd, so the peak comes out at sqrt(n_embd).
+        CHECK(std::abs(key_o[0] - std::sqrt(static_cast<float>(n_embd))) < 1e-2f);
+        // The value is NOT normalised: its row 0 is the plain sum, n_embd.
+        CHECK(std::abs(value_o[0] - static_cast<float>(n_embd)) < 1e-3f);
+        // The gate is a sigmoid of a signed square root, so it is in (0, 1) and never exactly 0 or 1.
+        for (int c = 0; c < kPleHc; ++c) CHECK(gate_o[c] > 0.0f && gate_o[c] < 1.0f);
+        // The gated row is the value broadcast over the streams, times the gate.
+        CHECK(std::abs(gated_o[0] - value_o[0] * gate_o[0]) < 1e-4f);
+        // The normalized row is the grouped norm of the gated one, so its stream has unit RMS - that is the
+        // property, and it holds whatever the gated row was.
+        {
+            double sum = 0;
+            for (int d = 0; d < n_embd; ++d) sum += static_cast<double>(norm_o[d]) * norm_o[d];
+            const double rms = std::sqrt(sum / n_embd);
+            CHECK(std::abs(rms - 1.0) < 1e-3);
+        }
+        // The conv is zero (the weight is zero and the history is zero), so silu(0) = 0 and the result is
+        // hidden + gated.
+        CHECK(std::abs(conv_o[0]) < 1e-6f);
+        CHECK(std::abs(result_o[0] - (hidden[0] + gated_o[0])) < 1e-4f);
+    }
+
+    // ---- the history advance shifts the rows and appends the new one.
+    {
+        const int hc_dim = kPleHcDim;
+        // The layout is `hist[row + NG_HIST*channel]`: the row varies fastest inside each channel.
+        std::vector<float> hist(static_cast<size_t>(kPleHist) * hc_dim, 0.0f);
+        for (int c = 0; c < hc_dim; ++c)
+            for (int r = 0; r < kPleHist; ++r)
+                hist[static_cast<size_t>(c) * kPleHist + r] = static_cast<float>(r + 1);
+        std::vector<float> normalized(static_cast<size_t>(hc_dim), 99.0f);
+        ref::ple_history_advance(hist.data(), normalized.data());
+        // The oldest row is gone: row 0 now holds what row 1 held.
+        CHECK(hist[0] == 2.0f);
+        // The new row is the LAST one of every channel.
+        CHECK(hist[static_cast<size_t>(kPleHist - 1)] == 99.0f);
+        CHECK(hist[static_cast<size_t>(1) * kPleHist + kPleHist - 1] == 99.0f);
+    }
+
+    std::printf("ik2_qwen4_ple_test: all OK\n");
+    return 0;
+}
