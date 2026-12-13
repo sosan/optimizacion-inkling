@@ -1,0 +1,555 @@
+// src/ik2/ik2_qwen4_model.cu - the qwen4exp model: the weights on the device, the states and the sequence.
+#include "ik2_qwen4_model.cuh"
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+
+#include <cuda_runtime.h>
+#include <cublas_v2.h>
+
+#include "ik2_kernels.cuh"
+#include "strata/core/layout.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/qsa.hpp"
+
+namespace ik2::qwen4 {
+
+namespace {
+
+/// The bytes one tensor holds in the file, from its type.
+///
+/// The same arithmetic ik2's `load_mat` does: a quantized tensor is a run of blocks, so its size is
+/// (elements / block values) * block bytes.  A plain F16 or F32 tensor is its elements * 2 or 4.
+bool tensor_bytes_of(const TensorView& t, uint64_t& out) {
+    const uint64_t n = t.elements();
+    switch (t.type) {
+        case 0:   // F32
+            out = n * 4;
+            return true;
+        case 1:   // F16
+        case 30:  // BF16
+            out = n * 2;
+            return true;
+        default: {
+            int elems = 0, bytes = 0;
+            if (!strata::block_geometry(t.type, elems, bytes)) return false;
+            if (elems <= 0 || n % (uint64_t) elems) return false;
+            out = n / (uint64_t) elems * (uint64_t) bytes;
+            return true;
+        }
+    }
+}
+
+/// Copies a tensor's bytes to the device through one staging buffer, and reads it in the form its consumer wants.
+///
+/// The staging buffer is the load's whole cost: 41 layers times ~9 tensors is 371 copies, and they can all go
+/// through one buffer rather than 371 allocations.
+struct Loader {
+    uint8_t* stage = nullptr;
+    uint64_t stage_bytes = 0;
+
+    uint8_t* upload(const TensorView& t, uint64_t bytes, std::string& err) {
+        if (!t.data) {
+            err = "the tensor has no bytes";
+            return nullptr;
+        }
+        if (bytes > stage_bytes) {
+            if (stage) cudaFree(stage);
+            stage = nullptr;
+            stage_bytes = 0;
+            if (cudaMalloc(&stage, bytes) != cudaSuccess) {
+                err = "the staging buffer of " + std::to_string(bytes) + " bytes could not be allocated";
+                return nullptr;
+            }
+            stage_bytes = bytes;
+        }
+        if (cudaMemcpy(stage, t.data, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "the tensor's bytes could not be copied to the device";
+            return nullptr;
+        }
+        return stage;
+    }
+
+    /// The four forms the binding's `Read` names, and the difference between them is the difference between
+    /// reading a BF16 vector as F32 (which walks twice its length inside a 4.5 GiB arena without faulting)
+    /// and reading it right.
+    void* read(const TensorView& t, Read how, uint64_t n_out, uint64_t n_in, std::string& err) {
+        const uint64_t n = n_out * n_in;
+        uint64_t bytes = 0;
+        if (!tensor_bytes_of(t, bytes)) {
+            err = "the tensor's type " + std::to_string(t.type) + " has no block geometry";
+            return nullptr;
+        }
+        void* out = nullptr;
+        if (how == Read::kMatBF16 || how == Read::kVecBF16) {
+            // the bits, verbatim: a BF16 weight is read by a GEMV that takes it as 2 B/elem over an F32
+            // activation, and re-rounding it to FP16 would change the arithmetic
+            if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
+            const uint8_t* p = upload(t, bytes, err);
+            if (!p || cudaMemcpy(out, p, n * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                if (out) cudaFree(out);
+                return nullptr;
+            }
+            return out;
+        }
+        if (how == Read::kMatF32 || how == Read::kVecF32) {
+            if (cudaMalloc(&out, n * 4) != cudaSuccess) return nullptr;
+            if (cudaMemcpy(out, t.data, n * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(out);
+                return nullptr;
+            }
+            return out;
+        }
+        // kMatF16: a plain F16 tensor is copied, a quantized one is DEQUANTIZED here, once, at load time
+        if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
+        if (t.type == 1) {
+            if (cudaMemcpy(out, t.data, n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(out);
+                return nullptr;
+            }
+            return out;
+        }
+        const uint8_t* p = upload(t, bytes, err);
+        if (!p) {
+            cudaFree(out);
+            return nullptr;
+        }
+        const int bv = k::block_values((int) t.type);
+        if (bv <= 0 || n % (uint64_t) bv) {
+            err = "the tensor's width is not a whole number of blocks (" + std::to_string(n) + " values)";
+            cudaFree(out);
+            return nullptr;
+        }
+        k::decode_f16((int) t.type, p, (size_t) n, (uint16_t*) out, nullptr);
+        return out;
+    }
+
+    ~Loader() {
+        if (stage) cudaFree(stage);
+    }
+};
+
+/// One layer's weights, bound to the device pointers its halves read.
+bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Layer& out, Loader& ld, std::string& err) {
+    const std::string p = "blk." + std::to_string(l) + ".";
+    const TensorView* t[16];
+    const char* names[16];
+    int n = 0;
+    auto want = [&](const char* suffix) {
+        names[n] = suffix;
+        t[n] = nullptr;
+        ++n;
+    };
+
+    // ---- the MoE half: every layer has one
+    want("ffn_gate_inp.weight");
+    want("ffn_gate_inp_shexp.weight");
+    want("ffn_gate_shexp.weight");
+    want("ffn_up_shexp.weight");
+    want("ffn_down_shexp.weight");
+    want("ffn_gate_exps.weight");
+    want("ffn_up_exps.weight");
+    want("ffn_down_exps.weight");
+    // ---- the two norms
+    want("attn_norm.weight");
+    want("ffn_norm.weight");
+    // ---- the attention half, whichever it is
+    if (g.is_qsa(l)) {
+        want("attn_q.weight");
+        want("attn_k.weight");
+        want("attn_v.weight");
+        want("attn_output.weight");
+        want("indexer.q_proj.weight");
+        want("indexer.k_proj.weight");
+        want("attn_q_norm.weight");
+        want("attn_k_norm.weight");
+    } else {
+        want("attn_qkv.weight");
+        want("attn_gate.weight");
+        want("ssm_out.weight");
+        want("ssm_alpha.weight");
+        want("ssm_beta.weight");
+        want("ssm_conv1d.weight");
+        want("ssm_norm.weight");
+        want("ssm_dt.bias");
+        want("ssm_a");
+    }
+    const int want_n = n;
+    for (int i = 0; i < want_n; ++i) {
+        t[i] = src.find((p + names[i]).c_str());
+        if (!t[i]) {
+            err = "the file does not carry " + p + names[i];
+            return false;
+        }
+    }
+    int i = 0;
+    const TensorView* router = t[i++];
+    const TensorView* sh_gate = t[i++];
+    const TensorView* s_gate = t[i++];
+    const TensorView* s_up = t[i++];
+    const TensorView* s_down = t[i++];
+    const TensorView* e_gate = t[i++];
+    const TensorView* e_up = t[i++];
+    const TensorView* e_down = t[i++];
+    const TensorView* attn_norm = t[i++];
+    const TensorView* ffn_norm = t[i++];
+
+    // the routed experts stay in the FILE's bytes: they are brought over one expert at a time, when the
+    // router picks them.  Loading them would be 38 GB of FP16.
+    uint64_t ebytes = 0;
+    if (!tensor_bytes_of(*e_gate, ebytes)) {
+        err = "the routed experts' type " + std::to_string(e_gate->type) + " has no block geometry";
+        return false;
+    }
+    if (!expert_type_supported(e_gate->type)) {
+        err = "the routed experts are type " + std::to_string(e_gate->type) +
+              ", which the dequantizer does not know";
+        return false;
+    }
+    if (e_gate->type != e_up->type || e_gate->type != e_down->type) {
+        err = "the routed experts' three tensors are of different types";
+        return false;
+    }
+    out.w.experts.gate = e_gate->data;
+    out.w.experts.up = e_up->data;
+    out.w.experts.down = e_down->data;
+    out.w.experts.type = e_gate->type;
+    out.w.experts.n_embd = g.n_embd;
+    out.w.experts.n_ff = g.n_ff;
+    out.w.experts.n_expert = g.n_expert;
+    out.w.experts.stride = ebytes / (uint64_t) g.n_expert;
+
+    // the MoE half's weights
+    out.w.moe.w_router = (const uint16_t*) ld.read(*router, Read::kMatBF16, g.n_expert, g.n_embd, err);
+    out.w.moe.w_gate_inp_shexp =
+        (const uint16_t*) ld.read(*sh_gate, Read::kVecBF16, g.n_embd, 1, err);
+    out.w.moe.w_gate_shexp = (const uint16_t*) ld.read(*s_gate, Read::kMatF16, g.n_ff_shexp, g.n_embd, err);
+    out.w.moe.w_up_shexp = (const uint16_t*) ld.read(*s_up, Read::kMatF16, g.n_ff_shexp, g.n_embd, err);
+    out.w.moe.w_down_shexp = (const uint16_t*) ld.read(*s_down, Read::kMatF16, g.n_embd, g.n_ff_shexp, err);
+    // the two norms
+    out.w.attn_norm = (const float*) ld.read(*attn_norm, Read::kVecF32, g.n_embd, 1, err);
+    out.w.ffn_norm = (const float*) ld.read(*ffn_norm, Read::kVecF32, g.n_embd, 1, err);
+
+    bool ok = true;
+    for (const void* w : {(const void*) out.w.moe.w_router, (const void*) out.w.moe.w_gate_inp_shexp,
+                          (const void*) out.w.moe.w_gate_shexp, (const void*) out.w.moe.w_up_shexp,
+                          (const void*) out.w.moe.w_down_shexp, (const void*) out.w.attn_norm,
+                          (const void*) out.w.ffn_norm}) {
+        if (!w) ok = false;
+        else out.owned.push_back((void*) w);
+    }
+    if (!ok) {
+        if (err.empty()) err = "a weight could not be read";
+        return false;
+    }
+
+    if (g.is_qsa(l)) {
+        // the full attention: the query AND its gate, the key, the value, the output projection, the indexer's
+        // two BF16 projections and the four norms.
+        const TensorView* q = t[i++];
+        const TensorView* k = t[i++];
+        const TensorView* v = t[i++];
+        const TensorView* o = t[i++];
+        const TensorView* iq = t[i++];
+        const TensorView* ik = t[i++];
+        const TensorView* qn = t[i++];
+        const TensorView* kn = t[i++];
+        out.w.qsa.w_q = (const uint16_t*) ld.read(*q, Read::kMatF16, 2 * g.n_head * g.head_dim, g.n_embd, err);
+        out.w.qsa.w_k = (const uint16_t*) ld.read(*k, Read::kMatF16, g.n_head_kv * g.head_dim, g.n_embd, err);
+        out.w.qsa.w_v = (const uint16_t*) ld.read(*v, Read::kMatF16, g.n_head_kv * g.head_dim, g.n_embd, err);
+        out.w.qsa.w_o = (const uint16_t*) ld.read(*o, Read::kMatF16, g.n_embd, g.n_head * g.head_dim, err);
+        out.w.qsa.w_idxq = (const uint16_t*) ld.read(*iq, Read::kMatBF16, g.idx_q_heads * g.idx_key_dim, g.n_embd, err);
+        out.w.qsa.w_idxk = (const uint16_t*) ld.read(*ik, Read::kMatBF16, g.idx_key_dim, g.n_embd, err);
+        out.w.qsa.q_norm = (const float*) ld.read(*qn, Read::kVecF32, g.head_dim, 1, err);
+        out.w.qsa.k_norm = (const float*) ld.read(*kn, Read::kVecF32, g.head_dim, 1, err);
+        for (const void* w : {(const void*) out.w.qsa.w_q, (const void*) out.w.qsa.w_k, (const void*) out.w.qsa.w_v,
+                              (const void*) out.w.qsa.w_o, (const void*) out.w.qsa.w_idxq,
+                              (const void*) out.w.qsa.w_idxk, (const void*) out.w.qsa.q_norm,
+                              (const void*) out.w.qsa.k_norm}) {
+            if (!w) ok = false;
+            else out.owned.push_back((void*) w);
+        }
+        if (!ok) {
+            if (err.empty()) err = "a QSA weight could not be read";
+            return false;
+        }
+        return true;
+    }
+
+    // the linear attention: the five projections, the closing one and the four scalars
+    const TensorView* qkv = t[i++];
+    const TensorView* gate = t[i++];
+    const TensorView* out_w = t[i++];
+    const TensorView* alpha = t[i++];
+    const TensorView* beta = t[i++];
+    const TensorView* conv = t[i++];
+    const TensorView* norm = t[i++];
+    const TensorView* dt = t[i++];
+    const TensorView* a = t[i++];
+    out.w.gdn.w_qkv = (const uint16_t*) ld.read(*qkv, Read::kMatF16, g.ssm_conv_channels, g.n_embd, err);
+    out.w.gdn.w_gate = (const uint16_t*) ld.read(*gate, Read::kMatF16, g.ssm_value_dim, g.n_embd, err);
+    out.w.gdn.w_out = (const uint16_t*) ld.read(*out_w, Read::kMatF16, g.n_embd, g.ssm_value_dim, err);
+    out.w.gdn.w_alpha = (const uint16_t*) ld.read(*alpha, Read::kMatBF16, g.ssm_v_heads, g.n_embd, err);
+    out.w.gdn.w_beta = (const uint16_t*) ld.read(*beta, Read::kMatBF16, g.ssm_v_heads, g.n_embd, err);
+    out.w.ssm_conv = (const float*) ld.read(*conv, Read::kMatF32, g.ssm_conv_channels, g.ssm_d_conv, err);
+    out.w.ssm_norm = (const float*) ld.read(*norm, Read::kVecF32, g.ssm_value_dim, 1, err);
+    out.w.ssm_dt = (const float*) ld.read(*dt, Read::kVecF32, g.ssm_v_heads, 1, err);
+    out.w.ssm_a = (const float*) ld.read(*a, Read::kVecF32, g.ssm_v_heads, 1, err);
+    for (const void* w : {(const void*) out.w.gdn.w_qkv, (const void*) out.w.gdn.w_gate, (const void*) out.w.gdn.w_out,
+                          (const void*) out.w.gdn.w_alpha, (const void*) out.w.gdn.w_beta,
+                          (const void*) out.w.ssm_conv, (const void*) out.w.ssm_norm, (const void*) out.w.ssm_dt,
+                          (const void*) out.w.ssm_a}) {
+        if (!w) ok = false;
+        else out.owned.push_back((void*) w);
+    }
+    if (!ok) {
+        if (err.empty()) err = "a GDN weight could not be read";
+        return false;
+    }
+    return true;
+}
+
+/// Carves one layer's scratch out of one arena.
+bool alloc_scratch(Qwen4Model& m, std::string& err) {
+    LayerScratch& s = m.scratch;
+    const Geometry& g = m.g;
+    const int64_t ne = g.n_embd, S = g.ssm_state_size, hv = g.ssm_v_heads, hk = g.ssm_k_heads;
+    const int64_t cc = g.ssm_conv_channels, vd = g.ssm_value_dim;
+    // every field of the scratch is a typed pointer (float*, uint16_t*), so the carve is a template: it takes
+    // the field's own address and records it for `qwen4_free`.
+    auto put = [&]<class T>(T*& p, uint64_t bytes) {
+        if (cudaMalloc((void**) &p, bytes) != cudaSuccess) {
+            err = "the scratch could not be allocated";
+            return false;
+        }
+        m.owned.push_back(p);
+        return true;
+    };
+    if (!put(s.h_norm, (uint64_t) ne * 4) || !put(s.h_norm16, (uint64_t) ne * 2) ||
+        !put(s.attn_out, (uint64_t) ne * 4) || !put(s.h_mid, (uint64_t) ne * 4) ||
+        !put(s.f_norm, (uint64_t) ne * 4) || !put(s.f_norm16, (uint64_t) ne * 2) ||
+        !put(s.moe_out, (uint64_t) ne * 4) || !put(s.proj, (uint64_t) ne * 4) ||
+        !put(s.proj16, (uint64_t) ne * 2))
+        return false;
+    // the GDN half
+    if (!put(s.gdn.qkv, (uint64_t) cc * 4) || !put(s.gdn.alpha, (uint64_t) hv * 4) ||
+        !put(s.gdn.beta, (uint64_t) hv * 4) || !put(s.gdn.z, (uint64_t) vd * 4) ||
+        !put(s.gdn.conv, (uint64_t) cc * 4) || !put(s.gdn.q, (uint64_t) hk * S * 4) ||
+        !put(s.gdn.k, (uint64_t) hk * S * 4) || !put(s.gdn.v, (uint64_t) vd * 4) ||
+        !put(s.gdn.o, (uint64_t) vd * 4) || !put(s.gdn.y, (uint64_t) vd * 4) ||
+        !put(s.gdn.gate, (uint64_t) hv * 4))
+        return false;
+    // the MoE half
+    if (!put(s.moe.logits, (uint64_t) g.n_expert * 4) || !put(s.moe.ids, (uint64_t) g.n_expert_used * 4) ||
+        !put(s.moe.weights, (uint64_t) g.n_expert_used * 4) || !put(s.moe.gate, (uint64_t) g.n_ff * 4) ||
+        !put(s.moe.up, (uint64_t) g.n_ff * 4) || !put(s.moe.h16, (uint64_t) g.n_ff * 2) ||
+        !put(s.moe.gate_logit, 4))
+        return false;
+    // the routed experts: the raw bytes of ONE expert's three matrices, their FP16 image, and the projections'
+    // outputs.  `e_type` is the type every layer's experts are of - a file whose layers mix types would need a
+    // scratch per type, and none does.
+    uint32_t e_type = 0;
+    for (const Qwen4Layer& Ly : m.layers)
+        if (Ly.w.experts.type) {
+            e_type = Ly.w.experts.type;
+            break;
+        }
+    const uint64_t elems = (uint64_t) g.n_embd * (uint64_t) g.n_ff;
+    uint64_t raw = elems * 2;
+    int ep = 0, bp = 0;
+    if (strata::block_geometry(e_type, ep, bp) && ep > 0 && elems % (uint64_t) ep == 0) raw = elems / (uint64_t) ep * (uint64_t) bp;
+    if (!put(s.experts.raw, raw * 3) || !put(s.experts.w, elems * 2 * 3) ||
+        !put(s.experts.gate, (uint64_t) g.n_ff * 4) || !put(s.experts.up, (uint64_t) g.n_ff * 4) ||
+        !put(s.experts.h, (uint64_t) g.n_ff * 4) || !put(s.experts.h16, (uint64_t) g.n_ff * 2) ||
+        !put(s.experts.y, (uint64_t) ne * 4) || !put(s.experts.acc, (uint64_t) ne * 4))
+        return false;
+    return true;
+}
+
+}  // namespace
+
+bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& opt, Qwen4Model& m, std::string& err) {
+    m.g = g;
+    m.layers.resize((size_t) g.n_layers);
+
+    // ---- the embedding and the head
+    const TensorView* em = src.find("token_embd.weight");
+    const TensorView* on = src.find("output_norm.weight");
+    const TensorView* ow = src.find("output.weight");
+    if (!em || !on || !ow) {
+        err = "the file does not carry the embedding or the head";
+        return false;
+    }
+    uint64_t embd_bytes = 0;
+    if (!tensor_bytes_of(*em, embd_bytes)) {
+        err = "the embedding's type has no block geometry";
+        return false;
+    }
+    m.embd = em->data;
+    m.embd_type = em->type;
+    m.embd_row_bytes = embd_bytes / (uint64_t) g.n_vocab;
+
+    if (cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) {
+        err = "the matrix-product handle could not be created";
+        return false;
+    }
+
+    Loader ld;
+    m.out_norm = (float*) ld.read(*on, Read::kVecF32, g.n_embd, 1, err);
+    m.head = (uint16_t*) ld.read(*ow, Read::kMatF16, g.n_vocab, g.n_embd, err);
+    if (!m.out_norm || !m.head) {
+        if (err.empty()) err = "the head could not be loaded";
+        return false;
+    }
+    m.owned.push_back(m.out_norm);
+    m.owned.push_back(m.head);
+
+    // ---- the layers
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        if (!bind_layer(src, g, l, m.layers[(size_t) l], ld, err)) {
+            err = "layer " + std::to_string(l) + ": " + err;
+            return false;
+        }
+
+    // ---- the recurrent states: one arena for every GDN layer
+    {
+        const int64_t floats = gdn_state_floats(g);
+        const uint64_t bytes = (uint64_t) g.n_gdn_layers() * (uint64_t) floats * 4;
+        m.state_arena_bytes = bytes;
+        if (bytes == 0) {
+            m.state_arena = nullptr;
+        } else if (cudaMalloc(&m.state_arena, bytes) != cudaSuccess) {
+            err = "the recurrent state's arena of " + std::to_string(bytes) + " bytes could not be allocated";
+            return false;
+        } else {
+            m.owned.push_back(m.state_arena);
+        }
+        uint64_t off = 0;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (g.is_qsa(l)) continue;
+            Qwen4Layer& Ly = m.layers[(size_t) l];
+            Ly.gdn.state = (float*) ((uint8_t*) m.state_arena + off);
+            Ly.gdn.conv_state = Ly.gdn.state + (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            off += (uint64_t) floats * 4;
+        }
+    }
+
+    // ---- the QSA layers' KV caches
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (!g.is_qsa(l)) continue;
+        Qwen4Layer& Ly = m.layers[(size_t) l];
+        QsaLayerState& st = Ly.qsa;
+        st.max_cells = opt.max_cells;
+        st.n_pages = (opt.max_cells + k::kKvPageSize - 1) / k::kKvPageSize;
+        st.cap = std::min<int64_t>(opt.max_cells, g.idx_top_k + g.idx_block - 1);
+        const uint64_t kv = (uint64_t) opt.max_cells * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2;
+        const uint64_t pooled = (uint64_t) ((opt.max_cells / g.idx_block) + 1) * (uint64_t) g.idx_key_dim * 4;
+        bool ok = true;
+        ok &= cudaMalloc(&st.k_pool, kv) == cudaSuccess;
+        ok &= cudaMalloc(&st.v_pool, kv) == cudaSuccess;
+        ok &= cudaMalloc(&st.page_table, (uint64_t) st.n_pages * 4) == cudaSuccess;
+        ok &= cudaMalloc(&st.step, (uint64_t) strata::kernels::kStepCount * 4) == cudaSuccess;
+        ok &= cudaMalloc(&st.pos_dev, (uint64_t) g.n_head * 4) == cudaSuccess;
+        ok &= cudaMalloc(&st.indexer.tail, (uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4) == cudaSuccess;
+        ok &= cudaMalloc(&st.indexer.dead, (uint64_t) g.idx_key_dim * 4) == cudaSuccess;
+        ok &= cudaMalloc(&st.indexer.pooled, pooled) == cudaSuccess;
+        ok &= cudaMalloc(&st.indexer.block_pos, 4) == cudaSuccess;
+        if (!ok) {
+            err = "layer " + std::to_string(l) + ": the QSA layer's state could not be allocated";
+            return false;
+        }
+        st.idx_bias = nullptr;
+        st.cos_tab = nullptr;   // (no table: the kernels compute the angle, the default path)
+        st.sin_tab = nullptr;
+        for (void* p : {(void*) st.k_pool, (void*) st.v_pool, (void*) st.page_table, (void*) st.step,
+                        (void*) st.pos_dev, (void*) st.indexer.tail, (void*) st.indexer.dead,
+                        (void*) st.indexer.pooled, (void*) st.indexer.block_pos})
+            m.owned.push_back(p);
+    }
+
+    // ---- the sequence's buffers and the scratch
+    {
+        std::vector<float> row((size_t) g.n_embd);
+        if (cudaMalloc(&m.h, (uint64_t) g.n_embd * 4) != cudaSuccess ||
+            cudaMalloc(&m.h16, (uint64_t) g.n_embd * 2) != cudaSuccess ||
+            cudaMalloc(&m.logits, (uint64_t) g.n_vocab * 4) != cudaSuccess) {
+            err = "the sequence's buffers could not be allocated";
+            return false;
+        }
+        m.owned.push_back(m.h);
+        m.owned.push_back(m.h16);
+        m.owned.push_back(m.logits);
+        (void) row;
+    }
+    if (!alloc_scratch(m, err)) return false;
+    return true;
+}
+
+void qwen4_free(Qwen4Model& m) {
+    if (m.blas) {
+        cublasDestroy(m.blas);
+        m.blas = nullptr;
+    }
+    for (void* p : m.owned)
+        if (p) cudaFree(p);
+    m.owned.clear();
+    for (Qwen4Layer& Ly : m.layers) {
+        for (void* p : Ly.owned)
+            if (p) cudaFree(p);
+        Ly.owned.clear();
+        Ly.w = LayerWeights{};
+        Ly.gdn = GdnState{};
+        Ly.qsa = QsaLayerState{};
+    }
+    m.layers.clear();
+    m.h = nullptr;
+    m.h16 = nullptr;
+    m.logits = nullptr;
+    m.out_norm = nullptr;
+    m.head = nullptr;
+    m.state_arena = nullptr;
+}
+
+void qwen4_reset(Qwen4Model& m, void* stream) {
+    // the recurrent states: every GDN layer's state and conv history, back to zero
+    if (m.state_arena && m.state_arena_bytes)
+        cudaMemsetAsync(m.state_arena, 0, m.state_arena_bytes, (cudaStream_t) stream);
+    // the QSA layers' caches
+    for (Qwen4Layer& Ly : m.layers) {
+        QsaLayerState& st = Ly.qsa;
+        if (!st.k_pool) continue;
+        const uint64_t kv = (uint64_t) st.max_cells * (size_t) m.g.n_head_kv * (size_t) m.g.head_dim * 2;
+        cudaMemsetAsync(st.k_pool, 0, kv, (cudaStream_t) stream);
+        cudaMemsetAsync(st.v_pool, 0, kv, (cudaStream_t) stream);
+        cudaMemsetAsync(st.page_table, 0, (uint64_t) st.n_pages * 4, (cudaStream_t) stream);
+        cudaMemsetAsync(st.indexer.tail, 0, (uint64_t) (m.g.idx_block - 1) * (size_t) m.g.idx_key_dim * 4,
+                        (cudaStream_t) stream);
+        cudaMemsetAsync(st.indexer.pooled, 0,
+                        (uint64_t) ((st.max_cells / m.g.idx_block) + 1) * (size_t) m.g.idx_key_dim * 4,
+                        (cudaStream_t) stream);
+    }
+}
+
+void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
+    // the embedding row, read on the HOST: one row at a time, because the whole table does not fit next to the
+    // layers.  `decode_host` writes host memory, so the row goes through a host buffer to reach the device.
+    std::vector<float> row((size_t) m.g.n_embd);
+    k::decode_host((int) m.embd_type, m.embd + (size_t) token * (size_t) m.embd_row_bytes, (size_t) m.g.n_embd,
+                   row.data());
+    cudaMemcpyAsync(m.h, row.data(), (uint64_t) m.g.n_embd * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+
+    for (int64_t l = 0; l < m.g.n_layers; ++l) {
+        Qwen4Layer& Ly = m.layers[(size_t) l];
+        layer_step(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.h, m.h, pos, 0,
+                   (float) m.g.rms_eps, stream);
+    }
+
+    // the head: the final norm, then the output matrix
+    // the final norm, IN PLACE: the stream's last step is the head, so nothing downstream reads it
+    strata::kernels::rms_norm_weighted(m.h, m.out_norm, 1, m.g.n_embd, (float) m.g.rms_eps, stream);
+    strata::kernels::f32_to_f16_bulk(m.h, m.h16, m.g.n_embd, stream);
+    k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) m.g.n_embd, m.h16, 1, m.logits, (int) m.g.n_vocab);
+}
+
+}  // namespace ik2::qwen4

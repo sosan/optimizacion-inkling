@@ -1,0 +1,103 @@
+// src/ik2/ik2_qwen4_model.cuh - the qwen4exp MODEL: the weights on the device, the states that cross tokens,
+// and the sequence loop.
+//
+// This is the layer (src/ik2/ik2_qwen4_layer.cuh) instantiated n_layers times, plus the two things a layer does
+// not have: the EMBEDDING that starts the sequence and the HEAD that ends it.
+//
+// WHAT THE LOADER DOES, and why it is not a copy.  The file's weights are of four kinds, and each needs its
+// own trip to the device:
+//   * the quantized dense matrices (attn_qkv, the QSA's attn_q/k/v, the shared expert's three) are DEQUANTIZED
+//     to FP16 here, once, at load time - the same `k::decode_f16` the dense layers use;
+//   * the BF16 ones (ssm_alpha, ssm_beta, the router, the indexer's two) are copied as BITS: they are read by
+//     a GEMV that takes a BF16 weight over an F32 activation, and re-rounding them to FP16 would change the
+//     arithmetic;
+//   * the F32 ones (the norms, the conv's kernel, the dt bias, the decay) are copied verbatim;
+//   * the ROUTED EXPERTS are not loaded at all: they stay in the file's own bytes and are brought over one
+//     expert at a time, when the router picks them (src/ik2/ik2_qwen4_experts.cuh).  Loading them would be
+//     38 GB of FP16 for a model that does not fit in VRAM.
+//
+// THE STATES ARE NOT THE LAYER'S.  The GDN layers' recurrent state and the QSA layers' KV cache outlive the
+// layer, and they are what a conversation is: `reset()` starts a new sequence from zero and nothing else does.
+//
+// THE HEAD is the last thing a token goes through: the final RMS norm and the output matrix.  The logits are
+// n_vocab wide - 248320 floats for Qwen4-35B-A3B - and the caller takes them from `m.logits`.
+
+#include <cstdint>
+
+typedef struct cublasContext* cublasHandle_t;
+#include <string>
+#include <vector>
+
+#include "ik2_qwen4_bind.cuh"
+#include "ik2_qwen4_layer.cuh"
+#include "ik2_qwen4_state.cuh"
+
+#pragma once
+
+namespace ik2::qwen4 {
+
+/// What the loader needs to know beyond the file.
+struct LoadOptions {
+    /// The KV cache's capacity, in cells (a cell is one token's K and V).  The QSA layers' caches are sized
+    /// by it, and it is the model's context length: a token at position p occupies cell p.
+    int64_t max_cells = 4096;
+};
+
+/// One layer's device-side weights and its state.
+struct Qwen4Layer {
+    LayerWeights w;
+    GdnState gdn;         ///< the recurrent state (a GDN layer's)
+    QsaLayerState qsa;    ///< the KV cache and the indexer's state (a QSA layer's)
+    // the device allocations this layer owns, so they can be released
+    std::vector<void*> owned;
+};
+
+/// The whole model on the device.
+struct Qwen4Model {
+    Geometry g;
+    std::vector<Qwen4Layer> layers;
+    // the head
+    float* out_norm = nullptr;   ///< [n_embd] the final RMS norm's weight
+    uint16_t* head = nullptr;    ///< [n_vocab, n_embd] the output matrix, FP16
+    // the embedding: the file's bytes, read on the host (one row at a time)
+    const uint8_t* embd = nullptr;
+    uint32_t embd_type = 0;
+    int64_t embd_row_bytes = 0;
+    // the sequence's buffers
+    float* h = nullptr;          ///< [n_embd] the residual stream
+    uint16_t* h16 = nullptr;     ///< [n_embd] its FP16 image
+    float* logits = nullptr;     ///< [n_vocab]
+    // the scratch (one layer's worth: the layers run in turn, so one scratch serves them all)
+    LayerScratch scratch;
+    // the GDN layers' recurrent state, one arena for all of them
+    void* state_arena = nullptr;
+    // the device's matrix-product handle: the layers' projections and the head both need one, and it is the
+    // model's because the layers run in turn
+    cublasHandle_t blas = nullptr;
+    uint64_t state_arena_bytes = 0;
+    // the allocations this model owns
+    std::vector<void*> owned;
+};
+
+/// Loads the model: the weights, the states and the scratch.
+///
+/// Returns false and fills `err` naming what was wrong - a missing tensor, a shape the binding rejects, a type
+/// the dequantizer does not know, or a weight that does not fit in VRAM.
+bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& opt, Qwen4Model& m, std::string& err);
+
+/// Releases every allocation the model owns.
+void qwen4_free(Qwen4Model& m);
+
+/// Starts a new sequence: the recurrent states and the KV cache back to zero.
+///
+/// This is the ONLY thing that starts a sequence.  A model that is not reset between two conversations
+/// carries the first one's state into the second - and answers, and is wrong.
+void qwen4_reset(Qwen4Model& m, void* stream);
+
+/// Runs one token and leaves its logits in `m.logits`.
+///
+/// `pos` is the token's position in the sequence (it is the cell the token occupies in the QSA layers'
+/// caches), and it must be the position the sequence has reached: the caches are indexed by it.
+void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream);
+
+}  // namespace ik2::qwen4

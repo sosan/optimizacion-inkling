@@ -1,0 +1,127 @@
+// src/ik2/ik2_qwen4_experts.cuh - the ROUTED experts of a qwen4exp layer: the model's bulk.
+//
+// A qwen4exp MoE layer holds 256 experts (Qwen4-35B-A3B) and a token runs 8 of them.  Each expert is three
+// matrices - gate, up, down - and they live in the GGUF as THREE-DIMENSIONAL tensors:
+//
+//     blk.N.ffn_gate_exps.weight   shape {n_embd, n_ff, n_expert}
+//     blk.N.ffn_up_exps.weight     shape {n_embd, n_ff, n_expert}
+//     blk.N.ffn_down_exps.weight   shape {n_embd, n_ff, n_expert}
+//
+// GGUF's ne[0] varies fastest, so an expert's slice is n_ff rows of n_embd CONTIGUOUS elements - the same
+// [out][in] layout with the input contiguous that every dense weight in this engine uses.  The three matrices
+// of one expert are therefore three equal-sized slices, `stride` bytes apart, of their own tensor.
+//
+// WHY THEY ARE NOT DECOMPRESSED ONCE.  The whole set is the model's size: 256 experts x 3 matrices x
+// (2048 x 512) elements is 18 GB of weights for Qwen4-35B-A3B, and its FP16 image would be 38 GB.  So the
+// experts stay QUANTIZED where the file put them, and the eight a token picks are brought over and expanded
+// one at a time, into a scratch that holds one expert.  That is the same trade the engine makes with its EXL3
+// planes, and it is why the expert path is a per-token copy instead of a load-time one.
+//
+// THE EXPANSION IS `k::decode_f16` - the dequantizer this engine already uses for every dense weight - so the
+// experts are read with the SAME code and the SAME arithmetic as the rest of the model.  A type the dequantizer
+// does not know is refused here, loudly, instead of producing noise.
+//
+// THE MATHEMATICS is the shared expert's (src/ik2/ik2_qwen4_moe.cuh): silu(gate) * up, then the down
+// projection, then the router's weight on the result.  What differs is that the routed experts' outputs are
+// SUMMED with their weights, while the shared expert's is added unscaled by the router.
+
+#include <cstdint>
+
+// The matrix-product handle, DECLARED and not included: a host-only test includes this header, and it has
+// no CUDA toolkit.  A repeated typedef of the same type is legal in C++, so the real cublas_v2.h can still be
+// included afterwards.
+typedef struct cublasContext* cublasHandle_t;
+
+#include "strata/core/layout.hpp"
+
+#include "ik2_qwen4_geom.cuh"
+
+#pragma once
+
+namespace ik2::qwen4 {
+
+/// The routed experts of one layer, as the file holds them.
+struct ExpertWeights {
+    // the raw bytes of the three 3-D tensors, HOST pointers into the mmapped file
+    const uint8_t* gate = nullptr;
+    const uint8_t* up = nullptr;
+    const uint8_t* down = nullptr;
+    // the bytes of ONE expert's matrix in each tensor
+    uint64_t stride = 0;
+    // the GGUF type of all three (they are one type in every artifact this engine reads)
+    uint32_t type = 0;
+    // the shapes: gate and up are [n_ff][n_embd], down is [n_embd][n_ff]
+    int64_t n_embd = 0;
+    int64_t n_ff = 0;
+    int64_t n_expert = 0;
+};
+
+/// The scratch one layer's routed experts need.  It holds ONE expert's worth, because the experts are
+/// expanded one at a time: the eight a token picks are processed in turn and only their weighted sums survive.
+struct ExpertScratch {
+    // the device side: the quantized bytes of one expert (three slices), and their FP16 image
+    uint8_t* raw = nullptr;
+    uint16_t* w = nullptr;
+    // the projections' outputs
+    float* gate = nullptr;
+    float* up = nullptr;
+    float* h = nullptr;
+    uint16_t* h16 = nullptr;
+    float* y = nullptr;
+    // the accumulated routed output (n_embd)
+    float* acc = nullptr;
+};
+
+/// The bytes one layer's routed experts need on the device, for experts of this type.
+///
+/// The parts are carved separately, so the formula and the carve have to agree: the raw bytes of one
+/// expert's three matrices, their FP16 image, the two projections' outputs and h, h's FP16 image, and the
+/// accumulator.
+inline uint64_t expert_scratch_bytes(const Geometry& g, uint32_t type) {
+    const uint64_t elems = (uint64_t) g.n_embd * (uint64_t) g.n_ff;
+    uint64_t raw = elems * 2;   // the widest a plain tensor gets: F16 or BF16
+    int elems_per_block = 0, bytes_per_block = 0;
+    if (strata::block_geometry(type, elems_per_block, bytes_per_block) && elems_per_block > 0 &&
+        elems % (uint64_t) elems_per_block == 0)
+        raw = elems / (uint64_t) elems_per_block * (uint64_t) bytes_per_block;
+    return raw * 3 + elems * 2 * 3 + (uint64_t) g.n_ff * 4 * 3 + (uint64_t) g.n_ff * 2 +
+           (uint64_t) g.n_embd * 4 * 2;
+}
+
+/// Whether the dequantizer can read this type.  The expert path needs it: an unknown type would be expanded
+/// into noise, and noise is a number.
+///
+/// INLINE, so a host test can check the list against the types the real artifacts carry.  The list is the
+/// dequantizer's (src/ik2/ik2_kernels.cuh): the K-quants, the IQ family, the 8-bit one, and the two 4-bit
+/// packs.  Q3_K, Q4_0, Q5_0, Q8_K, IQ4_NL, IQ3_S and IQ1_M are NOT in it, so an artifact quantized with
+/// those is refused rather than expanded into noise.
+inline bool expert_type_supported(uint32_t gguf_type) {
+    switch (gguf_type) {
+        case 8:    // Q8_0
+        case 12:   // Q4_K
+        case 13:   // Q5_K
+        case 14:   // Q6_K
+        case 16:   // IQ2_XXS
+        case 17:   // IQ2_XS
+        case 18:   // IQ3_XXS
+        case 19:   // IQ1_S
+        case 22:   // IQ2_S
+        case 23:   // IQ4_XS
+        case 39:   // MXFP4
+        case 40:   // NVFP4
+        case 42:   // Q2_0
+            return true;
+        default:
+            return false;
+    }
+}
+
+/// The routed experts' run for one token: the experts `ids` names, weighted by `weights`, summed into
+/// `s.acc` (which the caller zeroed).
+///
+/// `x` is the F32 activation the experts read and `x16` its FP16 image - the same pair the shared expert
+/// takes, because both read the residual stream.
+void experts_run(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w, const int* ids, const float* weights,
+                 int k, const float* x, const uint16_t* x16, ExpertScratch& s, void* stream);
+
+}  // namespace ik2::qwen4

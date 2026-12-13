@@ -21,6 +21,20 @@ find_package(Threads REQUIRED)
 set(IK2_GPU_SOURCES src/ik2/ik2_kernels.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_qwen4.cu)
 # llama.cpp's IQ / native GGUF dot kernels (issue #19: the fused path for small quants).
 set(IQ_GPU_SOURCES src/kernels/cuda/iq_kernels.cu src/kernels/cuda/native_mmvq.cu)
+# The Strata kernel set the qwen4exp path needs, brought in from the engine tree (engine/src/kernels/cuda):
+# the gated delta-net's recurrence / conv / norms, the QSA layer's cache and selection, and the elementwise
+# and bf16 helpers they call.  Before this they were declared (include/strata/kernels/*.hpp) but NOT
+# implemented here, so the qwen4exp headers were wired with nothing behind them.
+set(STRATA_KERNEL_SOURCES
+  src/kernels/cuda/gdn.cu
+  src/kernels/cuda/qsa.cu
+  src/kernels/cuda/elementwise.cu
+  src/kernels/cuda/bf16_gemv.cu
+  # the QSA layer's partial NEOX rope (the table-based one: the engine's, not ik2's 128-channel inkling2 rope)
+  # and the MoE router's top-k over the softmax.
+  src/kernels/cuda/rope.cu
+  src/kernels/cuda/router_top10.cu
+)
 
 if(STRATA_ENABLE_HIP)
   find_package(hip REQUIRED)
@@ -31,7 +45,8 @@ if(STRATA_ENABLE_HIP)
   set(IK2_GPU_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat")
   # No CUDA/HIP CMake language is enabled, so .cu must be declared as CXX explicitly; hipcc
   # compiles them as device code thanks to -x hip. The .cpp files stay plain host C++.
-  set_source_files_properties(${IK2_GPU_SOURCES} ${IQ_GPU_SOURCES} PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;hip")
+  set_source_files_properties(${IK2_GPU_SOURCES} ${IQ_GPU_SOURCES} ${STRATA_KERNEL_SOURCES}
+    PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;hip")
   set(IK2_GPU_TESTS)
   # ik2_fuse_test / ik2_experts_test / ik2_dsc_test exercise AMD-only paths (PR #25/#26).
   foreach(t ik2_expert_bench ik2_kernels_test)
@@ -48,7 +63,7 @@ else()
   set(IK2_GPU_INCLUDE ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
 endif()
 
-add_library(inkling_custom_kernels STATIC src/ik2/ik2_kernels.cu ${IQ_GPU_SOURCES})
+add_library(inkling_custom_kernels STATIC src/ik2/ik2_kernels.cu ${IQ_GPU_SOURCES} ${STRATA_KERNEL_SOURCES})
 set_target_properties(inkling_custom_kernels PROPERTIES LINKER_LANGUAGE CXX)
 target_include_directories(inkling_custom_kernels PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -62,6 +77,16 @@ add_executable(inkling-custom-engine
   src/ik2/ik2_main.cu
   src/ik2/ik2_draft.cu
   src/ik2/ik2_qwen4.cu
+  src/ik2/ik2_qwen4_gdn.cu
+  src/ik2/ik2_qwen4_proj.cu
+  src/ik2/ik2_qwen4_state.cu
+  src/ik2/ik2_qwen4_qsa.cu
+  src/ik2/ik2_qwen4_moe.cu
+  src/ik2/ik2_qwen4_experts.cu
+  src/ik2/ik2_qwen4_layer.cu
+  src/ik2/ik2_qwen4_model.cu
+  src/ik2/ik2_qwen4_geom.cpp
+  src/ik2/ik2_qwen4_bind.cpp
   src/ik2/ik2_cpu.cpp
 )
 target_include_directories(inkling-custom-engine PRIVATE
@@ -96,6 +121,30 @@ else()
   target_include_directories(ik2_pf_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" ${IK2_GPU_INCLUDE})
   target_link_libraries(ik2_pf_bench PRIVATE inkling_custom_kernels ${IK2_GPU_BLAS} Threads::Threads)
+
+  # Seam `gpu` device query (DESIGN.md "5.1"): the only file that needs a GPU.  Builds as a probe that prints
+  # Facts from read(); link it from the engine when integrating.  CUDA runtime only (no kernels / BLAS).
+  add_executable(ik2_gpu_device src/ik2/ik2_gpu_device.cu)
+  target_include_directories(ik2_gpu_device PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" ${IK2_GPU_INCLUDE})
+  # SM120A build flag for has_block_scaled_mma (cc == 120); off by default.
+  if(IK2_HAS_SM120A)
+    target_compile_definitions(ik2_gpu_device PRIVATE IK2_HAS_SM120A=1)
+  endif()
+
+  # DFlash2 drafter device pieces (z-lab/dflash): the grouped dynamic causal convolution and the fused
+  # CandidateSelector.  Builds as a probe that validates both kernels against the host reference in
+  # ik2_dflash2.cuh on real hardware; link it from the engine when integrating.
+  add_executable(ik2_dflash2_device src/ik2/ik2_dflash2.cu)
+  target_include_directories(ik2_dflash2_device PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" ${IK2_GPU_INCLUDE})
+
+  # The qwen4exp GDN layer's projections: three FP16 GEMMs and two BF16 GEMVs.  Builds as a probe that
+  # validates them against the host reference in ik2_qwen4_proj_ref.cuh on real hardware, with synthetic
+  # weights (no model needed); link it from the engine when integrating.
+  add_executable(ik2_qwen4_proj_device src/ik2/ik2_qwen4_proj.cu)
+  target_include_directories(ik2_qwen4_proj_device PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include" ${IK2_GPU_INCLUDE})
+  target_compile_definitions(ik2_qwen4_proj_device PRIVATE IK2_QWEN4_PROJ_PROBE=1)
+  target_link_libraries(ik2_qwen4_proj_device PRIVATE inkling_custom_kernels ${IK2_GPU_BLAS} Threads::Threads)
 endif()
 
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
@@ -109,3 +158,101 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64|AMD64)$" AND
     target_link_libraries(inkling-custom-engine PRIVATE OpenMP::OpenMP_CXX)
   endif()
 endif()
+
+# Seam `tier` (port of seppia's tier::Store, DESIGN.md "Tiered expert residency"): a host-only C++ test,
+# no CUDA / no GPU.  Runs under ctest on any platform:  ctest --test-dir build -R ik2_tier
+enable_testing()
+add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
+target_include_directories(ik2_tier_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_tier_test COMMAND ik2_tier_test)
+
+# Seam `kv` (port of seppia's kv format descriptor, DESIGN.md "5.2 KV Format"): host-only C++, no CUDA / no GPU.
+add_executable(ik2_kv_test tests/ik2_kv_test.cpp)
+target_include_directories(ik2_kv_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_kv_test COMMAND ik2_kv_test)
+
+# Seam `weights` (port of seppia's quant-type / policy / storage_bytes seam, DESIGN.md "5.4 Weights"): host-only.
+add_executable(ik2_weights_test tests/ik2_weights_test.cpp)
+target_include_directories(ik2_weights_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_weights_test COMMAND ik2_weights_test)
+
+# Seam `edit` (port of seppia's patch parser / host applier, DESIGN.md "5.6 Edit"): host-only.
+add_executable(ik2_edit_test tests/ik2_edit_test.cpp)
+target_include_directories(ik2_edit_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_edit_test COMMAND ik2_edit_test)
+
+# Seam `gpu` (port of seppia's gpu profile seam, DESIGN.md "5.1 GPU Profile"): host-only core test (pick /
+# is_supported / fit_ctx / describe).  The device query read() lives in ik2_gpu_device.cu (CUDA branch below).
+add_executable(ik2_gpu_test tests/ik2_gpu_test.cpp)
+target_include_directories(ik2_gpu_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_gpu_test COMMAND ik2_gpu_test)
+
+# Seam `drafter` (port of seppia's draft seam host-only core, DESIGN.md "5.4 Drafter"): Kind/Mode/Settings/
+# Proposal invariants + settings_from_env.  The device drafter is the engine's own (src/ik2/ik2_draft.{hpp,cu}).
+add_executable(ik2_drafter_test tests/ik2_drafter_test.cpp)
+target_include_directories(ik2_drafter_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_drafter_test COMMAND ik2_drafter_test)
+
+# SealKV host reference (arXiv:2612.02036): trellis-coded KV compression - frame layout, RHT, BMS, CPTC
+# Viterbi (fixed-point + exact), fused-attention math, bit accounting.  Host-only C++, no CUDA / no GPU.
+add_executable(ik2_sealkv_test tests/ik2_sealkv_test.cpp)
+target_include_directories(ik2_sealkv_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_sealkv_test COMMAND ik2_sealkv_test)
+
+# DFlash2 drafter (z-lab/dflash): the host-side contract + the reference math for the device pieces (the grouped
+# dynamic causal convolution and the fused CandidateSelector).  Host-only C++, no CUDA / no GPU.
+add_executable(ik2_dflash2_test tests/ik2_dflash2_test.cpp)
+target_include_directories(ik2_dflash2_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_dflash2_test COMMAND ik2_dflash2_test)
+
+# The qwen4exp GDN layer's semantics (the gated delta-net's conv, the SiLU-before-split order, the l2 norm,
+# the gates and the recurrence): host-only C++, no CUDA / no GPU.  This is the ground truth the device half
+# (src/ik2/ik2_qwen4_gdn.cu over the Strata kernels) is checked against.
+add_executable(ik2_qwen4_gdn_test tests/ik2_qwen4_gdn_test.cpp)
+target_include_directories(ik2_qwen4_gdn_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_gdn_test COMMAND ik2_qwen4_gdn_test)
+
+# The qwen4exp GDN layer's projections (the five matrix products that read the residual): the layout of the
+# weights and the f16 / bf16 conversions the two GEMV paths depend on.  Host-only C++, no CUDA / no GPU.
+# the complete layer's host-testable half: the scratch's size against the buffers the layer touches, and the
+# geometry's derived shapes
+add_executable(ik2_qwen4_layer_test tests/ik2_qwen4_layer_test.cpp)
+target_include_directories(ik2_qwen4_layer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+target_sources(ik2_qwen4_layer_test PRIVATE src/ik2/ik2_qwen4_geom.cpp)
+add_test(NAME ik2_qwen4_layer_test COMMAND ik2_qwen4_layer_test)
+
+add_executable(ik2_qwen4_proj_test tests/ik2_qwen4_proj_test.cpp)
+target_include_directories(ik2_qwen4_proj_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_proj_test COMMAND ik2_qwen4_proj_test)
+
+# The qwen4exp GEOMETRY and the layer BINDING: that the model's metadata says the shapes the kernels need, and
+# that the file carries a tensor set each layer can be built from (with the right shape AND the right width).
+# Host-only C++, no CUDA / no GPU.
+add_executable(ik2_qwen4_bind_test
+  tests/ik2_qwen4_bind_test.cpp
+  src/ik2/ik2_qwen4_geom.cpp
+  src/ik2/ik2_qwen4_bind.cpp)
+target_include_directories(ik2_qwen4_bind_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_bind_test COMMAND ik2_qwen4_bind_test)
+
+# The qwen4exp GDN STATE pool's layout: which layer gets which region, and the arena's size.  Host-only.
+add_executable(ik2_qwen4_state_test tests/ik2_qwen4_state_test.cpp)
+target_include_directories(ik2_qwen4_state_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_state_test COMMAND ik2_qwen4_state_test)
+
+# The qwen4exp QSA layer's semantics (the RMS norm that divides by the MEAN, the q/gate split, the NEOX
+# partial rope, the indexer's pooling and its per-head Relu): host-only, and the ground truth the device half
+# (src/ik2/ik2_qwen4_qsa.cu) is checked against.
+add_executable(ik2_qwen4_qsa_test tests/ik2_qwen4_qsa_test.cpp)
+target_include_directories(ik2_qwen4_qsa_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_qsa_test COMMAND ik2_qwen4_qsa_test)
+
+# The qwen4exp MoE's router (the softmax over ALL the experts, the tie rule, ggml's 2**-14 clamp) and the
+# shared expert: host-only.
+add_executable(ik2_qwen4_moe_test tests/ik2_qwen4_moe_test.cpp)
+target_include_directories(ik2_qwen4_moe_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_moe_test COMMAND ik2_qwen4_moe_test)

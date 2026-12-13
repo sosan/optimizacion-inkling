@@ -1,0 +1,182 @@
+// src/ik2/ik2_qwen4_bind.cu - the qwen4exp layer binding: the tensor set of each layer kind, and the checks
+// that a file satisfies it.
+#include "ik2_qwen4_bind.cuh"
+
+#include <cstdio>
+
+namespace ik2::qwen4 {
+
+namespace {
+
+/// The tensor set of one layer kind, built from the geometry.
+std::vector<Want> wants_for(bool qsa, const Geometry& g) {
+    std::vector<Want> w;
+    auto mat = [&](const char* suffix, int64_t n_in, int64_t n_out, Read read, bool gdn_only = false,
+                   bool qsa_only = false) {
+        w.push_back(Want{suffix, read, n_in, n_out, gdn_only, qsa_only});
+    };
+    auto vec = [&](const char* suffix, int64_t n, Read read, bool gdn_only = false, bool qsa_only = false) {
+        w.push_back(Want{suffix, read, 0, n, gdn_only, qsa_only});
+    };
+
+    // ---- the gated residual, EVERY layer.  `gr_read` takes w_down (hc_lr, hc_dim) and w_up (hc_lr, hc_dim)
+    //      after its own transpose, so the pack's orientation is [hc_dim, hc_lr] and [hc_lr, hc_dim].
+    mat("hc_attn_down.weight", g.hc_dim(), g.hc_lr, Read::kMatF16);
+    mat("hc_attn_up.weight", g.hc_lr, g.hc_dim(), Read::kMatF16);
+    mat("hc_attn_inject.weight", g.hc_dim(), g.hc, Read::kMatF16);
+    mat("hc_ffn_down.weight", g.hc_dim(), g.hc_lr, Read::kMatF16);
+    mat("hc_ffn_up.weight", g.hc_lr, g.hc_dim(), Read::kMatF16);
+    mat("hc_ffn_inject.weight", g.hc_dim(), g.hc, Read::kMatF16);
+
+    // ---- the MoE, EVERY layer.
+    mat("ffn_gate_inp.weight", g.n_embd, g.n_expert, Read::kMatF16);
+    mat("ffn_gate_shexp.weight", g.n_embd, g.n_ff, Read::kMatF16);
+    mat("ffn_up_shexp.weight", g.n_embd, g.n_ff, Read::kMatF16);
+    mat("ffn_down_shexp.weight", g.n_ff, g.n_embd, Read::kMatF16);
+
+    // ---- the shared expert's scalar gate: BF16, and the only 1-D tensor that is not F32.
+    vec("ffn_gate_inp_shexp.weight", g.n_embd, Read::kVecBF16);
+
+    if (!qsa) {
+        // ---- the GDN set.
+        mat("attn_qkv.weight", g.n_embd, g.ssm_conv_channels, Read::kMatF16, true, false);
+        mat("attn_gate.weight", g.n_embd, g.ssm_value_dim, Read::kMatF16, true, false);
+        mat("ssm_out.weight", g.ssm_value_dim, g.n_embd, Read::kMatF16, true, false);
+        // the conv kernel is F32 and copied verbatim - its bytes ARE f32 and go straight to the kernel.
+        mat("ssm_conv1d.weight", g.ssm_d_conv, g.ssm_conv_channels, Read::kMatF32, true, false);
+        // alpha and beta are BF16: the projections read them as bf16 bits, and the activation they multiply
+        // stays f32.
+        mat("ssm_alpha.weight", g.n_embd, g.ssm_v_heads, Read::kMatBF16, true, false);
+        mat("ssm_beta.weight", g.n_embd, g.ssm_v_heads, Read::kMatBF16, true, false);
+        vec("ssm_a", g.ssm_v_heads, Read::kVecF32, true, false);
+        vec("ssm_dt.bias", g.ssm_v_heads, Read::kVecF32, true, false);
+        vec("ssm_norm.weight", g.ssm_state_size, Read::kVecF32, true, false);
+    } else {
+        // ---- the QSA set.  `attn_q` is TWICE the query width: the head count times the head dim, doubled.
+        mat("attn_q.weight", g.n_embd, 2 * g.n_head * g.head_dim, Read::kMatF16, false, true);
+        mat("attn_k.weight", g.n_embd, g.n_head_kv * g.head_dim, Read::kMatF16, false, true);
+        mat("attn_v.weight", g.n_embd, g.n_head_kv * g.head_dim, Read::kMatF16, false, true);
+        mat("attn_output.weight", g.n_head * g.head_dim, g.n_embd, Read::kMatF16, false, true);
+        // the indexer: `q_proj` is the QUERY count and `k_proj` is the KEY width, and they are different
+        // numbers - conflating them is what made the planner's indexer term 4x too big.
+        // BOTH ARE BF16: the indexer's projections are the engine's two BF16 GEMVs, and reading one as f32
+        // walks 2x its length inside the arena without faulting.
+        mat("indexer.q_proj.weight", g.n_embd, g.idx_q_heads * g.idx_key_dim, Read::kMatBF16, false, true);
+        mat("indexer.k_proj.weight", g.n_embd, g.idx_key_dim, Read::kMatBF16, false, true);
+        vec("attn_q_norm.weight", g.head_dim, Read::kVecF32, false, true);
+        vec("attn_k_norm.weight", g.head_dim, Read::kVecF32, false, true);
+        vec("indexer.q_norm.weight", g.idx_key_dim, Read::kVecF32, false, true);
+        vec("indexer.k_norm.weight", g.idx_key_dim, Read::kVecF32, false, true);
+    }
+    return w;
+}
+
+std::string shape_text(const std::vector<int64_t>& s) {
+    std::string out = "[";
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (i) out += ", ";
+        out += std::to_string(s[i]);
+    }
+    return out + "]";
+}
+
+std::string shape_text(int64_t a, int64_t b) { return "[" + std::to_string(a) + ", " + std::to_string(b) + "]"; }
+
+}  // namespace
+
+std::vector<Want> layer_wants_for(const Geometry& g, bool qsa) { return wants_for(qsa, g); }
+
+std::string tensor_name(int64_t layer, const char* suffix) {
+    return "blk." + std::to_string(layer) + "." + suffix;
+}
+
+bool is_readable_type(uint32_t type) {
+    int elems = 0, bytes = 0;
+    if (!strata::block_geometry(type, elems, bytes)) return false;
+    // BF16 is readable in the sense that its bytes are known, but a matrix read as FP16 is wrong - the callers
+    // that want BF16 ask for it by name.
+    return true;
+}
+
+bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std::string& err) {
+    const bool qsa = g.is_qsa(layer);
+    for (const Want& w : layer_wants_for(g, qsa)) {
+        const std::string name = tensor_name(layer, w.suffix);
+        const TensorView* t = src.find(name);
+        if (!t) {
+            err = "layer " + std::to_string(layer) + ": missing " + name;
+            return false;
+        }
+        // the shape first: it is the thing a converter gets wrong.
+        if (w.read == Read::kVecF32 || w.read == Read::kVecBF16) {
+            if (t->shape.size() != 1 || (int64_t) t->shape[0] != w.n_out) {
+                err = name + " has shape " + shape_text(t->shape) + ", the kernels require [" +
+                      std::to_string(w.n_out) + "]";
+                return false;
+            }
+        } else {
+            if (t->shape.size() != 2 || (int64_t) t->shape[0] != w.n_in ||
+                (int64_t) t->shape[1] != w.n_out) {
+                err = name + " has shape " + shape_text(t->shape) + ", the kernels require " +
+                      shape_text(w.n_in, w.n_out);
+                return false;
+            }
+        }
+        // then the type: the width a consumer reads it at is what a wrong type corrupts.
+        switch (w.read) {
+        case Read::kMatF16:
+            if (t->type == kTypeBF16) {
+                err = name + " is BF16 and the kernels read it as a dequantized FP16 matrix";
+                return false;
+            }
+            if (!is_readable_type(t->type)) {
+                err = name + " has type " + std::to_string(t->type) + ", which no reader understands";
+                return false;
+            }
+            break;
+        case Read::kMatBF16:
+            if (t->type != kTypeBF16) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
+                return false;
+            }
+            break;
+        case Read::kMatF32:
+            if (t->type != kTypeF32) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F32";
+                return false;
+            }
+            break;
+        case Read::kVecF32:
+            if (t->type != kTypeF32) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F32";
+                return false;
+            }
+            break;
+        case Read::kVecBF16:
+            if (t->type != kTypeBF16) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
+                return false;
+            }
+            break;
+        }
+    }
+    return true;
+}
+
+bool check_all(const TensorSource& src, const Geometry& g, std::string& err) {
+    for (int64_t l = 0; l < g.n_layers; ++l)
+        if (!check_layer(src, g, l, err)) return false;
+    // the cross-layer property: the split the geometry says and the split the file carries are the same.  A
+    // file that carries the QSA tensors on a GDN layer (or the other way round) is not an error - the extra
+    // tensors are simply not read - but a file MISSING one is, and check_layer above already said which.
+    int64_t n_qsa = 0;
+    for (int64_t l = 0; l < g.n_layers; ++l) if (g.is_qsa(l)) ++n_qsa;
+    if (n_qsa != g.n_qsa_layers()) {
+        err = "the geometry counts " + std::to_string(n_qsa) + " full-attention layers, but it says there are " +
+              std::to_string(g.n_qsa_layers());
+        return false;
+    }
+    return true;
+}
+
+}  // namespace ik2::qwen4

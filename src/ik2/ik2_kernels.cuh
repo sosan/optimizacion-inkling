@@ -11,8 +11,16 @@
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
+#include <cublas_v2.h>
 
 namespace ik2::k {
+
+/// Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums.
+///
+/// The handle is a PARAMETER, not a global: the engine keeps one per device, and the qwen4exp path's projection
+/// stage needs to run over a handle it was given rather than over a global it cannot see.
+void gemm16(cublasHandle_t blas, const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy,
+            float beta = 0.0f);
 
 /// Paged global KV pool constants: 256 positions per page.
 constexpr int kKvPageShift = 8;

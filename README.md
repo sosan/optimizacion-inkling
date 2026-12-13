@@ -279,6 +279,21 @@ build/                   binarios (ignorado por git)
 models/                  pesos (ignorado por git)
 ```
 
+Las seis seams de Seppia (`DESIGN.md` §5.1-§5.6) están portadas a `src/ik2/` como headers host-only, con un test por seam (`ctest -R ik2_`). El índice está en [docs/SEAMS.md](docs/SEAMS.md); los contratos se tomaron de los **headers reales de upstream** (`include/seppia/*.h`), no de la prosa del `DESIGN.md`.
+
+| Seam | Header | Test | Doc |
+|---|---|---|---|
+| `gpu` (§5.1) | `ik2_gpu.cuh` + `ik2_gpu_device.cu` | `ik2_gpu_test` | [GPU.md](docs/GPU.md) |
+| `kv` (§5.2) | `ik2_kv.cuh` | `ik2_kv_test` | [KV.md](docs/KV.md) |
+| `tier` (§5.3) | `ik2_tier.cuh` | `ik2_tier_test` | [TIER.md](docs/TIER.md) |
+| `draft` (§5.4) | `ik2_drafter.cuh` | `ik2_drafter_test` | [DRAFTER.md](docs/DRAFTER.md) |
+| `weights` (§5.5) | `ik2_weights.cuh` | `ik2_weights_test` | [WEIGHTS.md](docs/WEIGHTS.md) |
+| `edit` (§5.6) | `ik2_edit.cuh` | `ik2_edit_test` | [EDIT.md](docs/EDIT.md) |
+
+Ninguna fuente del motor incluye estos headers: conviven con la gestión existente (`IK2_KV`, los tipos `k::`, el reader GGUF, el parking, el drafter DSpark). Dos piezas más, también host-only: SealKV ([arXiv:2612.02036](https://arxiv.org/abs/2612.02036)) en `src/ik2/ik2_sealkv.cuh` ([SEALKV.md](docs/SEALKV.md)) y el drafter DFlash2 ([z-lab/dflash](https://github.com/z-lab/dflash)) en `src/ik2/ik2_dflash2.{cuh,cu}` ([DFLASH2.md](docs/DFLASH2.md)), cuyo lado device se valida en la máquina con GPU con `ik2_dflash2_device`.
+
+La ruta `qwen4exp` ([QWEN4.md](docs/QWEN4.md)) lleva su propio índice: los kernels CUDA de Strata que estaban cableados **sin implementación detrás** (`gdn.cu`, `qsa.cu`, `elementwise.cu`, `bf16_gemv.cu`, `rope.cu`, `router_top10.cu`), la capa GDN a nivel de modelo (`src/ik2/ik2_qwen4_gdn.{cuh,cu}`) y la semántica de esa capa fijada por un test host-only (`ik2_qwen4_gdn_test`). Sus proyecciones (tres GEMM FP16 y dos GEMV BF16) están en `src/ik2/ik2_qwen4_proj.{cuh,cu}`, con su layout fijado por `ik2_qwen4_proj_test` y su probe de device `ik2_qwen4_proj_device`. La geometría y el binding de capas (`src/ik2/ik2_qwen4_{geom,bind}.{cuh,cpp}`), el estado recurrente por capa (`ik2_qwen4_state.{cuh,cu}`), la capa QSA (`ik2_qwen4_qsa.{cuh,cu}` + `ik2_qwen4_qsa_ref.cuh`) y el MoE —routing y experto compartido— (`ik2_qwen4_moe.{cuh,cu}` + `ik2_qwen4_moe_ref.cuh`) tienen sus tests host-only (`ik2_qwen4_{bind,state,qsa,moe}_test`).
+
 Ramas: `main` (motor autocontenido, la que usa el workflow), `dev` (árbol completo para experimentar con el CMake).
 
 Créditos y proyectos relacionados: [Project Maya](https://github.com/mw00/project-maya) (base de `maya-ik2` y del motor DS4), [Strata](https://github.com/Niko1221/Strata) (origen de Maya), [DS4](https://github.com/antirez/ds4) (motor DeepSeek 4 Flash), Thinking Machines y Unsloth.

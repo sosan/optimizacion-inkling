@@ -1,0 +1,191 @@
+// src/ik2/ik2_qwen4_geom.cu - reading the qwen4exp geometry from the model's metadata.
+#include "ik2_qwen4_geom.cuh"
+
+#include <cstdio>
+#include <vector>
+
+namespace ik2::qwen4 {
+
+namespace {
+/// An integer key: present and positive, or absent and not required.
+bool read_int(const MetaSource& src, const char* key, int64_t& out, bool required, std::string& err) {
+    const strata::MetaValue* v = src.get(key);
+    if (!v) {
+        if (required) err = std::string("missing ") + key;
+        return !required;
+    }
+    if (!v->is_num() || v->type == strata::MetaType::F32 || v->type == strata::MetaType::F64 ||
+        v->type == strata::MetaType::BOOL) {
+        err = std::string(key) + " is not an integer";
+        return false;
+    }
+    if ((int64_t) v->u <= 0) {
+        err = std::string(key) + " = " + std::to_string((int64_t) v->u) + ", it must be positive";
+        return false;
+    }
+    out = (int64_t) v->u;
+    return true;
+}
+}  // namespace
+
+bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
+    g = Geometry();   // the family's defaults; every key below overrides what it can
+    const std::string p = "qwen4exp.";
+
+    // ---- the required keys: the ones that identify the family.
+    if (!read_int(src, (p + "block_count").c_str(), g.n_layers, true, err)) return false;
+    if (!read_int(src, (p + "embedding_length").c_str(), g.n_embd, true, err)) return false;
+    if (!read_int(src, (p + "expert_count").c_str(), g.n_expert, true, err)) return false;
+    if (!read_int(src, (p + "expert_used_count").c_str(), g.n_expert_used, true, err)) return false;
+    if (!read_int(src, (p + "attention.head_count").c_str(), g.n_head, true, err)) return false;
+    if (!read_int(src, (p + "attention.head_count_kv").c_str(), g.n_head_kv, true, err)) return false;
+
+    // ---- the optional ones.
+    struct Key {
+        const char* key;
+        int64_t* out;
+    };
+    const Key keys[] = {
+        {"full_attention_interval", &g.qsa_interval},
+        {"ssm.state_size", &g.ssm_state_size},
+        {"ssm.group_count", &g.ssm_k_heads},
+        {"ssm.time_step_rank", &g.ssm_v_heads},
+        {"ssm.conv_kernel", &g.ssm_d_conv},
+        {"attention.key_length", &g.head_dim},
+        {"rope.dimension_count", &g.n_rot},
+        {"attention.indexer.head_count", &g.idx_q_heads},
+        {"attention.indexer.key_length", &g.idx_key_dim},
+        {"attention.indexer.top_k", &g.idx_top_k},
+        {"hyper_connection.count", &g.hc},
+        {"hyper_connection.low_rank", &g.hc_lr},
+        {"expert_feed_forward_length", &g.n_ff},
+        {"expert_shared_feed_forward_length", &g.n_ff_shexp},
+    };
+    for (const Key& k : keys)
+        if (!read_int(src, (p + k.key).c_str(), *k.out, false, err)) return false;
+
+    // ---- the MTP tail: a block in the file, not a trunk layer.
+    {
+        const strata::MetaValue* v = src.get((p + "nextn_predict_layers").c_str());
+        if (v) {
+            if (!v->is_num() || v->type == strata::MetaType::F32 || v->type == strata::MetaType::F64 ||
+                v->type == strata::MetaType::BOOL) {
+                err = p + "nextn_predict_layers is not an integer";
+                return false;
+            }
+            g.n_mtp_layers = (int64_t) v->u;
+            if (g.n_mtp_layers >= g.n_layers) {
+                err = p + "nextn_predict_layers = " + std::to_string(g.n_mtp_layers) +
+                      " leaves no trunk in block_count = " + std::to_string(g.n_layers);
+                return false;
+            }
+            g.n_layers -= g.n_mtp_layers;
+        }
+    }
+
+    // ---- the shapes the kernels assume, checked rather than trusted.
+    if (g.n_head % g.n_head_kv) {
+        err = p + "attention.head_count = " + std::to_string(g.n_head) + " is not a multiple of head_count_kv = " +
+              std::to_string(g.n_head_kv);
+        return false;
+    }
+    {
+        // `ssm.inner_size` is the value width; the GDN state is square, so it must equal state_size*v_heads.
+        int64_t inner = 0;
+        if (!read_int(src, (p + "ssm.inner_size").c_str(), inner, false, err)) return false;
+        if (inner && inner != g.ssm_state_size * g.ssm_v_heads) {
+            err = p + "ssm.inner_size = " + std::to_string(inner) + ", but ssm.state_size x ssm.time_step_rank = " +
+                  std::to_string(g.ssm_state_size * g.ssm_v_heads) + ": the GDN kernels take square heads";
+            return false;
+        }
+    }
+    {
+        // the attention kernels use ONE head width for keys and values.
+        int64_t value_length = 0;
+        if (!read_int(src, (p + "attention.value_length").c_str(), value_length, false, err)) return false;
+        if (value_length && value_length != g.head_dim) {
+            err = p + "attention.value_length = " + std::to_string(value_length) +
+                  " and attention.key_length = " + std::to_string(g.head_dim) +
+                  ": the attention kernels use one head width for both";
+            return false;
+        }
+    }
+    if (g.n_ff_shexp != g.n_ff) {
+        err = p + "expert_shared_feed_forward_length = " + std::to_string(g.n_ff_shexp) +
+              " and expert_feed_forward_length = " + std::to_string(g.n_ff) +
+              ": the shared expert is read with the routed experts' width";
+        return false;
+    }
+    g.ssm_value_dim = g.ssm_state_size * g.ssm_v_heads;
+    g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
+    if (g.n_expert_used > g.n_expert || g.n_expert_used > 64) {
+        err = p + "expert_used_count = " + std::to_string(g.n_expert_used) + ", the router takes 1..64 of " +
+              std::to_string(g.n_expert) + " experts";
+        return false;
+    }
+    if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2) {
+        err = p + "rope.dimension_count = " + std::to_string(g.n_rot) +
+              " is not an even slice of the head widths";
+        return false;
+    }
+    if (const strata::MetaValue* v = src.get((p + "attention.layer_norm_rms_epsilon").c_str())) {
+        if (!v->is_num() || !(v->num() > 0)) {
+            err = p + "attention.layer_norm_rms_epsilon must be a positive number";
+            return false;
+        }
+        g.rms_eps = v->num();
+    }
+    if (const strata::MetaValue* v = src.get("tokenizer.ggml.tokens")) {
+        if (v->type != strata::MetaType::ARRAY || v->count == 0) {
+            err = "tokenizer.ggml.tokens is not a list of tokens";
+            return false;
+        }
+        g.n_vocab = (int64_t) v->count;
+    }
+
+    // ---- the layer split, twice over: the interval, and a ratio per layer that is non-zero exactly on the
+    // full-attention layers.  The two must agree - a file whose splits disagree is refused rather than half-read.
+    if (const strata::MetaValue* v = src.get((p + "attention.compress_ratios").c_str())) {
+        const uint64_t listed = (uint64_t) g.n_layers + (uint64_t) g.n_mtp_layers;
+        if (v->type != strata::MetaType::ARRAY || v->items.size() != v->count ||
+            (v->count != (uint64_t) g.n_layers && v->count != listed)) {
+            err = p + "attention.compress_ratios must list one entry for each of the " + std::to_string(g.n_layers) +
+                  " layers (or the " + std::to_string(listed) + " blocks with an in-file MTP tail)";
+            return false;
+        }
+        // an all-zero list is a converter's placeholder, not a layer split.
+        bool given = false;
+        for (int64_t l = 0; l < g.n_layers && !given; ++l) given = v->items[(size_t) l].u != 0;
+        if (given) {
+            int64_t block = 0;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                const int64_t r = (int64_t) v->items[(size_t) l].u;
+                if ((r != 0) != g.is_qsa(l) || r < 0 || (block && r && r != block)) {
+                    err = p + "attention.compress_ratios[" + std::to_string(l) + "] = " + std::to_string(r) +
+                          ", but full_attention_interval = " + std::to_string(g.qsa_interval) + " makes layer " +
+                          std::to_string(l) + (g.is_qsa(l) ? " full attention" : " linear attention");
+                    return false;
+                }
+                if (r) block = r;
+            }
+            if (block) g.idx_block = block;
+        }
+    }
+    return true;
+}
+
+std::string describe(const Geometry& g) {
+    char buf[512];
+    std::snprintf(buf, sizeof buf,
+                  "%lld layers (+%lld MTP), width %lld, %lld heads / %lld kv x %lld, ssm %lld/%lld/%lld conv %lld, "
+                  "qsa every %lld, indexer %lld x %lld block %lld top %lld, hc %lld x %lld, %lld experts (%lld used), ff %lld",
+                  (long long) g.n_layers, (long long) g.n_mtp_layers, (long long) g.n_embd, (long long) g.n_head,
+                  (long long) g.n_head_kv, (long long) g.head_dim, (long long) g.ssm_state_size,
+                  (long long) g.ssm_k_heads, (long long) g.ssm_v_heads, (long long) g.ssm_d_conv,
+                  (long long) g.qsa_interval, (long long) g.idx_q_heads, (long long) g.idx_key_dim,
+                  (long long) g.idx_block, (long long) g.idx_top_k, (long long) g.hc, (long long) g.hc_lr,
+                  (long long) g.n_expert, (long long) g.n_expert_used, (long long) g.n_ff);
+    return buf;
+}
+
+}  // namespace ik2::qwen4

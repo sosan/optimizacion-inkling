@@ -31,6 +31,18 @@ void check(const char* what) {
     }
 }
 
+void gemm16(cublasHandle_t blas, const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy,
+            float beta) {
+    const float one = 1.0f;
+    const cublasStatus_t e =
+        cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, Kd, &one, W, CUDA_R_16F, Kd, X, CUDA_R_16F, Kd, &beta, Y,
+                     CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+    if (e != CUBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "ik2::k::gemm16: cuBLAS status %d\n", (int) e);
+        std::abort();
+    }
+}
+
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ uint16_t f2h(float f) { return __half_as_ushort(__float2half_rn(f)); }
 __device__ __forceinline__ float2 u32_to_f2(uint32_t u) {

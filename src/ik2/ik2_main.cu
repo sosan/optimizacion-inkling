@@ -30,6 +30,10 @@
 #endif  // STRATA_USE_HIP
 #include "strata/artifact/gguf_reader.hpp"
 #include "ik2_qwen4.cuh"
+// the qwen4exp route: its geometry, its binding, and the model this file starts
+#include "ik2_qwen4_bind.cuh"
+#include "ik2_qwen4_geom.cuh"
+#include "ik2_qwen4_model.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -850,10 +854,10 @@ T* dalloc(size_t n) {
 #endif  // STRATA_USE_HIP
 
 // Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums
-void gemm16(const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy, float beta = 0.0f) {
-    const float one = 1.0f;
-    CB(cublasGemmEx(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, Kd, &one, W, CUDA_R_16F, Kd, X, CUDA_R_16F, Kd, &beta, Y,
-                    CUDA_R_32F, ldy, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT));
+// (the GEMM itself lives with the other kernels: ik2::k::gemm16, which takes the handle so that the qwen4exp
+// path's projection stage can run over the handle it was given)
+inline void gemm16(const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy, float beta = 0.0f) {
+    k::gemm16(g_blas, W, N, Kd, X, T, Y, ldy, beta);
 }
 
 uint8_t* g_stage = nullptr;   // a raw tensor on its way to its FP16 decode
@@ -6083,6 +6087,77 @@ void embed_row(Model& M, int t, float* raw, float* out) {
     k::rms(raw, M.embd_norm, 1, C, M.c.eps, out, g_s);
 }
 
+// ---- the qwen4exp path: the model's OWN geometry, its layers, and the sequence loop.
+//
+// This is the whole of the file-backed half of the qwen4exp route.  The model is built from the GGUF's own
+// `qwen4exp.*` keys (src/ik2/ik2_qwen4_geom.cuh), its layers from the binding's tensor set
+// (src/ik2/ik2_qwen4_bind.cuh), and the sequence runs over the layer composed in src/ik2/ik2_qwen4_layer.cu.
+// Nothing here is hardcoded for a model: the geometry, the layer split and the expert count all come from the
+// file.
+struct Q4Src final : ik2::qwen4::TensorSource {
+    // every tensor of the file, once: the views are pointers, so they cannot be built on demand and then
+    // reallocated underneath a caller that holds several at once
+    std::vector<ik2::qwen4::TensorView> views;
+    std::map<std::string, size_t> index;
+
+    explicit Q4Src(const Shards& s) {
+        // `files` holds unique_ptrs, so the tensors come out of the pointed-to file
+        for (const auto& f : s.files)
+            for (const auto& t : f->tensors()) {
+                ik2::qwen4::TensorView v;
+                v.shape.reserve(t.shape.size());
+                for (uint64_t d : t.shape) v.shape.push_back((int64_t) d);
+                v.type = (uint32_t) t.type;
+                v.data = f->tensor_data(t);
+                index[t.name] = views.size();
+                views.push_back(std::move(v));
+            }
+    }
+    const ik2::qwen4::TensorView* find(const std::string& name) const override {
+        const auto it = index.find(name);
+        return it == index.end() ? nullptr : &views[it->second];
+    }
+};
+
+static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx) {
+    // the geometry, from the file's own keys
+    ik2::qwen4::GgufMeta meta(*S.files[0]);
+    ik2::qwen4::Geometry g;
+    std::string err;
+    if (!ik2::qwen4::read_geometry(meta, g, err)) die("qwen4exp: " + err);
+    std::printf("maya-ik2: %s\n", ik2::qwen4::describe(g).c_str());
+
+    Q4Src src(S);
+    ik2::qwen4::LoadOptions opt;
+    opt.max_cells = ctx > 0 ? ctx : 4096;
+    ik2::qwen4::Qwen4Model M;
+    if (!ik2::qwen4::qwen4_load(src, g, opt, M, err)) die("qwen4exp: " + err);
+    std::printf("maya-ik2: %d layers (%d full attention), %d experts (%d a token), width %d, vocab %d, %zu shards\n",
+                (int) g.n_layers, (int) g.n_qsa_layers(), (int) g.n_expert, (int) g.n_expert_used, (int) g.n_embd,
+                (int) g.n_vocab, S.files.size());
+
+    const int64_t cap = opt.max_cells;
+    ik2::qwen4::qwen4_reset(M, nullptr);
+    int64_t pos = 0;
+    for (int t = 0; t < (int) prompt.size() && pos < cap; ++t)
+        ik2::qwen4::qwen4_decode(M, prompt[t], pos++, nullptr);
+    std::fflush(stdout);
+
+    // greedy: the highest logit, and the token it came from
+    for (int i = 0; i < gen && pos < cap; ++i) {
+        std::vector<float> logits((size_t) g.n_vocab);
+        cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
+        int best = 0;
+        for (size_t v = 1; v < logits.size(); ++v)
+            if (logits[v] > logits[best]) best = (int) v;
+        ik2::qwen4::qwen4_decode(M, best, pos++, nullptr);
+        std::printf("%d ", best);
+        std::fflush(stdout);
+    }
+    std::printf("\nprompt: %zu tokens; %d generated\n", prompt.size(), gen);
+    ik2::qwen4::qwen4_free(M);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -6193,7 +6268,8 @@ int main(int argc, char** argv) {
         const std::string summary = ik2::qwen4::probe(*S.files[0], d, err);
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
-        die("qwen4exp: dims and guard OK (src/ik2/ik2_qwen4.cu); the compute path is the next slice");
+        ik2_qwen4_run(S, prompt, gen, ctx);
+        return 0;
     }
     const std::string a = "inkling2.";
     // a key under PR #32187's name, else under llama.cpp master's; a value master writes a visit (an array of equal

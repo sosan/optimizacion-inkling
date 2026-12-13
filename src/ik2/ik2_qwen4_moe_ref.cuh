@@ -1,0 +1,112 @@
+// src/ik2/ik2_qwen4_moe_ref.cuh - the qwen4exp MoE block's ROUTER and SHARED EXPERT, as a HOST REFERENCE.
+//
+// The device half lives in src/ik2/ik2_qwen4_moe.cu and runs on the Strata kernels (router_top10.hpp,
+// shared_expert.hpp).  What lives HERE is the same arithmetic in plain C++, so the routing's semantics can be
+// pinned by a test that needs no GPU.
+//
+// THE ROUTER is `ref/moe.py::router`:
+//
+//     p        = softmax(logits)          over ALL the experts, not over the selected ones
+//     ids      = the top-k of p, by (p DESC, index ASC) - a tie keeps the LOWER index
+//     w        = gather(p, ids)
+//     w       /= max(sum(w), 2**-14)      ggml's lower clamp, on the renormalisation
+//
+// TWO THINGS THAT ARE EASY TO GET WRONG:
+//
+//   * THE SOFTMAX IS OVER ALL THE EXPERTS.  Normalising over the selected k instead gives the same ordering
+//     and different weights, and the difference is a scale on the expert outputs.
+//   * THE TIE RULE IS THE LOWER INDEX.  With 256 experts and a softmax, ties are rare but not impossible -
+//     and the reference's tie rule is what makes the selection a total order.
+//
+// THE EXPONENTIALS AND THE SUMS ARE IN DOUBLE, and the probability is cast to float ONCE, with a float
+// reciprocal: `p[e] = (float)(exp((double)l[e] - (double)mx) * (float)(1.0/sum))`.  The expression is
+// bit-identical to the kernel's, which is why it is written out here instead of being simplified into
+// `expf(logit)/sum`.
+//
+// THE SHARED EXPERT is a separate path whose result is ADDED to the routed output, not weighted against it:
+//
+//     h = silu(x @ gate_shexp.T) * (x @ up_shexp.T)
+//     h = h @ down_shexp.T
+//     g = sigmoid(x @ gate_inp_shexp)          ONE SCALAR per token, and it is BF16
+//     out = h * g
+#pragma once
+
+#include <cmath>
+#include <cstdint>
+#include <vector>
+
+namespace ik2::qwen4::moe {
+
+/// ggml's lower clamp on the renormalisation: 2**-14.
+constexpr double kWeightClamp = 6.103515625e-05;
+
+/// The router: `logits` (n_expert) f32 -> the top-k ids and their renormalised weights.
+inline void route(const float* logits, int64_t n_expert, int64_t k, std::vector<int32_t>& ids,
+                  std::vector<float>& weights) {
+    ids.clear();
+    weights.clear();
+    ids.reserve((size_t) k);
+    weights.reserve((size_t) k);
+    if (k <= 0 || n_expert <= 0) return;
+    if (k > n_expert) k = n_expert;
+
+    // the softmax over ALL the experts, in the kernel's arithmetic.
+    float mx = logits[0];
+    for (int64_t e = 1; e < n_expert; ++e) mx = logits[e] > mx ? logits[e] : mx;
+    std::vector<double> ex((size_t) n_expert);
+    double sum = 0.0;
+    for (int64_t e = 0; e < n_expert; ++e) {
+        ex[(size_t) e] = std::exp((double) logits[e] - (double) mx);
+        sum += ex[(size_t) e];   // ascending, on one thread
+    }
+    const float inv = (float) (1.0 / sum);
+    std::vector<float> p((size_t) n_expert);
+    for (int64_t e = 0; e < n_expert; ++e) p[(size_t) e] = (float) (ex[(size_t) e] * inv);
+
+    // the selection, by rank: the largest p, and a tie keeps the LOWER index.
+    std::vector<char> taken((size_t) n_expert, 0);
+    for (int64_t i = 0; i < k; ++i) {
+        int64_t best = -1;
+        float best_p = 0.0f;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            if (taken[(size_t) e]) continue;
+            if (best < 0 || p[(size_t) e] > best_p) {
+                best = e;
+                best_p = p[(size_t) e];
+            }
+        }
+        taken[(size_t) best] = 1;
+        ids.push_back((int32_t) best);
+        weights.push_back(best_p);
+    }
+
+    // the renormalisation, with ggml's lower clamp.  The sum is in double, in SELECTION order.
+    double s = 0.0;
+    for (int64_t i = 0; i < k; ++i) s += (double) weights[(size_t) i];
+    const double sc = s > kWeightClamp ? s : kWeightClamp;
+    for (int64_t i = 0; i < k; ++i) weights[(size_t) i] = (float) ((double) weights[(size_t) i] / sc);
+}
+
+/// The shared expert's arithmetic, given the three projections' results.
+///
+///   gate (n_ff)  silu(gate) * up (n_ff) -> down -> h (n_embd), times the scalar gate.
+inline void shared_expert(const float* gate, const float* up, const float* down_in, float* out, int64_t n_ff,
+                          int64_t n_embd, float scalar_gate) {
+    std::vector<float> h((size_t) n_ff);
+    for (int64_t i = 0; i < n_ff; ++i) {
+        // silu(x) = x * sigmoid(x) = x / (1 + e^-x) - NOT sigmoid(x) alone: silu(0) is 0, and a "silu" that
+        // is really a sigmoid would make the gate half as large at zero and silently change every output.
+        const float silu = gate[i] / (1.0f + std::exp(-gate[i]));
+        h[(size_t) i] = silu * up[i];
+    }
+    for (int64_t o = 0; o < n_embd; ++o) {
+        double acc = 0.0;
+        for (int64_t i = 0; i < n_ff; ++i) acc += (double) down_in[o * n_ff + i] * (double) h[(size_t) i];
+        out[o] = (float) acc * scalar_gate;
+    }
+}
+
+/// The sigmoid of the shared expert's scalar gate.
+inline float scalar_gate(float logit) { return 1.0f / (1.0f + std::exp(-logit)); }
+
+}  // namespace ik2::qwen4::moe

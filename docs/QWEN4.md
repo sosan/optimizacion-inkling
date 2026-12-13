@@ -1,0 +1,243 @@
+# qwen4exp: el compute path
+
+La ruta `qwen4exp` (Qwen4-35B-A3B) estaba en **Slice 1**: las cabeceras de kernels cableadas en
+`src/ik2/ik2_qwen4.cuh`, la geometría leída del GGUF, y un `die()` en `ik2_main.cu:6196` que decía
+*"the compute path is the next slice"*.
+
+Esta es la Etapa 1: **los kernels ya no están dormidos** y **la semántica de la capa GDN está fijada por un
+test que corre sin GPU**.
+
+## Qué aterrizó
+
+| Pieza | Dónde | Estado |
+|---|---|---|
+| Los kernels CUDA de Strata | `src/kernels/cuda/{gdn,qsa,elementwise,bf16_gemv}.cu` | Traídos del árbol `engine/`. Antes solo existían las **declaraciones** (`include/strata/kernels/*.hpp`): las cabeceras estaban cableadas sin nada detrás. |
+| La capa GDN a nivel de modelo | `src/ik2/ik2_qwen4_gdn.{cuh,cu}` | La secuencia de los kernels del Strata: conv → SiLU → split → l2_norm → escala → gates → recurrencia → norma de cierre. |
+| La semántica de la capa GDN | `src/ik2/ik2_qwen4_gdn_ref.cuh` | La misma aritmética en C++ plano: el **ground truth** contra el que se comprueba el CUDA. |
+| El test | `tests/ik2_qwen4_gdn_test.cpp` | 10 grupos de propiedades, host-only, corre bajo `ctest`. |
+
+## La capa GDN, y por qué su orden es el contrato
+
+La especificación es `ref/gdn.py::gdn_decode` (transcrita por `strata/core/layer.cpp::gdn_layer`):
+
+```
+qkv  = attn_qkv.weight @ x          (2*h_k*S + h_v*S valores: q | k | v)
+conv -> SiLU                         (SiLU sobre TODA la salida de la conv, ANTES del split)
+q,k  = l2_norm                       (v NO se normaliza)
+q    = q / sqrt(S)                   (el 1/sqrt(S) va DESPUÉS de la norma, y solo sobre q)
+beta = sigmoid(ssm_beta.weight @ x)
+gate = softplus(ssm_alpha.weight @ x + dt) * ssm_a
+o    = step(state, q, k, v, gate, beta)
+z    = attn_gate.weight @ x
+y    = rms_norm(o) * ssm_norm * sigmoid(z)
+out  = ssm_out.weight @ y
+```
+
+Cuatro cosas de ese orden producen un número plausible si se leen mal, y el test las fija una a una:
+
+- **SiLU antes del split**, sobre toda la salida de la conv (no solo q y k).
+- **v no se normaliza**: la `l2_norm` corre sobre q y k (dos tramos de `h_k` cabezas), no sobre las `h_v` de v.
+- **el `1/sqrt(S)` va sobre q solo y después de la norma**.
+- **la puerta de salida es una SIGMOID**, no una SiLU (qwen3.5 usaba SiLU; este artefacto no).
+
+Y tres detalles de layout, que son igual de silenciosos si se mezclan:
+
+- **el estado es (S, h_v, S)**, no (S, S, h_v) del referencial: `state[(i * h_v + h) * S + j]`.
+- **el estado de la conv es channel-major**: `conv_state[c * (d_conv - 1) + i]`, el más viejo primero.
+- **el apareamiento de cabezas es MODULO** (`h % h_k`), no entrelazado (`h / (h_v / h_k)`). El interruptor
+  existe (`strata/kernels/gdn_pairing.hpp`) pero el modo agrupado solo se activa para el target `q4lite`,
+  no para la ruta GGUF.
+
+Además: **la decaencia se aplica ANTES de la actualización de rango 1**, y las dos normas **acumulan en
+double** (porque `ref/gdn.py` las calcula en float64 y luego castea: imitar su precisión es parte de la
+transcripción).
+
+## El test
+
+`tests/ik2_qwen4_gdn_test.cpp` no comprueba que la salida sea finita: cada aserción distingue la lectura
+correcta de la plausible. Por ejemplo, para la decaencia:
+
+```
+gate = -1e30  ->  exp(gate) = 0  ->  el estado se olvida por completo
+con la decaencia primero:  o = v,  y el estado queda k*d
+con la decaencia después:  o = 0
+```
+
+Y para el apareamiento, con `h_k = 2, h_v = 4`: la cabeza de valor 2 se empareja con la cabeza 0 (modulo) o
+con la 1 (entrelazado); el test usa dos dot products distintos para que solo uno dé el número esperado.
+
+## Las proyecciones (Etapa 2, punto 1)
+
+`src/ik2/ik2_qwen4_proj.{cuh,cu}`: las cinco matrices que leen el residual, y la sexta que cierra la capa.
+
+| Peso | Tipo | Forma | Se proyecta sobre |
+|---|---|---|---|
+| `attn_qkv.weight` | FP16 | `[conv_channels, n_embd]` | la imagen FP16 de la activacion |
+| `attn_gate.weight` | FP16 | `[value_dim, n_embd]` | la imagen FP16 de la activacion |
+| `ssm_out.weight` | FP16 | `[n_embd, value_dim]` | la imagen FP16 de `y` |
+| `ssm_alpha.weight` | BF16 | `[h_v, n_embd]` | la activacion **F32** |
+| `ssm_beta.weight` | BF16 | `[h_v, n_embd]` | la activacion **F32** |
+
+Las tres densas son `cublasGemmEx` (el `gemm16` del motor, movido a `ik2::k::gemm16` con el handle como
+parametro); las dos BF16 son el `bf16_gemv_fp32_mmvf` de Strata, que es el contrato fijado por llama.cpp: **la
+activacion no se redondea, solo el peso es BF16**.
+
+El riesgo de esta pieza no es la aritmetica (un GEMV es un GEMV) sino el **LAYOUT**: un peso en `[out][in]` y
+uno en `[in][out]` tienen las mismas formas y valores distintos, y el equivocado da un numero plausible. Por
+eso `src/ik2/ik2_qwen4_proj_ref.cuh` escribe el layout de forma explicita y el test lo fija (compara las dos
+lecturas y exige que den numeros distintos).
+
+`ik2_qwen4_proj_device` es el probe: valida los cinco productos contra la referencia del host con pesos
+sinteticos, sin modelo.
+
+## La Etapa 2: puntos 2-5
+
+1. ~~**Las proyecciones.**~~ **Hecho** (arriba).
+2. ~~**El binding y la clasificación de capas.**~~ **Hecho**: `src/ik2/ik2_qwen4_geom.{cuh,cpp}` (la geometría
+   leída del GGUF, con sus formas **derivadas**) y `src/ik2/ik2_qwen4_bind.{cuh,cpp}` (el conjunto de tensores de
+   cada tipo de capa y su verificación de forma **y de tipo**).
+3. ~~**El estado por capa.**~~ **Hecho**: `src/ik2/ik2_qwen4_state.{cuh,cu}` (el pool por capa y su ciclo de vida).
+4. ~~**La capa QSA.**~~ **Hecho**: `src/ik2/ik2_qwen4_qsa.{cuh,cu}` (la composición de device) y
+   `src/ik2/ik2_qwen4_qsa_ref.cuh` (la semántica en host).
+5. ~~**El MoE.**~~ **Hecho** en su parte de **routing y experto compartido**:
+   `src/ik2/ik2_qwen4_moe.{cuh,cu}` y `src/ik2/ik2_qwen4_moe_ref.cuh`. Los **expertos enrutados** (256 en
+   Qwen4-35B-A3B) son el grueso del modelo y viven en el expert cache, con el layout EXL3 del artefacto: eso
+   es un trabajo aparte (ver "Lo que queda" abajo).
+
+### El binding: por qué importa más de lo que parece
+
+Un error de wiring aquí **no** sale como un número malo: sale como un número *plausible*. El motor leía
+`ffn_gate_inp_shexp.weight` como F32 y el artefacto lo guarda **BF16** (2 B/elem): el kernel recorre el doble
+de su largo dentro de una arena de 4.5 GiB, no falla, y cada salida del MoE sale no finita — la versión con
+suerte de un error de anchura.
+
+Por eso `check_layer` exige, para cada tensor, **la forma exacta y el tipo exacto**, y el mensaje nombra el
+tensor, lo que tiene y lo que se requiere. Lo que encontró al contrastar con los headers reales del engine:
+
+- los `indexer.{q,k}_proj.weight` son **BF16**, no FP16 (son los dos GEMV BF16 del engine);
+- `ffn_gate_inp_shexp.weight` es el único 1-D que **no** es F32;
+- `attn_q.weight` tiene el **doble** del ancho de cabeza (la segunda mitad es la puerta, no una query);
+- las formas del MoE y de la gated residual son `[n_in, n_out]` en **orden GGUF** (la dimensión 0 es la que
+  varía más rápido), que es lo contrario del orden de lectura en todas partes.
+
+### La geometría: dos capas, comprobadas dos veces
+
+`read_geometry` lee las claves `qwen4exp.*` y **deriva** lo que los kernels asumen (`conv_channels =
+2*state*k_heads + value_dim`, `value_dim = state*v_heads`), y **rechaza** el fichero cuando el fichero y la
+geometría no coinciden:
+
+- `ssm.inner_size` tiene que ser `state_size * v_heads` (el estado de GDN es cuadrado);
+- `attention.value_length` tiene que ser `attention.key_length` (un solo ancho de cabeza);
+- `expert_shared_feed_forward_length` tiene que ser `expert_feed_forward_length`;
+- `attention.compress_ratios` (la **segunda** declaración del split de capas) tiene que coincidir con
+  `full_attention_interval` (la primera). Una lista de ceros es el *placeholder* de un conversor y se trata
+  como ausente;
+- el bloque MTP dentro del fichero (`nextn_predict_layers`) se resta de `block_count`: no es una capa del tronco.
+
+### El estado: la trampa es el ciclo de vida
+
+El estado recurrente **no es un buffer de scratch**: es la memoria de la capa sobre la secuencia hasta ahora.
+El pool (`src/ik2/ik2_qwen4_state.{cuh,cu}`) lo reparte en una sola arena (para poder moverlo o guardarlo como
+un bloque) y `reset()` es explícito: cero al empezar una secuencia, y **nunca** por token.
+
+El mapeo de capa a ordinal es la parte que se confunde: las capas QSA **no tienen ordinal** (no llevan estado
+recurrente), así que el ordinal cuenta las capas GDN anteriores. Para Flash-Next (48 capas, 12 QSA) el ordinal
+va de 0 a 35; para Qwen4-35B-A3B (40 capas, 10 QSA), de 0 a 29.
+
+### La capa QSA: el orden y los cuatro cepos
+
+La composición (`src/ik2/ik2_qwen4_qsa.cu`) sigue el orden del engine:
+
+```
+idx_raw = indexer.k_proj @ x                   (BF16)
+k, v    = attn_k @ x, attn_v @ x
+k       = rms_norm(k) * attn_k_norm, luego RoPE  (V NUNCA se rota)
+kv_append(k, v);  indexer_key_append(idx_raw)
+q_full  = attn_q @ x                           (2 x head_dim por cabeza)
+q, gate = las dos mitades de q_full
+q       = rms_norm(q) * attn_q_norm, luego RoPE
+q_idx   = indexer.q_proj @ x, luego norma + RoPE
+scores  = qsa_index(pooled, q_idx);  ids = top-k;  attn = qsa_attend(...)
+out     = attn * sigmoid(gate)
+```
+
+La referencia de host (`src/ik2/ik2_qwen4_qsa_ref.cuh`) fija las cuatro cosas que tienen una lectura
+plausible:
+
+- la norma del QSA divide por la **media** (no por la suma) y multiplica por el peso — **no** es la `l2_norm`
+  del GDN (difieren en un `/cols`, y el resultado sigue bien escalado);
+- el **split q/gate** es por cabeza: la primera mitad es la query, la segunda la puerta;
+- el RoPE es **NEOX** (los pares son `(i, i + n_rot/2)`, no `(2i, 2i+1)`) y **parcial** (solo los primeros
+  `n_rot` canales);
+- el Relu del indexer es **por cabeza**: los dots no se pueden sumar antes.
+
+### El MoE: el softmax es sobre TODOS los expertos
+
+La referencia (`src/ik2/ik2_qwen4_moe_ref.cuh`) fija el routing: softmax sobre **todos** los expertos (no
+sobre los `k` seleccionados — el orden es el mismo pero los pesos no), la selección por `(peso DESC, indice
+ASC)` — un empate se queda con el **índice menor** — y la renormalización con el **clamp de ggml, 2\*\*-14**.
+
+Y el experto compartido: `h = silu(gate) * up`, `h = h @ down`, `g = sigmoid(x @ gate_inp_shexp)`, y el
+resultado se **suma** a la salida enrutada (no se pondera contra ella). El `silu` es `x * sigmoid(x)`: un
+"silu" que en realidad sea un sigmoid cambia cada salida del experto sin que nada falle.
+
+## La capa completa y el modelo (Etapa 2, puntos 2-5)
+
+Lo que faltaba ya está:
+
+| Pieza | Dónde |
+|---|---|
+| La **capa completa** (norma → atención → residual → norma → MoE → residual) | `src/ik2/ik2_qwen4_layer.{cuh,cu}` |
+| Los **expertos enrutados** (los 256 de Qwen4-35B-A3B, quantized, uno a uno) | `src/ik2/ik2_qwen4_experts.{cuh,cu}` |
+| El **modelo** (la carga, los estados, el bucle de secuencia, la cabeza) | `src/ik2/ik2_qwen4_model.{cuh,cu}` |
+| El **arranque** en el motor | `src/ik2/ik2_main.cu` (`ik2_qwen4_run`), que sustituye al `die()` |
+
+Tres decisiones que conviene conocer:
+
+1. **Los expertos routed NO se cargan en VRAM**: 256 expertos × 3 matrices × (2048 × 512) son 18 GB en
+   cuantizado y 38 GB en FP16. Se quedan en los bytes del fichero y se traen **uno a uno**, cuando el router
+   los elige, y se expanden con el mismo `k::decode_f16` que usa el resto del motor.
+2. **Los tipos que el dequantizador no conoce se rechazan**: Q3_K, Q4_0, Q5_0, Q8_K, IQ4_NL, IQ3_S e IQ1_M no
+   están en `k::decode_f16`, así que un artefacto UD-IQ3_S es **rechazado con un mensaje claro** en vez de
+   expandirse a ruido. Los quants que sí funcionan son UD-IQ2_XS, UD-Q4_K_S y UD-Q4_K_M.
+3. **La cola de la capa**: `attn_norm` norma una **copia** del residual, no el residual; normalizar el stream
+   en su sitio cambiaría la entrada de la segunda mitad.
+
+El `ik2_qwen4_layer_test` fija lo que se puede fijar sin GPU: el scratch contra los buffers que la capa
+tocan, que el scratch crece con la geometría, las formas derivadas y el split de capas.
+
+## Lo que queda
+
+- **El prefill**: todo lo de arriba es *decode* (un token). El camino de prompt (la atención sobre toda la
+  secuencia, el pooling del indexer por bloques) es otro.
+- **El PLE** (n-gram) de la capa 2 y el **bloque MTP** del fichero.
+- **La verificación en hardware**: todo el camino de device está sin ejecutar. La máquina con GPU es la
+  prueba real; el host reference es el ground truth contra el que comparar.
+
+## Un aviso sobre `include/strata/`
+
+El arbol `include/strata/` de este repo es un **snapshot atrasado** del arbol `engine/`: casi todas las
+cabeceras difieren, y al engine le faltan aqui ~350 cabeceras. Las diferencias son **aditivas** (el engine es
+mas nuevo; aqui no falta ningun simbolo), asi que se sincronizo lo que la ruta qwen4 necesita:
+
+`kernels/{qsa,f16_bits,kv_stream,rope,mrope,elementwise,dp4a,bf16_bits,bf16_gemv,kv_fp8,qsa_decode_attn,
+rope_scaling,rope_scaling_type,rope_yarn_math,gr,ngram,ple,shared_expert,router_sigmoid,router_top10,
+native_gdn,native_gdn_preprocess,native_qsa,native_qsa_indexer,native_qsa_score}.hpp`,
+`core/{geometry,emulate,layout,layer,weights,vmm}.hpp`, `core/geometries/flash_next.hpp`,
+`core/geometry_checks.hpp`, `artifact/model_family.hpp` y `kernels/gdn_pairing.hpp`.
+
+Los `core/{layout,layer,weights}.hpp` estaban **atrasados** y definían `ModelGeometry` a la vez que
+`core/geometry.hpp` — una redefinición que no rompía el build solo porque nadie unía los dos. Con la capa QSA
+y el MoE, el `layout.hpp` del engine (que es el que trae `qsa_shapes`) hace falta, así que están sincronizados.
+
+Sincronizar **todo** `include/strata/` con el engine es un trabajo aparte, y conviene hacerlo antes de que
+la ruta qwen4 dependa de mas cabeceras: cada `.cu` que se trae del engine arrastra las suyas.
+
+## Compilar y probar
+
+```bash
+cmake -S . -B build && cmake --build build          # los .cu nuevos van en inkling_custom_kernels
+ctest --test-dir build -R ik2_qwen4_gdn            # la semantica de la capa, sin GPU
+```
+
+La mitad de device (`src/ik2/ik2_qwen4_gdn.cu`) necesita CUDA; la de referencia y el test, no.

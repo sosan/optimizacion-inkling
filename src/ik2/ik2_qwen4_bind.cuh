@@ -1,0 +1,94 @@
+// src/ik2/ik2_qwen4_bind.cuh - the BINDING of a qwen4exp layer: which tensors it has, what shape they must be,
+// and how each one is read.
+//
+// This is where a wiring mistake is caught, and a wiring mistake here does NOT show up as a wrong number: a
+// missing tensor, a tensor with the wrong shape, or a tensor read as the wrong width produces a layer that runs
+// and answers.  The engine found this the hard way - `ffn_gate_inp_shexp.weight` is BF16 (2 B/elem) while every
+// other 1-D tensor is F32 (4 B/elem), and reading the BF16 one as F32 made all 2560 MoE outputs non-finite
+// instead of wrong, which is the lucky version: reading 2x its length inside a 4.5 GiB arena does not fault.
+//
+// THE SHAPES ARE IN GGUF ORDER, and that is the opposite of the reading order everywhere else: `shape[0]` is the
+// FASTEST-varying dimension, so a weight matrix stored [n_out][n_in] has shape [n_in, n_out].  The names below
+// are the SUFFIX after "blk.N."; the full name is "blk." + layer + "." + suffix.
+//
+// The layer split is the geometry's, not a second list: a GDN layer has the GDN set and no QSA tensor, a QSA
+// layer the other way round.  A file that carries both (a converter that kept the old tensors) is not an error -
+// the extra tensors are simply not read - but a file MISSING one is.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+#include "ik2_qwen4_geom.cuh"
+
+namespace ik2::qwen4 {
+
+/// The GGUF type ids the binding reasons about.
+enum GgufType : uint32_t {
+    kTypeF32 = 0,
+    kTypeF16 = 1,
+    kTypeBF16 = 30,
+};
+
+/// What the binding needs to know about a tensor: its shape and its type.
+struct TensorView {
+    std::vector<int64_t> shape;   ///< GGUF order: dim 0 varies fastest
+    uint32_t type = kTypeF32;
+    const uint8_t* data = nullptr;   ///< the tensor's bytes (the file is mmapped, so this points into it)
+    uint64_t elements() const {
+        uint64_t n = 1;
+        for (int64_t d : shape) n *= (uint64_t) d;
+        return n;
+    }
+};
+
+/// Where the binding finds tensors.  The file-backed one is in the .cu; a test supplies a map.
+struct TensorSource {
+    virtual ~TensorSource() = default;
+    /// The tensor called `name`, or null when the file does not carry it.
+    virtual const TensorView* find(const std::string& name) const = 0;
+};
+
+/// How a tensor is read.  This is the width a consumer must use, and getting it wrong is the trap above.
+enum class Read {
+    kMatF16,    ///< a 2-D weight, dequantized to FP16 (the K-quants and the plain FP16 ones)
+    kMatBF16,   ///< a 2-D weight kept as BF16 bits (ssm_alpha, ssm_beta)
+    kMatF32,    ///< a 2-D weight copied verbatim as F32 (ssm_conv1d)
+    kVecF32,    ///< a 1-D F32 tensor
+    kVecBF16,   ///< a 1-D BF16 tensor (the shared expert's scalar gate)
+};
+
+/// One tensor a layer needs.
+struct Want {
+    const char* suffix;    ///< the name after "blk.N."
+    Read read;             ///< how it is read
+    int64_t n_in;          ///< the fastest-varying dimension (GGUF shape[0]); 0 for a 1-D tensor
+    int64_t n_out;         ///< the other dimension (GGUF shape[1]); 0 for a 1-D tensor
+    bool gdn_only;         ///< present on a GDN layer only
+    bool qsa_only;         ///< present on a QSA layer only
+};
+
+/// Every tensor a layer of the given kind needs, in a stable order.
+std::vector<Want> layer_wants_for(const Geometry& g, bool qsa);
+
+/// The full name of a layer's tensor: "blk." + layer + "." + suffix.
+std::string tensor_name(int64_t layer, const char* suffix);
+
+/// Checks one layer's tensors: every one present, with the right shape and a type its reader can accept.
+///
+/// Returns false and fills `err` naming the tensor, what it has and what is required.  The error is deliberately
+/// specific - "missing blk.3.attn_qkv.weight" and "blk.3.attn_qkv.weight has shape [2048, 5120], the kernels
+/// require [2048, 10240]" are two different bugs and the message has to tell them apart.
+bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std::string& err);
+
+/// `check_layer` over every trunk layer, plus the cross-layer properties: exactly the QSA layers at the right
+/// indices, every GDN layer having the GDN set, every QSA layer the QSA set.  Returns the first failure.
+bool check_all(const TensorSource& src, const Geometry& g, std::string& err);
+
+/// True when `type` is a type the FP16 dequantizer understands (a plain F16/F32 or a block-quantized one).
+/// The engine's pack mixes quantized and plain tensors within one layer, so this is checked per tensor and
+/// never assumed.
+bool is_readable_type(uint32_t type);
+
+}  // namespace ik2::qwen4
