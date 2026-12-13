@@ -15,10 +15,26 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_kernels.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/iq_kernels.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/native_mmvq.cu"
+  # qwen4-35b-a3b compute path (Etapa 1 GDN + Etapa 2 proj/binding/state/QSA/MoE + layer/model + MTP + PLE + prefill)
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_gdn.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_proj.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_qsa.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_moe.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_experts.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_state.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_layer.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_model.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_mtp.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ple_device.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_prefill.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_geom.cpp"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_bind.cpp"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ngram.cpp"
 )
 
 target_include_directories(inkling_custom_kernels PUBLIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/include"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/include/strata"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda"
   "${INKLING_CUSTOM_ENGINE_ROOT}/third_party/ggml"
