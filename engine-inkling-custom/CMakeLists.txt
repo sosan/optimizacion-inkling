@@ -25,6 +25,8 @@ add_library(inkling_custom_kernels STATIC
   # the optimized one lives in engine/src/kernels/cuda/native_bf16.cu with engine-only deps).
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/bf16_gemv_fp32.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/rope.cu"
+  # mrope_table()/mrope_table_set() host storage used by rope.cu and qsa.cu kernels.
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/mrope_table.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/router_top10.cu"
   # qwen4-35b-a3b compute path (Etapa 1 GDN + Etapa 2 proj/binding/state/QSA/MoE + layer/model + MTP + PLE + prefill)
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_gdn.cu"
