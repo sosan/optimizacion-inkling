@@ -11,6 +11,7 @@
 #include "ik2_kernels.cuh"
 #include "strata/core/layout.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/gr.hpp"
 #include "strata/kernels/qsa.hpp"
 
 namespace ik2::qwen4 {
@@ -86,6 +87,30 @@ struct Loader {
             // the bits, verbatim: a BF16 weight is read by a GEMV that takes it as 2 B/elem over an F32
             // activation, and re-rounding it to FP16 would change the arithmetic
             if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
+            // Q8_0 los traen los GGUF de GSQ-RCO (los hc_* de capa salen en Q8_0, no BF16): se
+            // dequantizan en el HOST, una vez, al load.  `decode_f32` (el mismo que usa la ruta F16)
+            // y los 16 bits altos de cada F32 dan los bits BF16 del desquantizador del engine:
+            // d * int8, truncado - no re-redondeado a nearest-even.
+            if (t.type == (uint32_t) k::kQ8_0) {
+                if (n % 32) {
+                    err = "a Q8_0 tensor must have a whole number of 32-value blocks";
+                    cudaFree(out);
+                    return nullptr;
+                }
+                std::vector<float> f32((size_t) n);
+                k::decode_host((int) t.type, t.data, (size_t) n, f32.data());
+                std::vector<uint16_t> bits((size_t) n);
+                for (uint64_t i = 0; i < n; ++i) {
+                    uint32_t u;
+                    std::memcpy(&u, f32.data() + i, 4);
+                    bits[i] = (uint16_t) (u >> 16);
+                }
+                if (cudaMemcpy(out, bits.data(), (size_t) n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    cudaFree(out);
+                    return nullptr;
+                }
+                return out;
+            }
             const uint8_t* p = upload(t, bytes, err);
             if (!p || cudaMemcpy(out, p, n * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
                 if (out) cudaFree(out);
@@ -133,8 +158,9 @@ struct Loader {
 /// One layer's weights, bound to the device pointers its halves read.
 bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Layer& out, Loader& ld, std::string& err) {
     const std::string p = "blk." + std::to_string(l) + ".";
-    const TensorView* t[16];
-    const char* names[16];
+    // 16 fijos + 8 de la residual conectora (hc_attn/ffn × norm/down/up/inject)
+    const TensorView* t[24];
+    const char* names[24];
     int n = 0;
     auto want = [&](const char* suffix) {
         names[n] = suffix;
@@ -174,6 +200,18 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         want("ssm_norm.weight");
         want("ssm_dt.bias");
         want("ssm_a");
+    }
+    // ---- la residual conectora: ocho tensores más, sólo cuando la geometría la declares
+    const bool hc = g.hc > 0;
+    if (hc) {
+        want("hc_attn_norm.weight");
+        want("hc_attn_down.weight");
+        want("hc_attn_up.weight");
+        want("hc_attn_inject.weight");
+        want("hc_ffn_norm.weight");
+        want("hc_ffn_down.weight");
+        want("hc_ffn_up.weight");
+        want("hc_ffn_inject.weight");
     }
     const int want_n = n;
     for (int i = 0; i < want_n; ++i) {
@@ -307,6 +345,38 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         if (err.empty()) err = "a GDN weight could not be read";
         return false;
     }
+
+    if (hc) {
+        // los ocho de la residual conectora: norm F32 verbatim, down/up/inject como BITS BF16 (gr_read los
+        // multiplica BF16×F32; re-redondearlos a FP16 cambiaría la aritmética).
+        const TensorView* hn = t[i++];
+        const TensorView* hd = t[i++];
+        const TensorView* hu = t[i++];
+        const TensorView* hi = t[i++];
+        const TensorView* fn = t[i++];
+        const TensorView* fd = t[i++];
+        const TensorView* fu = t[i++];
+        const TensorView* fi = t[i++];
+        out.w.hc_attn_norm = (const float*) ld.read(*hn, Read::kVecF32, g.hc_dim(), 1, err);
+        out.w.hc_attn_down = (const uint16_t*) ld.read(*hd, Read::kMatBF16, g.hc_dim(), g.hc_lr, err);
+        out.w.hc_attn_up = (const uint16_t*) ld.read(*hu, Read::kMatBF16, g.hc_lr, g.hc_dim(), err);
+        out.w.hc_attn_inject = (const uint16_t*) ld.read(*hi, Read::kMatBF16, g.hc_dim(), g.hc, err);
+        out.w.hc_ffn_norm = (const float*) ld.read(*fn, Read::kVecF32, g.hc_dim(), 1, err);
+        out.w.hc_ffn_down = (const uint16_t*) ld.read(*fd, Read::kMatBF16, g.hc_dim(), g.hc_lr, err);
+        out.w.hc_ffn_up = (const uint16_t*) ld.read(*fu, Read::kMatBF16, g.hc_lr, g.hc_dim(), err);
+        out.w.hc_ffn_inject = (const uint16_t*) ld.read(*fi, Read::kMatBF16, g.hc_dim(), g.hc, err);
+        for (const void* w : {(const void*) out.w.hc_attn_norm, (const void*) out.w.hc_attn_down,
+                              (const void*) out.w.hc_attn_up, (const void*) out.w.hc_attn_inject,
+                              (const void*) out.w.hc_ffn_norm, (const void*) out.w.hc_ffn_down,
+                              (const void*) out.w.hc_ffn_up, (const void*) out.w.hc_ffn_inject}) {
+            if (!w) ok = false;
+            else out.owned.push_back((void*) w);
+        }
+        if (!ok) {
+            if (err.empty()) err = "an hc weight could not be read";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -364,6 +434,13 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
         !put(s.experts.h, (uint64_t) g.n_ff * 4) || !put(s.experts.h16, (uint64_t) g.n_ff * 2) ||
         !put(s.experts.y, (uint64_t) ne * 4) || !put(s.experts.acc, (uint64_t) ne * 4))
         return false;
+    // la residual conectora: la inyección y el workspace de gr_read (tallado una sola vez, en el load)
+    if (g.hc > 0) {
+        if (!put(s.inject, (uint64_t) g.hc * 4) || !put(s.gr_raw, layer_scratch_bytes(g)))
+            return false;
+        const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+        strata::kernels::gr_workspace_init(gs, s.gr_raw, s.gr);
+    }
     return true;
 }
 
@@ -404,6 +481,27 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     }
     m.owned.push_back(m.out_norm);
     m.owned.push_back(m.head);
+
+    // ---- la residual conectora del mixer FINAL (output_hc_*), si la geometría la pide
+    if (g.hc > 0) {
+        const TensorView* hnn = src.find("output_hc_norm.weight");
+        const TensorView* hnd = src.find("output_hc_down.weight");
+        const TensorView* hnu = src.find("output_hc_up.weight");
+        if (!hnn || !hnd || !hnu) {
+            err = "the geometry has hyper-connections but the file does not carry output_hc_*";
+            return false;
+        }
+        m.out_hc_norm = (float*) ld.read(*hnn, Read::kVecF32, g.hc_dim(), 1, err);
+        m.out_hc_down = (const uint16_t*) ld.read(*hnd, Read::kMatBF16, g.hc_dim(), g.hc_lr, err);
+        m.out_hc_up = (const uint16_t*) ld.read(*hnu, Read::kMatBF16, g.hc_lr, g.hc_dim(), err);
+        if (!m.out_hc_norm || !m.out_hc_down || !m.out_hc_up) {
+            if (err.empty()) err = "the output_hc_* weights could not be read";
+            return false;
+        }
+        m.owned.push_back(m.out_hc_norm);
+        m.owned.push_back((void*) m.out_hc_down);
+        m.owned.push_back((void*) m.out_hc_up);
+    }
 
     // ---- the layers
     for (int64_t l = 0; l < g.n_layers; ++l)
@@ -480,6 +578,14 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         m.owned.push_back(m.h);
         m.owned.push_back(m.h16);
         m.owned.push_back(m.logits);
+        // la pila residual: hc streams de n_embd, inicializada con el embedding del primer token
+        if (g.hc > 0) {
+            if (cudaMalloc(&m.R, (uint64_t) g.hc * (uint64_t) g.n_embd * 4) != cudaSuccess) {
+                err = "the residual stack could not be allocated";
+                return false;
+            }
+            m.owned.push_back(m.R);
+        }
         (void) row;
     }
     if (!alloc_scratch(m, err)) return false;
@@ -515,6 +621,8 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
     // the recurrent states: every GDN layer's state and conv history, back to zero
     if (m.state_arena && m.state_arena_bytes)
         cudaMemsetAsync(m.state_arena, 0, m.state_arena_bytes, (cudaStream_t) stream);
+    // la pila residual: el primer decode la reinicializa difundiéndole el embedding a cada stream
+    m.hc_started = false;
     // the QSA layers' caches
     for (Qwen4Layer& Ly : m.layers) {
         QsaLayerState& st = Ly.qsa;
@@ -539,15 +647,37 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
                    row.data());
     cudaMemcpyAsync(m.h, row.data(), (uint64_t) m.g.n_embd * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
 
+    const bool hc = m.g.hc > 0 && m.R != nullptr;
+    if (hc && !m.hc_started) {
+        // la condición inicial de la referencia: el embedding difundido a CADA stream de la pila
+        for (int64_t c = 0; c < m.g.hc; ++c)
+            cudaMemcpyAsync(m.R + (size_t) c * (size_t) m.g.n_embd, m.h, (uint64_t) m.g.n_embd * 4,
+                            cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+        m.hc_started = true;
+    }
+
     for (int64_t l = 0; l < m.g.n_layers; ++l) {
         Qwen4Layer& Ly = m.layers[(size_t) l];
-        layer_step(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.h, m.h, pos, 0,
-                   (float) m.g.rms_eps, stream);
+        if (hc) {
+            layer_step_hc(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.R, pos, 0,
+                          (float) m.g.rms_eps, stream);
+        } else {
+            layer_step(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.h, m.h, pos, 0,
+                       (float) m.g.rms_eps, stream);
+        }
     }
 
     // the head: the final norm, then the output matrix
-    // the final norm, IN PLACE: the stream's last step is the head, so nothing downstream reads it
-    strata::kernels::rms_norm_weighted(m.h, m.out_norm, 1, m.g.n_embd, (float) m.g.rms_eps, stream);
+    if (hc) {
+        // el mixer final: gr_read con los output_hc_* y w_inject NULL (no hay write-back que portear),
+        // y su `mixed` es lo que lee la matriz de salida.  Sustituye a la norma final final.
+        const strata::kernels::GrShapes gs{m.g.n_embd, m.g.hc, m.g.hc_lr};
+        strata::kernels::gr_read(m.R, m.out_hc_norm, m.out_hc_down, m.out_hc_up, nullptr,
+                                 (float) m.g.rms_eps, gs, m.scratch.gr, m.h, nullptr, stream);
+    } else {
+        // the final norm, IN PLACE: the stream's last step is the head, so nothing downstream reads it
+        strata::kernels::rms_norm_weighted(m.h, m.out_norm, 1, m.g.n_embd, (float) m.g.rms_eps, stream);
+    }
     strata::kernels::f32_to_f16_bulk(m.h, m.h16, m.g.n_embd, stream);
     k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) m.g.n_embd, m.h16, 1, m.logits, (int) m.g.n_vocab);
 }

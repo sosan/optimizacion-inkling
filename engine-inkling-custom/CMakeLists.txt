@@ -24,6 +24,10 @@ add_library(inkling_custom_kernels STATIC
   # fp32-activation bf16-weight GEMV used by the qwen4 router/MTP/PLE paths (naive impl;
   # the optimized one lives in engine/src/kernels/cuda/native_bf16.cu with engine-only deps).
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/bf16_gemv_fp32.cu"
+  # la residual conectora (hyper-connections): gr_read/gr_write + su norma ponderada y sus post-ops.
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/gr.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/native_gr_norm.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/native_gr_postops.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/rope.cu"
   # mrope_table()/mrope_table_set() host storage used by rope.cu and qsa.cu kernels.
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/mrope_table.cu"

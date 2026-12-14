@@ -19,14 +19,23 @@ std::vector<Want> wants_for(bool qsa, const Geometry& g) {
         w.push_back(Want{suffix, read, 0, n, gdn_only, qsa_only});
     };
 
-    // ---- the gated residual, EVERY layer.  `gr_read` takes w_down (hc_lr, hc_dim) and w_up (hc_lr, hc_dim)
-    //      after its own transpose, so the pack's orientation is [hc_dim, hc_lr] and [hc_lr, hc_dim].
-    mat("hc_attn_down.weight", g.hc_dim(), g.hc_lr, Read::kMatF16);
-    mat("hc_attn_up.weight", g.hc_lr, g.hc_dim(), Read::kMatF16);
-    mat("hc_attn_inject.weight", g.hc_dim(), g.hc, Read::kMatF16);
-    mat("hc_ffn_down.weight", g.hc_dim(), g.hc_lr, Read::kMatF16);
-    mat("hc_ffn_up.weight", g.hc_lr, g.hc_dim(), Read::kMatF16);
-    mat("hc_ffn_inject.weight", g.hc_dim(), g.hc, Read::kMatF16);
+    // ---- la residual conectora (hyper-connections), SÓLO cuando la geometría las declara (hc > 0):
+    // un Qwen4 plano no las trae y su check no puede pedirlas.  `gr_read` toma las matrices SIN
+    // permutación, exactamente como las guarda el manifest (gr.hpp): w_down (hc_lr, hc_dim) con fila k
+    // contigua, w_up (hc_dim, hc_lr) con fila i contigua, w_inject (hc, hc_dim).  En orden GGUF
+    // (dim 0 = la más rápida) eso es [hc_dim, hc_lr], [hc_lr, hc_dim] y [hc_dim, hc].  SON BF16 BITS
+    // (o Q8_0, que el Loader dequantiza a BF16 en el load): `gr_read` las multiplica como bits BF16
+    // sobre activación F32 - dequantizarlas a FP16 cambiaría la aritmética.
+    if (g.hc > 0) {
+        vec("hc_attn_norm.weight", g.hc_dim(), Read::kVecF32);
+        mat("hc_attn_down.weight", g.hc_dim(), g.hc_lr, Read::kMatBF16);
+        mat("hc_attn_up.weight", g.hc_lr, g.hc_dim(), Read::kMatBF16);
+        mat("hc_attn_inject.weight", g.hc_dim(), g.hc, Read::kMatBF16);
+        vec("hc_ffn_norm.weight", g.hc_dim(), Read::kVecF32);
+        mat("hc_ffn_down.weight", g.hc_dim(), g.hc_lr, Read::kMatBF16);
+        mat("hc_ffn_up.weight", g.hc_lr, g.hc_dim(), Read::kMatBF16);
+        mat("hc_ffn_inject.weight", g.hc_dim(), g.hc, Read::kMatBF16);
+    }
 
     // ---- the MoE, EVERY layer.
     mat("ffn_gate_inp.weight", g.n_embd, g.n_expert, Read::kMatF16);

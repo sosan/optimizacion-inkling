@@ -36,4 +36,14 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
     bf16_f32_mmvf_naive_kernel<<<blocks, threads, 0, st>>>(x, w, y, (int) n_in, (int) n_out);
 }
 
+// La variante multi-token, NAIVE: una llamada por fila.  Cada output es bit-identical a su propia llamada
+// de una fila (el contrato del header), y el camino multi sólo se ejecuta con gr_set_native_mmvf(true) y
+// n_tok > 1 - el decode de un token nunca la toma.  La implementación optimizada del engine vive en
+// engine/src/kernels/cuda/native_bf16.cu con dependencias que no existen en este árbol.
+void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy,
+                               int64_t n_in, int64_t n_out, int n_tok, void* stream) {
+    for (int t = 0; t < n_tok; ++t)
+        bf16_gemv_fp32_mmvf(x + (size_t) t * (size_t) ldx, w, y + (size_t) t * (size_t) ldy, n_in, n_out, stream);
+}
+
 }  // namespace strata::kernels

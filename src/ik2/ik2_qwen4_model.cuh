@@ -59,6 +59,12 @@ struct Qwen4Model {
     // the head
     float* out_norm = nullptr;   ///< [n_embd] the final RMS norm's weight
     uint16_t* head = nullptr;    ///< [n_vocab, n_embd] the output matrix, FP16
+    // ---- la residual conectora (hyper-connections), sólo cuando g.hc > 0 y el archivo las trae
+    float* R = nullptr;          ///< (hc, n_embd) la pila residual: stream c empieza en c*n_embd
+    bool hc_started = false;     ///< false tras qwen4_reset: el primer decode difunde el embedding a cada stream
+    float* out_hc_norm = nullptr;   ///< [hc_dim] el gamma del mixer final, F32 como (1 + w)
+    const uint16_t* out_hc_down = nullptr;   ///< [hc_dim, hc_lr] GGUF, BF16 bits
+    const uint16_t* out_hc_up = nullptr;     ///< [hc_lr, hc_dim] GGUF, BF16 bits
     // the embedding: the file's bytes, read on the host (one row at a time)
     const uint8_t* embd = nullptr;
     uint32_t embd_type = 0;

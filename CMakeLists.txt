@@ -34,6 +34,10 @@ set(STRATA_KERNEL_SOURCES
   # and the MoE router's top-k over the softmax.
   src/kernels/cuda/rope.cu
   src/kernels/cuda/router_top10.cu
+  # la residual conectora (hyper-connections): gr_read/gr_write + su norma ponderada y sus post-ops.
+  src/kernels/cuda/gr.cu
+  src/kernels/cuda/native_gr_norm.cu
+  src/kernels/cuda/native_gr_postops.cu
 )
 
 if(STRATA_ENABLE_HIP)

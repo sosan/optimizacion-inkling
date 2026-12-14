@@ -34,6 +34,7 @@ typedef struct cublasContext* cublasHandle_t;
 #include "ik2_qwen4_proj.cuh"
 #include "ik2_qwen4_qsa.cuh"
 #include "ik2_qwen4_state.cuh"
+#include "strata/kernels/gr.hpp"
 
 #pragma once
 
@@ -55,6 +56,21 @@ struct LayerWeights {
     const float* ssm_norm = nullptr;   ///< [h_v * S] the closing norm's weight
     const float* ssm_dt = nullptr;     ///< [h_v] the step's dt bias
     const float* ssm_a = nullptr;      ///< [h_v] the step's decay
+    // ---- la residual conectora (hyper-connections).  Null cuando el modelo no las trae; entonces
+    // `layer_step` corre la residual plana de siempre.  Cuando están, `layer_step_hc` las usa y estos
+    // ocho campos reemplazan a attn_norm/ffn_norm: la norma por stream la lleva `gr_read` dentro.
+    //   norm:   F32, [hc_dim], gamma por stream ALMACENADO COMO (1 + w) por el conversor.
+    //   down:   BF16 bits, [hc_dim, hc_lr] GGUF = w_down[k*hc_dim + i] (fila k contigua).
+    //   up:     BF16 bits, [hc_lr, hc_dim] GGUF = w_up[i*hc_lr + k] (fila i contigua).
+    //   inject: BF16 bits, [hc_dim, hc] GGUF = w_inject[c*hc_dim + i].
+    const float* hc_attn_norm = nullptr;
+    const uint16_t* hc_attn_down = nullptr;
+    const uint16_t* hc_attn_up = nullptr;
+    const uint16_t* hc_attn_inject = nullptr;
+    const float* hc_ffn_norm = nullptr;
+    const uint16_t* hc_ffn_down = nullptr;
+    const uint16_t* hc_ffn_up = nullptr;
+    const uint16_t* hc_ffn_inject = nullptr;
 };
 
 /// The scratch one layer's step needs, carved once by the caller (never per token).
@@ -73,6 +89,10 @@ struct LayerScratch {
     float* moe_out = nullptr;       ///< (n_embd) the MoE half's contribution
     float* proj = nullptr;          ///< (n_embd) scratch for the GDN half's closing projection
     uint16_t* proj16 = nullptr;     ///< (n_embd) its FP16 image
+    // ---- los de la residual conectora (sólo cuando g.hc > 0)
+    float* inject = nullptr;        ///< (hc) la inyección por stream que deja `gr_read`
+    strata::kernels::GrWorkspace gr; ///< el workspace de `gr_read`, tallado de gr_raw una sola vez
+    void* gr_raw = nullptr;         ///< el buffer del que se talló `gr`
 };
 
 /// The bytes one layer's scratch needs on the device.
@@ -101,6 +121,20 @@ inline uint64_t layer_scratch_bytes(const Geometry& g) {
              (uint64_t) g.n_ff * 2 + 4;
     // the routed experts: one expert's raw bytes and their FP16 image, and the projections' outputs
     total += expert_scratch_bytes(g, 8);   // (the widest plausible type, so the carve never under-allocates)
+    // la residual conectora: la inyección (hc) y el workspace de gr_read.  El tamaño del workspace se
+    // calcula AQUÍ con la misma aritmética que gr_workspace_init (cinco regiones, 16-byte alineadas:
+    // xn, xq, lq, gated, lo) para que este inline no llame a gr_workspace_init - un test host linkea este
+    // header sin necesidad de los kernels CUDA.
+    if (g.hc > 0) {
+        total += (uint64_t) g.hc * 4;
+        const uint64_t hc_dim = (uint64_t) g.hc * (uint64_t) g.n_embd;
+        const uint64_t al[5] = {(hc_dim * 4 + 15) & ~15ull,          // xn
+                                (hc_dim * 2 + 15) & ~15ull,          // xq
+                                ((uint64_t) g.hc_lr * 2 + 15) & ~15ull,  // lq
+                                (hc_dim * 4 + 15) & ~15ull,          // gated
+                                ((uint64_t) g.hc_lr * 4 + 15) & ~15ull};  // lo
+        for (uint64_t a : al) total += a;
+    }
     return total;
 }
 
@@ -118,5 +152,19 @@ inline uint64_t layer_scratch_bytes(const Geometry& g) {
 void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, bool is_qsa, GdnState* gdn_st,
                 QsaLayerState* qsa_st, LayerScratch& s, const float* h_in, float* h_out, int64_t pos, int32_t pos_base,
                 float eps, void* stream);
+
+/// One layer's step over the RESIDUAL STACK (hyper-connections).
+///
+///   R       (hc, n_embd)  f32  IN/OUT: the stack, n_embd fastest - stream c starts at c*n_embd.  It is
+///                         updated IN PLACE: `gr_read` lo colapsa a la entrada del mixer, el mixer produce
+///                         una contribución y `gr_write` la devuelve a cada stream ponderada.
+///
+/// Same halves as `layer_step`, but the two norms and the two residuals are the gated residual's: the mixer
+/// reads `gr_read`'s `mixed` (normalised AND gated mean, no separate rms_norm), and the contribution goes
+/// back through `gr_write` with the gate `2*sigmoid(inject/hc)` centred on 1.  Requires `w`'s eight
+/// `hc_*` fields and `s`'s `inject`/`gr` to be bound.
+void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, bool is_qsa, GdnState* gdn_st,
+                   QsaLayerState* qsa_st, LayerScratch& s, float* R, int64_t pos, int32_t pos_base, float eps,
+                   void* stream);
 
 }  // namespace ik2::qwen4

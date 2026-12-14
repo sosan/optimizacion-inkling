@@ -206,6 +206,37 @@ Tres decisiones que conviene conocer:
 El `ik2_qwen4_layer_test` fija lo que se puede fijar sin GPU: el scratch contra los buffers que la capa
 tocan, que el scratch crece con la geometría, las formas derivadas y el split de capas.
 
+## La residual conectora: hyper-connections (GSQ-RCO)
+
+Los GGUF GSQ-RCO (`ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-*`) sustituyen las dos normas por capa de la residual
+plana por **hyper-connections**: el residual es una pila de `hc` streams de ancho `n_embd` (en el artefacto
+real: `hc = 4`, `hc_lr = 256`, `hc_dim = 8192`). Cada mitad de la capa hace dos pasos del conector
+(`include/strata/kernels/gr.hpp`, kernels en `src/kernels/cuda/gr.cu` + `native_gr_norm.cu` +
+`native_gr_postops.cu`, copiados del engine sin cambios de aritmética):
+
+1. `gr_read(R, w_norm, w_down, w_up, w_inject, …)` colapsa la pila `R` (hc, n_embd) a un `mixed` de
+   `n_embd`: norma RMS por stream con su gamma (los `hc_*_norm`, F32 ya plegados a `1 + w` por el
+   conversor), proyección `down` → `silu(·/hc)` → gate `up` → media ponderada por `sigmoid`, y la
+   inyección por stream `w_inject`.
+2. La mitad produce su contribución (atención o MoE) sobre ese `mixed`, exactamente como en la residual
+   plana: `layer_step_hc` reutiliza las mismas mitades, sólo cambia cómo entra y sale el stream.
+3. `gr_write(R, contribución, inject, …)` la devuelve a CADA stream ponderada por `2*sigmoid(inject[c]/hc)`
+   - un gate centrado en 1, de modo que una inyección cero es una suma residual plana.
+
+En el modelo (`ik2_qwen4_model.cu`): la pila `R` se inicializa difundiendo el embedding a cada stream en el
+primer decode (`hc_started`), cada capa usa `layer_step_hc`, y la cabeza usa un `gr_read` final con los
+`output_hc_*` y `w_inject = NULL` (no hay write-back que portear) en vez de `output_norm`. El bind gatea los
+ocho `hc_*` por geometría (`g.hc > 0`): un Qwen4 plano no los trae y sigue con la residual plana de siempre.
+
+Dos trampas del fichero real que el port tiene resueltas:
+
+- **Los `hc_*` de capa vienen en Q8_0** (no BF16 como el BF16 del resto de matrices del conector). El
+  `Loader` los dequantiza en el host al load con `k::decode_host` y guarda los 16 bits altos de cada F32 -
+  los mismos bits que produce el desquantizador del engine, truncado, sin re-redondear.
+- **Nombres fundidos**: el GGUF publicado trae `hc_*_down_inject.weight` y `attn_qkv_gate.weight`. Antes de
+  usarlo hay que pasar `tools/qwen4/qwen4_split_gguf.py --gguf <shard1> --out trunk40.gguf` (corta además el
+  bloque MTP `blk.40`); las partes son rebanadas byte-exact de las filas Q8_0, no re-cuantización.
+
 ## Lo que queda
 
 - **El prefill**: todo lo de arriba es *decode* (un token). El camino de prompt (la atención sobre toda la

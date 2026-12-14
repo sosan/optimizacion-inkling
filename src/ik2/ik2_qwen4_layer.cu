@@ -5,6 +5,7 @@
 
 #include "ik2_kernels.cuh"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/gr.hpp"
 
 namespace ik2::qwen4 {
 
@@ -75,6 +76,59 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
 
     // ---- the second residual
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.h_mid, s.moe_out, h_out, ne);
+}
+
+void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, bool is_qsa, GdnState* gdn_st,
+                   QsaLayerState* qsa_st, LayerScratch& s, float* R, int64_t pos, int32_t pos_base, float eps,
+                   void* stream) {
+    const int64_t ne = g.n_embd;
+    const int threads = 256;
+    const int64_t blocks = (ne + threads - 1) / threads;
+    const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
+    using strata::kernels::gr_read;
+    using strata::kernels::gr_write;
+
+    // ---- la mitad de atención: gr_read colapsa la pila R a `mixed` (norma por stream + media con gate)
+    // y deja la inyección por stream.  `mixed` usa el buffer h_norm y su imagen FP16 h_norm16: el mixer no
+    // distingue - lee una activación normalizada, y aquí la normalización la hizo gr_read.
+    gr_read(R, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, w.hc_attn_inject, (float) eps, gs, s.gr, s.h_norm,
+            s.inject, stream);
+    strata::kernels::f32_to_f16_bulk(s.h_norm, s.h_norm16, ne, stream);
+
+    if (is_qsa) {
+        qsa_layer_step(blas, g, w.qsa, *qsa_st, s.qsa, s.h_norm, s.h_norm16, s.attn_out, pos, pos_base, stream);
+    } else {
+        GdnParams p;
+        p.S = g.ssm_state_size;
+        p.h_k = g.ssm_k_heads;
+        p.h_v = g.ssm_v_heads;
+        p.d_conv = g.ssm_d_conv;
+        p.n_embd = ne;
+        gdn_project(blas, p, w.gdn, s.h_norm, s.h_norm16, s.gdn.qkv, s.gdn.alpha, s.gdn.beta, s.gdn.z, stream);
+        gdn_layer_step(p, w.ssm_conv, w.ssm_norm, w.ssm_dt, w.ssm_a, s.gdn.qkv, s.gdn.alpha, s.gdn.beta, s.gdn.z,
+                       *gdn_st, s.gdn, eps, stream);
+        gdn_project_out(blas, p, w.gdn, s.gdn.y, s.proj16, s.proj, stream);
+        cudaMemcpyAsync(s.attn_out, s.proj, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
+    }
+
+    // ---- el write-back de la atención: R[c] += attn_out * 2*sigmoid(inject[c]/hc), in place
+    gr_write(R, s.attn_out, s.inject, gs, R, stream);
+
+    // ---- la mitad MoE: el segundo gr_read sobreescribe mixed e inject con los del conector ffn
+    gr_read(R, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, w.hc_ffn_inject, (float) eps, gs, s.gr, s.h_norm,
+            s.inject, stream);
+    strata::kernels::f32_to_f16_bulk(s.h_norm, s.h_norm16, ne, stream);
+
+    // ---- el MoE: enrutador, experto compartido y los ruteados (lo que NO cambia: lee h_norm como siempre)
+    moe_route(blas, g, w.moe, s.h_norm, s.moe, stream);
+    moe_shared_expert(blas, g, w.moe, s.h_norm, s.h_norm16, s.moe, s.moe_out, stream);
+    cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
+    experts_run(blas, g, w.experts, s.moe.ids, s.moe.weights, g.n_expert_used, s.h_norm, s.h_norm16, s.experts,
+                stream);
+    add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
+
+    // ---- el write-back del MoE
+    gr_write(R, s.moe_out, s.inject, gs, R, stream);
 }
 
 }  // namespace ik2::qwen4
