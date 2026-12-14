@@ -138,15 +138,16 @@ static void test_expert_types() {
     check(expert_type_supported(17), "IQ2_XS");
     check(expert_type_supported(18), "IQ3_XXS");
     check(expert_type_supported(19), "IQ1_S");
+    check(expert_type_supported(21), "IQ3_S");
     check(expert_type_supported(22), "IQ2_S");
     check(expert_type_supported(23), "IQ4_XS");
+    check(expert_type_supported(29), "IQ1_M");
     check(expert_type_supported(39), "MXFP4");
     check(expert_type_supported(40), "NVFP4");
     check(expert_type_supported(42), "Q2_0");
-    // the ones the dequantizer does NOT know, and that a UD-IQ3_S artifact would carry
+    // the ones the dequantizer does NOT know
     check(!expert_type_supported(11), "Q3_K is not readable here");
-    check(!expert_type_supported(21), "IQ3_S is not readable here");
-    check(!expert_type_supported(24), "IQ1_M is not readable here");
+    check(!expert_type_supported(24), "I8 is not readable here");
     check(!expert_type_supported(20), "IQ4_NL is not readable here");
     check(!expert_type_supported(2), "Q4_0 is not readable here");
     check(!expert_type_supported(6), "Q5_0 is not readable here");

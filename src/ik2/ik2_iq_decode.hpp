@@ -1,0 +1,147 @@
+// src/ik2/ik2_iq_decode.hpp - the IQ1_S / IQ3_S / IQ1_M decodes, in a header the device kernel AND a
+// host-only test can both include.
+//
+// The decodes live here (not in ik2_kernels.cu) so that tests/ik2_iq_types_test.cpp can check them
+// against ggml's own dequantize_row_iq1_s / _iq3_s / _iq1_m - the tables and the reference code of
+// third_party/ggml - on the host, with no GPU.  The codebooks are the transcribed copies of
+// ggml-common.h's (tools/check_iq_tables.py guards them against drift).
+//
+// Layouts (ggml-common.h):
+//   block_iq1_s  { ggml_half d; uint8_t qs[32]; uint16_t qh[8]; }                  50 B, 256 values
+//   block_iq3_s  { ggml_half d; uint8_t qs[64]; uint8_t qh[8];
+//                   uint8_t signs[32]; uint8_t scales[4]; }                        110 B, 256 values
+//   block_iq1_m  { uint8_t qs[32]; uint8_t qh[16]; uint8_t scales[8]; }             56 B, 256 values
+//
+// The grids: iq1s_grid_gpu packs eight int8 grid values as nibbles, each one the int8 value plus
+// one (ggml's own CUDA path compensates with the -1 that sits in the delta); iq3s_grid packs four
+// byte multipliers per entry.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+#include "ik2_iq2_tables.h"
+
+#if defined(__CUDACC__)
+#define IK2_HD __host__ __device__
+#else
+#define IK2_HD
+#endif
+
+namespace ik2::k {
+
+/// The half of `h` as a float (the host and the device agree bit for bit).
+IK2_HD inline float half_bits_to_float(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
+    uint32_t u;
+    if (e == 0) {
+        if (m == 0) {
+            u = sign;
+        } else {   // subnormal
+            int sh = 0;
+            uint32_t mm = m;
+            while (!(mm & 1024)) mm <<= 1, ++sh;
+            u = sign | ((uint32_t) (113 - sh) << 23) | ((mm & 1023) << 13);
+        }
+    } else if (e == 31) {
+        u = sign | 0x7f800000u | (m << 13);
+    } else {
+        u = sign | ((e + 112) << 23) | (m << 13);
+    }
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(u);
+#else
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+#endif
+}
+
+// ---- the codebooks.  HIP rejects a __host__ variable referenced from a __host__ __device__ function,
+// so each table has a __device__ copy (read with __ldg: lanes index them divergently) and a host copy,
+// and the accessor picks by __CUDA_ARCH__ (hipcc defines it for AMD targets too).
+#if defined(__CUDACC__)
+__device__ const uint32_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
+__device__ const uint32_t d_iq3s_grid[512] = {IK2_IQ3S_GRID};
+#endif
+static const uint32_t h_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
+static const uint32_t h_iq3s_grid[512] = {IK2_IQ3S_GRID};
+
+IK2_HD inline uint32_t iq1s_grid_at(int i) {
+#if defined(__CUDA_ARCH__)
+    return d_iq1s_grid[i];
+#else
+    return h_iq1s_grid[i];
+#endif
+}
+
+IK2_HD inline uint32_t iq3s_grid_at(int i) {
+#if defined(__CUDA_ARCH__)
+    return __ldg(d_iq3s_grid + i);
+#else
+    return h_iq3s_grid[i];
+#endif
+}
+
+/// IQ1_S: value `i` of the block `b` (i in 0..255).  `d` is the block's scale, times the group scale.
+IK2_HD inline float iq1s_decode(const uint8_t* b, int i) {
+    const int ib = i / 32, il = (i % 32) / 8, j = i % 8;
+    const uint8_t* qs = b + 2;
+    const uint16_t h = ((const uint16_t*) (b + 34))[ib];
+    const float delta = (h & 0x8000u) ? -1.0f - IK2_IQ1S_DELTA : -1.0f + IK2_IQ1S_DELTA;
+    const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8))) * (float) (2 * ((h >> 12) & 7) + 1);
+    const uint32_t g = iq1s_grid_at(qs[4 * ib + il] | (((h >> (3 * il)) & 7) << 8));
+    const uint32_t lo = g & 0x0f0f0f0fu, hi = (g >> 4) & 0x0f0f0f0fu;
+    const uint8_t nib = (uint8_t) (j < 4 ? (lo >> (8 * j)) : (hi >> (8 * (j - 4))));
+    return d * ((float) nib + delta);
+}
+
+/// IQ3_S: value `i` of the block `b` (i in 0..255).
+///
+/// The block is four groups of 64 values; each group is two halves of 32 (one scale nibble each), and
+/// each half is four groups of 8 (a grid lookup of four values plus one sign byte).
+IK2_HD inline float iq3s_decode(const uint8_t* b, int i) {
+    const int grp = i / 64, r = i % 64, half = r / 32;
+    const int l = (r % 32) / 8, p = r % 8;
+    const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+    const uint8_t sc = b[106 + grp];
+    const float db = d * (float) (half ? (1 + 2 * (sc >> 4)) : (1 + 2 * (sc & 0xf)));
+    const uint8_t* qs = b + 2 + 16 * grp + (half ? 8 : 0);
+    const uint8_t qh = b[66 + 2 * grp + half];
+    // the sign bytes: eight per group of 64 (four for each half)
+    const uint8_t* signs = b + 74 + 8 * grp + (half ? 4 : 0);
+    const uint8_t code = qs[2 * l + (p < 4 ? 0 : 1)];
+    // the grid's ninth bit (the top of the index) comes from qh, at a different bit for each of the
+    // two grids of a group of eight
+    const int idx = code | (((qh >> (p < 4 ? 2 * l : 1 + 2 * l)) & 1) << 8);
+    const uint32_t g = iq3s_grid_at(idx);
+    const float gv = (float) ((g >> (8 * (p & 3))) & 0xffu);
+    return db * gv * ((signs[l] & (1u << p)) ? -1.0f : 1.0f);
+}
+
+/// IQ1_M: value `i` of the block `b` (i in 0..255).
+///
+/// The scales hold the block's fp16 scale (spread over the four u16) and the 3-bit scale of each
+/// half of every 32-value group.
+IK2_HD inline float iq1m_decode(const uint8_t* b, int i) {
+    const int ib = i / 32, il = (i % 32) / 8, j = i % 8;
+    // the fp16 scale d, spread over the four u16 of `scales`: one nibble each out of four bytes - the
+    // high nibble of bytes 49, 51, 53 and 55, in that order
+    const uint16_t hb = (uint16_t) (((b[49] >> 4) & 0xf) | (b[51] & 0xf0) |
+                                    (((b[53] >> 4) & 0xf) << 8) | (((b[55] >> 4) & 0xf) << 12));
+    const float d = half_bits_to_float(hb);
+    // the 3-bit block scale: two halves per u16, the low three bits of one half and the next three
+    const uint16_t w = (uint16_t) (b[48 + 2 * (ib / 2)] | (b[49 + 2 * (ib / 2)] << 8));
+    const float dl = d * (float) (2 * ((w >> (6 * (ib % 2) + (il < 2 ? 0 : 3))) & 7) + 1);
+    // the grid index: the low eight bits from qs, the high three from qh
+    const uint8_t qh = b[32 + 2 * ib + il / 2];
+    const int idx = b[4 * ib + il] | (((qh >> (4 * (il % 2))) & 7) << 8);
+    const float delta = (qh & (0x08 << (4 * (il % 2)))) ? -1.0f - IK2_IQ1S_DELTA : -1.0f + IK2_IQ1S_DELTA;
+    const uint32_t g = iq1s_grid_at(idx);
+    const uint32_t lo = g & 0x0f0f0f0fu, hi = (g >> 4) & 0x0f0f0f0fu;
+    const uint8_t nib = (uint8_t) (j < 4 ? (lo >> (8 * j)) : (hi >> (8 * (j - 4))));
+    return dl * ((float) nib + delta);
+}
+
+}   // namespace ik2::k

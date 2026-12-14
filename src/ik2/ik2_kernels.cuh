@@ -545,7 +545,8 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 /// ggml type ids of the blocks these decode. The IQ2_* / IQ1_S / Q4_K / MXFP4 / Q2_0 ids are the small-quant
 /// layouts from issue #19: the down experts of those files are Q2_0 (the old control quant used NVFP4).
 constexpr int kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kIQ2_XXS = 16, kIQ2_XS = 17, kIQ3_XXS = 18,
-              kIQ1_S = 19, kIQ2_S = 22, kIQ4_XS = 23, kMXFP4 = 39, kNVFP4 = 40, kQ2_0 = 42;
+              kIQ1_S = 19, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23, kIQ1_M = 29, kMXFP4 = 39, kNVFP4 = 40,
+              kQ2_0 = 42;
 /// values a block / bytes a block (0: not one of the above).
 int block_values(int type);
 size_t block_bytes(int type);

@@ -105,8 +105,10 @@ inline bool expert_type_supported(uint32_t gguf_type) {
         case 17:   // IQ2_XS
         case 18:   // IQ3_XXS
         case 19:   // IQ1_S
+        case 21:   // IQ3_S
         case 22:   // IQ2_S
         case 23:   // IQ4_XS
+        case 29:   // IQ1_M
         case 39:   // MXFP4
         case 40:   // NVFP4
         case 42:   // Q2_0

@@ -220,6 +220,13 @@ add_executable(ik2_qwen4_gdn_test tests/ik2_qwen4_gdn_test.cpp)
 target_include_directories(ik2_qwen4_gdn_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_gdn_test COMMAND ik2_qwen4_gdn_test)
 
+# The IQ decodes the GSQ-RCO packs use (IQ1_S, IQ3_S, IQ1_M) against ggml's own dequantizers: host-only C++,
+# no CUDA / no GPU.  The oracle is third_party/ggml's tables and code.
+add_executable(ik2_iq_types_test tests/ik2_iq_types_test.cpp)
+target_include_directories(ik2_iq_types_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2"
+                                                    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
+add_test(NAME ik2_iq_types_test COMMAND ik2_iq_types_test)
+
 # The qwen4exp GDN layer's projections (the five matrix products that read the residual): the layout of the
 # weights and the f16 / bf16 conversions the two GEMV paths depend on.  Host-only C++, no CUDA / no GPU.
 # the complete layer's host-testable half: the scratch's size against the buffers the layer touches, and the

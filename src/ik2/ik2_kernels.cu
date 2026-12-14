@@ -2,6 +2,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_iq_tables.h"
 #include "ik2_iq2_tables.h"
+#include "ik2_iq_decode.hpp"   // the IQ1_S / IQ3_S / IQ1_M decodes (also checked host-only by tests/ik2_iq_types_test.cpp)
 #include "strata/kernels/iq_kernels.hpp"
 
 #include <vector>
@@ -79,25 +80,6 @@ __host__ __device__ __forceinline__ uint32_t float_to_bits(float f) {
 #endif
     return u;
 #endif
-}
-__host__ __device__ inline float half_bits_to_float(uint16_t h) {
-    const uint32_t sign = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
-    uint32_t u;
-    if (e == 0) {
-        if (m == 0) {
-            u = sign;
-        } else {   // subnormal
-            int sh = 0;
-            uint32_t mm = m;
-            while (!(mm & 1024)) mm <<= 1, ++sh;
-            u = sign | ((uint32_t) (113 - sh) << 23) | ((mm & 1023) << 13);
-        }
-    } else if (e == 31) {
-        u = sign | 0x7f800000u | (m << 13);
-    } else {
-        u = sign | ((e + 112) << 23) | (m << 13);
-    }
-    return bits_to_float(u);
 }
 __host__ __device__ __forceinline__ uint8_t f32_to_e4m3fn(float v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -2102,8 +2084,6 @@ __device__ const uint64_t d_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
 static const uint64_t h_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
 __device__ const uint64_t d_iq2s_grid[1024] = {IK2_IQ2S_GRID};
 static const uint64_t h_iq2s_grid[1024] = {IK2_IQ2S_GRID};
-__device__ const uint32_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
-static const uint32_t h_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
 __device__ const uint8_t d_ksigns[128] = {IK2_KSIGNS_IQ2XS};
 static const uint8_t h_ksigns[128] = {IK2_KSIGNS_IQ2XS};
 __device__ const uint8_t d_kmask[8] = {IK2_KMASK_IQ2XS};
@@ -2127,13 +2107,6 @@ __host__ __device__ __forceinline__ uint64_t iq2s_grid_at(int i) {
     return d_iq2s_grid[i];
 #else
     return h_iq2s_grid[i];
-#endif
-}
-__host__ __device__ __forceinline__ uint32_t iq1s_grid_at(int i) {
-#ifdef __CUDA_ARCH__
-    return d_iq1s_grid[i];
-#else
-    return h_iq1s_grid[i];
 #endif
 }
 __host__ __device__ __forceinline__ uint8_t ksigns_at(int i) {
@@ -2290,17 +2263,13 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         return d * (float) (uint8_t) (grid >> (8 * j)) * ((signs & kmask_at(j)) ? -1.0f : 1.0f);
     }
     if (type == kIQ1_S) {   // 256 values / 50 B: d, qs[32], qh[16] u16 (grid high bits + scale + delta sign)
-        const uint8_t* b = blocks + (v / 256) * 50;
-        const int i = (int) (v % 256), ib = i / 32, il = (i % 32) / 8, j = i % 8;
-        const uint8_t* qs = b + 2;
-        const uint16_t h = ((const uint16_t*) (b + 34))[ib];
-        const float delta = (h & 0x8000u) ? -1.0f - IK2_IQ1S_DELTA : -1.0f + IK2_IQ1S_DELTA;
-        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8))) *
-                        (float) (2 * ((h >> 12) & 7) + 1);
-        const uint32_t g = iq1s_grid_at(qs[4 * ib + il] | (((h >> (3 * il)) & 7) << 8));
-        const uint32_t lo = g & 0x0f0f0f0fu, hi = (g >> 4) & 0x0f0f0f0fu;
-        const uint8_t nib = (uint8_t) (j < 4 ? (lo >> (8 * j)) : (hi >> (8 * (j - 4))));
-        return d * ((float) nib + delta);
+        return iq1s_decode(blocks + (v / 256) * 50, (int) (v % 256));
+    }
+    if (type == kIQ3_S) {   // 256 values / 110 B: d, qs[64], qh[8], signs[32], scales[4]
+        return iq3s_decode(blocks + (v / 256) * 110, (int) (v % 256));
+    }
+    if (type == kIQ1_M) {   // 256 values / 56 B: qs[32], qh[16], scales[8] (four u16: the fp16 d + 3-bit scales)
+        return iq1m_decode(blocks + (v / 256) * 56, (int) (v % 256));
     }
     if (type == kQ2_0) {   // 64 values / 18 B: fp16 d, 16 code bytes, 4 two-bit codes each (LSB first)
         const uint8_t* b = blocks + (v / 64) * 18;
@@ -6436,12 +6405,14 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 int block_values(int type) {
     return type == kNVFP4 ? 64 : type == kQ8_0 ? 32 : type == kMXFP4 ? 32 : type == kQ2_0 ? 64
          : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
-           type == kIQ3_XXS || type == kIQ1_S || type == kIQ2_S || type == kIQ4_XS ? 256 : 0;
+           type == kIQ3_XXS || type == kIQ1_S || type == kIQ2_S || type == kIQ4_XS ||
+           type == kIQ3_S || type == kIQ1_M ? 256 : 0;
 }
 size_t block_bytes(int type) {
     return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kMXFP4 ? 17 : type == kQ2_0 ? 18 : type == kQ4_K ? 144
          : type == kQ5_K ? 176 : type == kQ6_K ? 210 : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
-         : type == kIQ3_XXS ? 98 : type == kIQ1_S ? 50 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136 : 0;
+         : type == kIQ3_XXS ? 98 : type == kIQ1_S ? 50 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
+         : type == kIQ3_S ? 110 : type == kIQ1_M ? 56 : 0;
 }
 
 template <int WARPS, int ROWS>

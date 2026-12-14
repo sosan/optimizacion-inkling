@@ -22,6 +22,7 @@ PAIRS = [
     ("IK2_IQ2XS_GRID", "iq2xs_grid", True),
     ("IK2_IQ2S_GRID", "iq2s_grid", True),
     ("IK2_IQ1S_GRID_GPU", "iq1s_grid_gpu", True),
+    ("IK2_IQ3S_GRID", "iq3s_grid", True),
     ("IK2_KSIGNS_IQ2XS", "ksigns_iq2xs", False),
     ("IK2_KMASK_IQ2XS", "kmask_iq2xs", False),
 ]

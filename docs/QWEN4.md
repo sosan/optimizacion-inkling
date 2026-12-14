@@ -197,9 +197,10 @@ Tres decisiones que conviene conocer:
 1. **Los expertos routed NO se cargan en VRAM**: 256 expertos × 3 matrices × (2048 × 512) son 18 GB en
    cuantizado y 38 GB en FP16. Se quedan en los bytes del fichero y se traen **uno a uno**, cuando el router
    los elige, y se expanden con el mismo `k::decode_f16` que usa el resto del motor.
-2. **Los tipos que el dequantizador no conoce se rechazan**: Q3_K, Q4_0, Q5_0, Q8_K, IQ4_NL, IQ3_S e IQ1_M no
-   están en `k::decode_f16`, así que un artefacto UD-IQ3_S es **rechazado con un mensaje claro** en vez de
-   expandirse a ruido. Los quants que sí funcionan son UD-IQ2_XS, UD-Q4_K_S y UD-Q4_K_M.
+2. **Los tipos que el dequantizador no conoce se rechazan**: Q3_K, Q4_0, Q5_0, Q8_K e IQ4_NL no están en
+   `k::decode_f16`, así que un artefacto UD-IQ3_S es **rechazado con un mensaje claro** en vez de expandirse
+   a ruido. Los quants que sí funcionan son UD-IQ2_XS, UD-Q4_K_S, UD-Q4_K_M, **IQ3_S** e **IQ1_M** (los dos
+   últimos, los que usan los packs GSQ-RCO: ver "Los quants IQ" más abajo).
 3. **La cola de la capa**: `attn_norm` norma una **copia** del residual, no el residual; normalizar el stream
    en su sitio cambiaría la entrada de la segunda mitad.
 
@@ -236,6 +237,24 @@ Dos trampas del fichero real que el port tiene resueltas:
 - **Nombres fundidos**: el GGUF publicado trae `hc_*_down_inject.weight` y `attn_qkv_gate.weight`. Antes de
   usarlo hay que pasar `tools/qwen4/qwen4_split_gguf.py --gguf <shard1> --out trunk40.gguf` (corta además el
   bloque MTP `blk.40`); las partes son rebanadas byte-exact de las filas Q8_0, no re-cuantización.
+
+## Los quants IQ: IQ1_S, IQ3_S e IQ1_M
+
+Los tres decodes viven en `src/ik2/ik2_iq_decode.hpp` (no en el `.cu`) para que un test **de host** pueda
+contrastarlos con el propio ggml:
+
+- **El oráculo** es ggml: las tablas y los layouts de bloque de `third_party/ggml/ggml-common.h`, y los
+  `dequantize_row_iq1_s` / `_iq3_s` / `_iq1_m` transcritos en `tests/ik2_iq_types_test.cpp`. El test compara
+  **bit a bit**, 64 bloques aleatorios × 256 valores por tipo.
+- **Los codebooks** son copias transcritas de ggml (el grid de IQ3_S, `IK2_IQ3S_GRID`, se añadió a
+  `src/ik2/ik2_iq2_tables.h`); `tools/check_iq_tables.py` los verifica contra `ggml-common.h` en cada run.
+- **El grid de IQ1_S** empaqueta ocho nibbles (el valor int8 **más uno**); el `-1` va dentro del delta, como en
+  el camino CUDA de ggml. El grid de IQ3_S empaqueta cuatro multiplicadores por entrada.
+
+Los tipos que el MoE acepta están en `expert_type_supported` (`src/ik2/ik2_qwen4_experts.cuh`): ahora
+incluye **IQ3_S (21)** e **IQ1_M (29)**, con lo que el pack hermano `Qwen4-35B-A3B-GSQ-RCO-IQ3_S` (3.50 bpw)
+se puede cargar. Ojo: el MoE de ik2 usa la ruta genérica (un valor por vez) para estos dos, no un kernel
+fused como el de IQ2_XXS: la corrección está, la velocidad no.
 
 ## Lo que queda
 
