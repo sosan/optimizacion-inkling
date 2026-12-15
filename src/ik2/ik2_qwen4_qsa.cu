@@ -57,6 +57,15 @@ void qsa_layer_step_batch(cublasHandle_t blas, const Geometry& g, const QsaWeigh
     }
     cudaMemcpyAsync(s.steps, s.host_steps, (size_t) nt * strata::kernels::qsa_step_bytes(),
                     cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    // LA CAPA'S OWN STEP, TOO.  The layer's `step` is the state AS OF THE LAST TOKEN, and the snapshot reads
+    // it to learn the `n_bid` the rollback has to return to.  The batched path fills the batch's steps and
+    // would otherwise leave the layer's stale - so the last token's row is copied over it.
+    if (st.host_step) {
+        for (int k = 0; k < strata::kernels::kStepCount; ++k)
+            st.host_step[k] = s.host_steps[(nt - 1) * strata::kernels::kStepCount + k];
+        cudaMemcpyAsync(st.step, st.host_step, strata::kernels::qsa_step_bytes(), cudaMemcpyHostToDevice,
+                        (cudaStream_t) stream);
+    }
     cudaMemcpyAsync(s.pos, s.host_pos,
                     (size_t) (pos_k_n + pos_q_n + pos_idx_n + nt) * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
     int32_t* pos_k = s.pos;
@@ -116,16 +125,20 @@ void qsa_layer_step_batch(cublasHandle_t blas, const Geometry& g, const QsaWeigh
     // ---- 6. score, select, gather, attend - ONE launch each for the whole chunk.
     const int64_t max_blocks = (st.max_cells / g.idx_block) + 2;
     const int64_t cap = st.cap > 0 ? st.cap : std::min<int64_t>(st.max_cells, sh.idx_top_k + sh.idx_block - 1);
-    const int64_t scratch_stride = cap * nkv * hd;   // in halves
-    strata::kernels::qsa_index_batch(st.indexer.pooled, s.q_idx, st.idx_bias, sh, s.steps,
+    // THE TWO STRIDES DIFFER BY A FACTOR OF FOUR: the gathering copies the cells a uint2 at a time (EIGHT
+    // bytes, four halves) and so indexes its scratch in uint2, while the attention reads halves.  The regions
+    // are the same memory; only the unit of the stride differs.
+    const int64_t scratch_halves = cap * nkv * hd;      // in halves
+    const int64_t scratch_u2 = cap * nkv * hd / 4;       // in uint2 (the cells are copied four at a time)
+    strata::kernels::qsa_index_batch(st.indexer.pooled, st.indexer.dead, s.q_idx, st.idx_bias, sh, s.steps,
                                      strata::kernels::kStepCount, max_blocks, idx_nh * idx_dim, s.scores,
                                      st.max_cells, (int) nt, stream);
     strata::kernels::topk_batch(s.scores, st.max_cells, sh, cap, s.steps, strata::kernels::kStepCount, s.ids, cap,
                                 (int) nt, stream);
     strata::kernels::kv_gather_batch(st.k_pool, st.v_pool, st.page_table, s.ids, cap, s.steps,
-                                     strata::kernels::kStepCount, cap, sh, s.k_scratch, s.v_scratch, scratch_stride,
+                                     strata::kernels::kStepCount, cap, sh, s.k_scratch, s.v_scratch, scratch_u2,
                                      (int) nt, stream);
-    strata::kernels::qsa_attend_batch(s.q, nh * hd, s.k_scratch, s.v_scratch, scratch_stride, s.steps,
+    strata::kernels::qsa_attend_batch(s.q, nh * hd, s.k_scratch, s.v_scratch, scratch_halves, s.steps,
                                       strata::kernels::kStepCount, cap, sh, s.attn, nh * hd, s.attn_w, nh * cap,
                                       (int) nt, stream);
 

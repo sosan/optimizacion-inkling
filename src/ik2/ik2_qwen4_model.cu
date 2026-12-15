@@ -882,6 +882,9 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
         cudaMemsetAsync(st.k_pool, 0, kv, (cudaStream_t) stream);
         cudaMemsetAsync(st.v_pool, 0, kv, (cudaStream_t) stream);
         cudaMemsetAsync(st.page_table, 0, (uint64_t) st.n_pages * 4, (cudaStream_t) stream);
+        // el slot de repuesto también: es la clave que el lote usa para el bloque de la cola, y sin
+        // inicializar sería basura donde la ruta de un token leería ceros
+        cudaMemsetAsync(st.indexer.dead, 0, (uint64_t) m.g.idx_key_dim * 4, (cudaStream_t) stream);
         cudaMemsetAsync(st.indexer.tail, 0, (uint64_t) (m.g.idx_block - 1) * (size_t) m.g.idx_key_dim * 4,
                         (cudaStream_t) stream);
         cudaMemsetAsync(st.indexer.pooled, 0,

@@ -398,15 +398,25 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
 
 /// The per-CELL indexer scores for every token of the chunk.
 ///
+///   pooled       (n_blocks, idx_dim) f32, the COMPLETED blocks' keys
+///   dead         (idx_dim) f32, the SPARE slot's key - the one the incomplete tail is scored against
 ///   q_idx        (n_tokens, idx_n_head*idx_dim) f32, ALREADY normed and rotated
 ///   steps        (n_tokens, kStepCount) i32 device
 ///   cell_scores  (n_tokens, n_cells) f32, row `t` at `t * score_stride`
 ///
 /// `max_blocks` is the CAPACITY (the largest number of pooled rows), not a token's `n_bid + 1`: the kernel
 /// returns for the rows a token does not have, exactly as the single-token one does.
-void qsa_index_batch(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
-                     const int32_t* steps, int step_stride, int64_t max_blocks, long long q_idx_stride,
-                     float* cell_scores, long long score_stride, int n_tokens, void* stream);
+///
+/// **THE TAIL IS SCORED AGAINST `dead`, NOT AGAINST `pooled[n_bid]`.**  The spare slot moves: every block
+/// completion writes the completed block's key at row `n_bid` and moves the spare to row `n_bid + 1`.  The
+/// single-token path scores the tail right after its own append, so `pooled[n_bid]` IS the spare there; in a
+/// chunk the scoring happens after EVERY token's append, and `pooled[n_bid]` may already hold a COMPLETED
+/// block's key - which would score the earlier tokens against the wrong key.  The spare's VALUE is constant
+/// for the whole sequence, so `dead` is what every token's tail must be scored against.
+void qsa_index_batch(const float* pooled, const float* dead, const float* q_idx, const float* bias,
+                     const QsaShapes& s, const int32_t* steps, int step_stride, int64_t max_blocks,
+                     long long q_idx_stride, float* cell_scores, long long score_stride, int n_tokens,
+                     void* stream);
 
 /// The selection for every token of the chunk, each over ITS OWN row of scores.
 ///

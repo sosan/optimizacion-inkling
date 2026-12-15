@@ -319,9 +319,10 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
 /// The pooled rows are shared (the indexer's keys do not depend on the query), so the only thing that
 /// changes per token is the query projection and the tail's boundary - and the tail's boundary is exactly what
 /// `n_kv` in the step carries.
-__global__ void qsa_index_batch_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
-                                       const float* __restrict__ bias, int idx_n_head, int idx_dim, long long r,
-                                       long long q_idx_stride, const int32_t* __restrict__ steps, int step_stride,
+__global__ void qsa_index_batch_kernel(const float* __restrict__ pooled, const float* __restrict__ dead,
+                                       const float* __restrict__ q_idx, const float* __restrict__ bias,
+                                       int idx_n_head, int idx_dim, long long r, long long q_idx_stride,
+                                       const int32_t* __restrict__ steps, int step_stride,
                                        float* __restrict__ cell_scores, long long score_stride) {
     const int tok = (int) blockIdx.y;
     const int32_t* step = steps + (size_t) tok * step_stride;
@@ -334,11 +335,22 @@ __global__ void qsa_index_batch_kernel(const float* __restrict__ pooled, const f
     if (wid == 0) s_dot[lane] = 0.0;
     __syncthreads();
 
+    // THE TAIL BLOCK'S KEY IS `dead`, NOT `pooled[n_bid]`.
+    //
+    // The spare slot MOVES: it is at row `n_bid`, and every block completion writes the completed block's key
+    // at row `n_bid` and moves the spare to row `n_bid + 1`.  The single-token path scores the tail right
+    // after its own append, so `pooled[n_bid]` IS the spare there.  In a CHUNK the scoring happens after
+    // EVERY token's append, so by then row `n_bid` may hold a COMPLETED block's key - and the earlier tokens
+    // would be scored against the wrong key.
+    //
+    // The spare's VALUE is constant for the whole sequence (`dead` = the rotated norm of cell 0's raw key),
+    // which is exactly why a tail of three keys suffices, so reading `dead` gives every token the key the
+    // single-token path would have used.
+    const float* key = (b == n_bid) ? dead : (pooled + (size_t) b * idx_dim);
     const float* q = q_idx + (size_t) tok * q_idx_stride;
     double acc = 0.0;
     for (int d = lane; d < idx_dim; d += 32)
-        acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
-                                       (double) q[(size_t) wid * idx_dim + d]));
+        acc = __dadd_rn(acc, __dmul_rn((double) key[d], (double) q[(size_t) wid * idx_dim + d]));
     for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
     if (lane == 0) s_dot[wid] = acc;
     __syncthreads();
@@ -521,6 +533,9 @@ __global__ void kv_gather_batch_kernel(const uint16_t* __restrict__ k_pool, cons
                                        long long id_stride, const int32_t* __restrict__ steps, int step_stride,
                                        int kv_heads, int head_dim, int page_size, uint16_t* __restrict__ k_scratch,
                                        uint16_t* __restrict__ v_scratch, long long scratch_stride) {
+    // `scratch_stride` IS IN uint2 (a uint2 is EIGHT bytes, four halves), while the attention's is in halves:
+    // the two strides differ by a factor of four, and mixing them up puts the second token's cells on top of
+    // the first token's.
     const int tok = (int) blockIdx.y;
     const int32_t* step = steps + (size_t) tok * step_stride;
     const long long n_ids = (long long) __ldg(step + kStepWidth);
@@ -1008,9 +1023,10 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
 //
 // The projections' batch IS a matrix (B rows), and that is the only part that is a plain matrix product.
 
-void qsa_index_batch(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
-                     const int32_t* steps, int step_stride, int64_t max_blocks, long long q_idx_stride,
-                     float* cell_scores, long long score_stride, int n_tokens, void* stream) {
+void qsa_index_batch(const float* pooled, const float* dead, const float* q_idx, const float* bias,
+                     const QsaShapes& s, const int32_t* steps, int step_stride, int64_t max_blocks,
+                     long long q_idx_stride, float* cell_scores, long long score_stride, int n_tokens,
+                     void* stream) {
     validate(s, "qsa_index_batch");
     if (steps == nullptr) fail("qsa_index_batch: steps is null");
     if (max_blocks <= 0) fail("qsa_index_batch: max_blocks must be positive");
@@ -1018,7 +1034,7 @@ void qsa_index_batch(const float* pooled, const float* q_idx, const float* bias,
     const int threads = 32 * (int) s.idx_n_head;
     const dim3 grid((unsigned) max_blocks, (unsigned) n_tokens);
     qsa_index_batch_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(
-        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, q_idx_stride, steps, step_stride,
+        pooled, dead, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, q_idx_stride, steps, step_stride,
         cell_scores, score_stride);
     check_launch("qsa_index_batch");
     if (stream == nullptr) check_sync("qsa_index_batch");
