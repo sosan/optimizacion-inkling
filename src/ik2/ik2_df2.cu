@@ -24,9 +24,7 @@ namespace {
 namespace k = ik2::k;
 using namespace strata::kernels;
 
-constexpr int kRows = 8;          // the block's rows (the anchor + seven masks)
-constexpr int kDrafts = 7;        // the proposals a round makes
-constexpr int kRing = 2064;       // the K/V ring's slots (the 2048 window + slack)
+constexpr int kDrafts = 7;        // the proposals a round makes (kRows - 1)
 
 void cu(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
@@ -39,7 +37,9 @@ void cu(cudaError_t e, const char* what) {
 
 Drafter::~Drafter() {
     if (blob_) cudaFree(blob_);
-    for (void* p : {static_cast<void*>(meta_), static_cast<void*>(meta_host_), static_cast<void*>(xqp_),
+    // el espejo del meta esta en memoria fijada (cudaHostAlloc): se suelta con cudaFreeHost
+    if (meta_host_) cudaFreeHost(meta_host_);
+    for (void* p : {static_cast<void*>(meta_), static_cast<void*>(xqp_),
                     static_cast<void*>(xdp_), static_cast<void*>(xqc_), static_cast<void*>(xdc_),
                     static_cast<void*>(rt_ctx_), static_cast<void*>(rope_inv_), static_cast<void*>(fcy_),
                     static_cast<void*>(kc_), static_cast<void*>(vc_), static_cast<void*>(h_),
@@ -158,7 +158,7 @@ bool Drafter::alloc(std::string& err) {
               dev((void**) &xdc_, B * context_width / 32 + 64) && dev((void**) &rt_ctx_, 2 * B * 128 * 4) &&
               dev((void**) &rope_inv_, 64 * 8) && dev((void**) &fcy_, B * g.hidden * 4) &&
               dev((void**) &kc_, B * g.kv_heads * g.head_dim * 4) &&
-              dev((void*) &vc_, B * g.kv_heads * g.head_dim * 4) && dev((void**) &h_, B * g.hidden * 4) &&
+              dev((void**) &vc_, B * g.kv_heads * g.head_dim * 4) && dev((void**) &h_, B * g.hidden * 4) &&
               dev((void**) &xn_, B * g.hidden * 4) && dev((void**) &dyn_, B * (size_t) g.conv_stride() * 4) &&
               dev((void**) &q_, B * g.heads * g.head_dim * 4) &&
               dev((void**) &qn_, B * g.heads * g.head_dim * 4) &&
