@@ -31,6 +31,7 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/rope.cu"
   # el drafter DFlash2 (la conv agrupada dinamica, la atencion de ventana, los cuantizadores y el selector).
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2_kernels.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2_pdl.cu"
   # mrope_table()/mrope_table_set() host storage used by rope.cu and qsa.cu kernels.
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/mrope_table.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/router_top10.cu"
@@ -46,6 +47,9 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_mtp.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ple_device.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_prefill.cu"
+  # el drafter DFlash2: el lector del pack DF2P y el core (la ronda que propone).
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2_pack.cpp"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_geom.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_bind.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ngram.cpp"

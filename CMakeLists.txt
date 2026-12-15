@@ -40,6 +40,7 @@ set(STRATA_KERNEL_SOURCES
   src/kernels/cuda/native_gr_postops.cu
   # el drafter DFlash2: la conv agrupada dinamica, la atencion de ventana, los cuantizadores y el selector.
   src/ik2/ik2_df2_kernels.cu
+  src/ik2/ik2_df2_pdl.cu
 )
 
 if(STRATA_ENABLE_HIP)
