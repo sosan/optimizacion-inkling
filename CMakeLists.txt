@@ -254,6 +254,12 @@ target_include_directories(ik2_qwen4_prefill_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_prefill_test COMMAND ik2_qwen4_prefill_test)
 
+# la equivalencia que asume el forward en lote: el recurrence del chunk es el camino de un token repetido
+add_executable(ik2_qwen4_chunk_equiv_test tests/ik2_qwen4_chunk_equiv_test.cpp)
+target_include_directories(ik2_qwen4_chunk_equiv_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_chunk_equiv_test COMMAND ik2_qwen4_chunk_equiv_test)
+
 add_executable(ik2_qwen4_mtp_test tests/ik2_qwen4_mtp_test.cpp)
 target_include_directories(ik2_qwen4_mtp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_mtp_test COMMAND ik2_qwen4_mtp_test)
