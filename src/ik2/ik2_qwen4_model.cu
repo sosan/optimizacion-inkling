@@ -11,6 +11,7 @@
 #include "ik2_kernels.cuh"
 #include "strata/core/layout.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/qsa.hpp"
 
@@ -592,6 +593,47 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     return true;
 }
 
+bool qwen4_set_taps(Qwen4Model& m, const std::vector<int>& layers, int64_t cap, std::string& err) {
+    if (m.g.hc <= 0 || m.R == nullptr) {
+        err = "the model has no gated residual: the drafter's taps need the hc streams";
+        return false;
+    }
+    if (layers.empty()) {
+        err = "the pack declares no tap layers";
+        return false;
+    }
+    if (cap <= 0) cap = 1;
+    m.tap_slot.assign((size_t) m.g.n_layers, -1);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const int l = layers[i];
+        if (l < 0 || l >= m.g.n_layers) {
+            err = "a tap layer is outside the model (" + std::to_string(l) + ")";
+            return false;
+        }
+        if (m.tap_slot[(size_t) l] >= 0) {
+            err = "two tap layers are the same (" + std::to_string(l) + ")";
+            return false;
+        }
+        m.tap_slot[(size_t) l] = (int) i;
+    }
+    m.n_taps = (int) layers.size();
+    m.taps_cap = cap;
+    const uint64_t bytes = (uint64_t) cap * (uint64_t) m.n_taps * (uint64_t) m.g.n_embd * 4;
+    if (m.taps) {
+        m.owned.erase(std::remove(m.owned.begin(), m.owned.end(), (void*) m.taps), m.owned.end());
+        cudaFree(m.taps);
+        m.taps = nullptr;
+    }
+    if (cudaMalloc((void**) &m.taps, bytes) != cudaSuccess) {
+        err = "the taps' buffer does not fit in VRAM";
+        m.taps = nullptr;
+        return false;
+    }
+    m.owned.push_back(m.taps);
+    cudaMemset(m.taps, 0, bytes);
+    return true;
+}
+
 void qwen4_free(Qwen4Model& m) {
     if (m.blas) {
         cublasDestroy(m.blas);
@@ -661,6 +703,14 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
         if (hc) {
             layer_step_hc(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.R, pos, 0,
                           (float) m.g.rms_eps, stream);
+            // el tap del drafter: la media de las hc streams de R tras el write de esta capa (el mismo
+            // valor que df2_tap_gr da con el write pendiente: R + bo * 2*sigmoid(inject/hc), promediado)
+            if (m.taps && l < (int64_t) m.tap_slot.size() && m.tap_slot[(size_t) l] >= 0) {
+                float* row = m.taps + (size_t) (pos % m.taps_cap) * (size_t) m.n_taps * (size_t) m.g.n_embd +
+                             (size_t) m.tap_slot[(size_t) l] * (size_t) m.g.n_embd;
+                strata::kernels::df2_tap_rows(m.R, row, (int64_t) m.n_taps * m.g.n_embd, m.g.n_embd, m.g.hc, 1,
+                                              stream);
+            }
         } else {
             layer_step(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.h, m.h, pos, 0,
                        (float) m.g.rms_eps, stream);

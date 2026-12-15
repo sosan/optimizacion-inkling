@@ -24,6 +24,7 @@
 #include "ik2_cpu.hpp"
 #include "ik2_cpu_deep.hpp"
 #include "ik2_draft.hpp"
+#include "ik2_df2.hpp"
 #include "ik2_kernels.cuh"
 #if defined(STRATA_USE_HIP)
 #include "ik2_turbo6.h"
@@ -6119,7 +6120,29 @@ struct Q4Src final : ik2::qwen4::TensorSource {
     }
 };
 
-static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx) {
+// El embedding del drafter DFlash2: el del target (el drafter comparte el vocabulario).  Los ids de los
+// tokens viven en la device (el kernel los lee de ahi), asi que bajan al host y las filas se leen como
+// las lee el propio modelo (host-side, una fila por token).
+namespace {
+ik2::qwen4::Qwen4Model* g_df2_model = nullptr;
+void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
+    if (!g_df2_model) return;
+    const ik2::qwen4::Qwen4Model& M = *g_df2_model;
+    std::vector<int32_t> ids((size_t) rows);
+    cudaMemcpyAsync(ids.data(), toks, (size_t) rows * 4, cudaMemcpyDeviceToHost, (cudaStream_t) stream);
+    cudaStreamSynchronize((cudaStream_t) stream);
+    std::vector<float> row((size_t) M.g.n_embd);
+    for (int i = 0; i < rows; ++i) {
+        ik2::k::decode_host((int) M.embd_type, M.embd + (size_t) ids[(size_t) i] * (size_t) M.embd_row_bytes,
+                            (size_t) M.g.n_embd, row.data());
+        cudaMemcpyAsync(out + (size_t) i * (size_t) M.g.n_embd, row.data(), (size_t) M.g.n_embd * 4,
+                        cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    }
+}
+}  // namespace
+
+static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
+                           const std::string& df2_pack) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6137,6 +6160,21 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                 (int) g.n_vocab, S.files.size());
 
     const int64_t cap = opt.max_cells;
+
+    // ---- el drafter DFlash2 (opcional): el pack, los taps del target y la ronda de propuestas
+    ik2::df2::Drafter drafter;
+    const bool want_df2 = !df2_pack.empty();
+    if (want_df2) {
+        if (!drafter.load(df2_pack, err)) die("dflash2: " + err);
+        g_df2_model = &M;
+        if (!drafter.bind(df2_embed, M.head, (int) g.n_vocab, (int) g.n_embd, (void*) M.blas, err))
+            die("dflash2: " + err);
+        if (!ik2::qwen4::qwen4_set_taps(M, drafter.geometry().taps, cap, err)) die("dflash2: " + err);
+        std::printf("maya-ik2: dflash2 %s: %d capas, ancho %d, taps en %zu capas, %d propuestas\n",
+                    df2_pack.c_str(), drafter.geometry().layers, drafter.geometry().hidden,
+                    drafter.geometry().taps.size(), drafter.proposals());
+    }
+
     ik2::qwen4::qwen4_reset(M, nullptr);
     int64_t pos = 0;
     for (int t = 0; t < (int) prompt.size() && pos < cap; ++t)
@@ -6144,16 +6182,32 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     std::fflush(stdout);
 
     // greedy: the highest logit, and the token it came from
+    int df2_total = 0;
     for (int i = 0; i < gen && pos < cap; ++i) {
         std::vector<float> logits((size_t) g.n_vocab);
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
         int best = 0;
         for (size_t v = 1; v < logits.size(); ++v)
             if (logits[v] > logits[best]) best = (int) v;
+        // el drafter propone sobre los taps de la posicion que se acaba de decodear
+        if (want_df2 && pos > 0) {
+            const float* tap_row = M.taps + (size_t) ((pos - 1) % M.taps_cap) * (size_t) M.n_taps *
+                                             (size_t) g.n_embd;
+            std::vector<int32_t> drafts((size_t) drafter.proposals());
+            std::vector<float> probs((size_t) drafter.proposals());
+            if (!drafter.draft(tap_row, 1, pos - 1, best, drafts.data(), probs.data(), nullptr, err))
+                die("dflash2: " + err);
+            cudaStreamSynchronize(nullptr);
+            for (size_t d = 0; d < drafts.size(); ++d) {
+                ++df2_total;
+                std::printf("[%d:%.2f]", drafts[d], probs[d]);
+            }
+        }
         ik2::qwen4::qwen4_decode(M, best, pos++, nullptr);
         std::printf("%d ", best);
         std::fflush(stdout);
     }
+    if (want_df2) std::printf("\nmaya-ik2: dflash2 propuso %d tokens\n", df2_total);
     std::printf("\nprompt: %zu tokens; %d generated\n", prompt.size(), gen);
     ik2::qwen4::qwen4_free(M);
 }
@@ -6161,7 +6215,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::string model, toks, dump, draft_path;
+    std::string model, toks, dump, draft_path, df2_pack;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_engine = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
@@ -6194,6 +6248,7 @@ int main(int argc, char** argv) {
                 die("--parallel must be between 1 and " + std::to_string(kMaxParallel));
         }
         else if (a == "--draft") draft_path = next();
+        else if (a == "--dflash2") df2_pack = next();   // el pack DF2P del drafter DFlash2
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_engine = false;
         else if (a == "--eos") {
@@ -6268,7 +6323,7 @@ int main(int argc, char** argv) {
         const std::string summary = ik2::qwen4::probe(*S.files[0], d, err);
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
-        ik2_qwen4_run(S, prompt, gen, ctx);
+        ik2_qwen4_run(S, prompt, gen, ctx, df2_pack);
         return 0;
     }
     const std::string a = "inkling2.";

@@ -81,6 +81,7 @@ target_include_directories(inkling_custom_kernels PUBLIC
 
 add_executable(inkling-custom-engine
   src/ik2/ik2_main.cu
+  src/ik2/ik2_df2.cu
   src/ik2/ik2_draft.cu
   src/ik2/ik2_qwen4.cu
   src/ik2/ik2_qwen4_gdn.cu
@@ -97,6 +98,7 @@ add_executable(inkling-custom-engine
   src/ik2/ik2_qwen4_geom.cpp
   src/ik2/ik2_qwen4_bind.cpp
   src/ik2/ik2_qwen4_ngram.cpp
+  src/ik2/ik2_df2_pack.cpp
   src/ik2/ik2_cpu.cpp
 )
 target_include_directories(inkling-custom-engine PRIVATE

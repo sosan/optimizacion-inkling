@@ -77,6 +77,12 @@ struct Qwen4Model {
     LayerScratch scratch;
     // the GDN layers' recurrent state, one arena for all of them
     void* state_arena = nullptr;
+    // ---- los taps del drafter DFlash2: la media de las hc streams de R en las capas que el pack declara.
+    // Una fila por posicion: [cap][n_taps][n_embd].  Vacio si el modelo no trae la residual conectora.
+    float* taps = nullptr;          ///< (cap, n_taps, n_embd) los taps de cada posicion
+    int64_t taps_cap = 0;           ///< las posiciones que caben
+    int n_taps = 0;                 ///< los taps por posicion (las capas del pack)
+    std::vector<int> tap_slot;      ///< por capa: su slot de tap (-1 si la capa no es un tap)
     // the device's matrix-product handle: the layers' projections and the head both need one, and it is the
     // model's because the layers run in turn
     cublasHandle_t blas = nullptr;
@@ -93,6 +99,12 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
 
 /// Releases every allocation the model owns.
 void qwen4_free(Qwen4Model& m);
+
+/// Turns on the drafter's taps: the layers whose residual stack the drafter reads (the pack's `taps`).
+/// The model allocates one row of `n_taps` vectors per position (up to `cap` positions) and records
+/// them as the decode goes.  Needs the gated residual (g.hc > 0): without it there are no streams to
+/// average.  Returns false and fills `err` when the geometry does not allow it.
+bool qwen4_set_taps(Qwen4Model& m, const std::vector<int>& layers, int64_t cap, std::string& err);
 
 /// Starts a new sequence: the recurrent states and the KV cache back to zero.
 ///
