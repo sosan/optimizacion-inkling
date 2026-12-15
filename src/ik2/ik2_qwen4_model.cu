@@ -632,8 +632,12 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         // sube: qsa_step_fill sale por el puntero nulo y `st.step` se queda con memoria sin inicializar -
         // la atención de las capas QSA leería celdas al azar, y un paso sin inicializar es un fallo que
         // no cruce: produce una atención plausible sobre las celdas que nadie eligió.
-        ok &= mapped_alloc(&st.host_step, (uint64_t) (strata::kernels::kStepCount + 1) * 4) == cudaSuccess;
-        ok &= mapped_alloc(&st.host_pos, (uint64_t) g.n_head * 4) == cudaSuccess;
+        void* hs = nullptr;
+        void* hp = nullptr;
+        ok &= mapped_alloc(&hs, (uint64_t) (strata::kernels::kStepCount + 1) * 4) == cudaSuccess;
+        ok &= mapped_alloc(&hp, (uint64_t) g.n_head * 4) == cudaSuccess;
+        st.host_step = (int32_t*) hs;
+        st.host_pos = (int32_t*) hp;
         if (st.host_step) st.host_step[strata::kernels::kStepCount] = 0;
         // el snapshot del indexer de esta capa (para una ronda especulativa que no se acepte entera)
         Ly.snap_bytes = qsa_snap_bytes(g);

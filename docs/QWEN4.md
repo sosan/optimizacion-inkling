@@ -281,10 +281,50 @@ write pendiente, porque `R_out[c] = R[c] + bo * 2*sigmoid(inject[c]/hc)` y la me
 con el write aplicado. El modelo los graba (`qwen4_set_taps`) en las capas que declara el pack (19, 23, 27,
 31 y 35 para el Qwen4-35B-A3B) y guarda una fila por posicion.
 
-**Como se usa**: `--dflash2 <pack>` en el camino qwen4. El drafter propone 7 tokens por posicion y se
-imprimen con su probabilidad (`[123:0.81]`). Ojo: **el target todavia no los verifica en lote** (el camino
-qwen4 de ik2 decodifica de un token en token), asi que las propuestas no aceleran nada todavia: falta el
-forward multi-token del target (ver "Lo que queda").
+**Como se usa**: `--dflash2 <pack>` en el camino qwen4. El drafter propone 7 tokens por posicion y el
+target los VERIFICA en una pasada por lote (ver la sección siguiente): se acepta el prefijo cuyo argmax
+coincide y el target emite lo que elija tras el ultimo aceptado. Al terminar se imprime cuantas de las
+propuestas se quedaron (`dflash2 propuso N tokens, el target acepto M`).
+
+## El forward en lote (el target del verificador)
+
+`ik2_qwen4_batch.cu` es la capa y el modelo sobre un **chunk de B tokens**. Es lo que hace falta para que
+el drafter sirva de algo: un target que puntúa los B tokens propuestos uno a uno no gana nada, paga el
+coste del drafter y hace el mismo trabajo. La ganancia está en que el **peso denso se lee una vez para los
+B tokens**, y en que la recurrencia del GDN —serial por naturaleza— recorre el chunk en un solo kernel.
+
+**Qué se lotea y qué no, y por qué:**
+
+| lote | por token |
+|---|---|
+| los embeddings, las proyecciones densas FP16 (cuBLAS con B filas), las normas RMS | la atención del QSA: el indexer, la selección y la recogida leen una caché que crece con el trozo |
+| las puertas, la conv, la L2 y la recurrencia del GDN (los kernels del prefill) | los expertos ruteados: cada token tiene su propio conjunto de diez |
+| el enrutador, el experto compartido, el mixer (`gr_read_multi`/`gr_write_multi`) y la cabeza | las proyecciones BF16 pequeñas (las puertas, el router, el indexer): su GEMV multi es un bucle |
+
+**El orden de las dos mitades es el del camino de un token** y no es negociable: el write-back de la
+atención ocurre ANTES de la lectura del MoE.
+
+**La pila residual es POR TOKEN.** El upstream la construye como `res_hc = repeat_4d(inpL, n_embd, hc,
+n_tokens)` — la pila de cada token empieza con **su** embedding, repetido `hc` veces — y el motor del
+verificador hace lo mismo (`broadcast_streams(emb_, R_, n_embd, hc, T)`). El port arrancaba la pila UNA
+vez por secuencia y la arrastraba entre tokens: la referencia no lo hace, así que el port corrige el
+broadcast por token. Una pila heredada del token anterior sería otro modelo: el mixer leería el residual
+del token anterior.
+
+**El verificador y el estado.** Un lote avanza los estados recurrentes del GDN y la caché del QSA B
+tokens. Si sólo se aceptan n, el estado tiene que volver a como estaba y volver a avanzar por los n
+aceptados. De ahí `qwen4_snapshot`/`qwen4_restore`:
+
+- el **arena del GDN** entero, en una copia (el snapshot es una COPIA, no un diario);
+- por capa QSA: el **paso** (la cuenta de tokens), la **cola cruda** del indexer y las filas **poolables**
+  alrededor del `n_bid` que guardó el snapshot;
+- la caché KV **no** hace falta copiarla: sus celdas son posicionales, las rechazadas las sobrescribe el
+  token que sigue, y nada lee una celda por encima de la posición actual.
+
+**El bucle de verificación** (`ik2_main.cu`): el drafter propone B tokens a partir del que el target acaba
+de elegir; el target los puntúa en UNA pasada; se acepta el prefijo cuyo argmax coincide (aquí es greedy);
+el estado vuelve al snapshot y el lote se repite sólo con los n aceptados; los taps de los aceptados
+entran al anillo del drafter.
 
 ## Lo que queda
 
@@ -293,6 +333,13 @@ forward multi-token del target (ver "Lo que queda").
 - **El PLE** (n-gram) de la capa 2 y el **bloque MTP** del fichero.
 - **La verificación en hardware**: todo el camino de device está sin ejecutar. La máquina con GPU es la
   prueba real; el host reference es el ground truth contra el que comparar.
+- **El lote del QSA**: la atención de las capas QSA corre por token dentro del lote (el indexer y la
+  selección son por query). Lotea su proyección de K, V y Q es el siguiente paso, y son cinco capas de
+  cuarenta y una.
+- **El GEMM agrupado de los expertos ruteados**: el lote los corre por token, así que el peso de un experto
+  se lee una vez por token que lo elige. Agruparlos por experto es lo que hace el motor.
+- **La muestreo**: el verificador es greedy (compara argmax). Con muestreo hace falta comparar con la
+  probabilidad del target, no con el argmax.
 
 ## Un aviso sobre `include/strata/`
 
