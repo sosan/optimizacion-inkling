@@ -101,7 +101,7 @@ void qsa_layer_step_batch(cublasHandle_t blas, const Geometry& g, const QsaWeigh
     //      TOKEN and IN ORDER: the pooling is a recurrence over the cells (the tail holds the last r-1 raw
     //      keys), so it cannot be reordered - but it is one small launch per token.
     strata::kernels::kv_append_steps(st.k_pool, st.v_pool, st.page_table, s.steps, strata::kernels::kStepCount, s.k,
-                                     (int) (nkv * hd), s.v, (int) (nkv * hd), (int) nt, sh, stream);
+                                     s.v, (int) (nkv * hd), (int) nt, sh, stream);
     for (int64_t t = 0; t < nt; ++t)
         strata::kernels::indexer_key_append(s.idx_raw + t * idx_dim, pos_cell + t, pos_base, w.idxk_norm,
                                             (float) g.rms_eps, st.indexer, sh, st.cos_tab, st.sin_tab, stream);
