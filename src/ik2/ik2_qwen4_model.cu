@@ -19,6 +19,41 @@ namespace ik2::qwen4 {
 
 namespace {
 
+/// Pinned host memory the DEVICE can also read, for the buffers that are uploaded every token.
+///
+/// cudaHostAlloc first; a driver that refuses it (WSL2 caps the mapped budget, and the engine has the same
+/// comment for the same reason) gets ordinary pinned memory that is then registered.  A caller that cannot
+/// get either is handed an error rather than a null pointer it would later write through.
+cudaError_t mapped_alloc(void** out, uint64_t bytes) {
+    if (!out) return cudaErrorInvalidValue;
+    *out = nullptr;
+    if (!bytes) return cudaSuccess;
+    void* p = nullptr;
+    cudaError_t e = cudaHostAlloc(&p, bytes, cudaHostAllocMapped | cudaHostAllocPortable);
+    if (e == cudaSuccess) {
+        *out = p;
+        return cudaSuccess;
+    }
+    e = cudaHostAlloc(&p, bytes, cudaHostAllocPortable);
+    if (e == cudaSuccess) {
+        if (cudaHostRegister(p, bytes, cudaHostRegisterMapped) != cudaSuccess) {
+            cudaFreeHost(p);
+            return e;
+        }
+        *out = p;
+    }
+    return e;
+}
+
+/// Los bytes que el snapshot del indexer de una capa QSA necesita: el paso, la cola cruda y las filas
+/// poolables que un lote puede haber completado.
+static uint64_t qsa_snap_bytes(const Geometry& g) {
+    const int64_t blocks = (kBatchMax + g.idx_block - 1) / g.idx_block + 2;
+    return strata::kernels::qsa_step_bytes() +
+           (uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4 +
+           (uint64_t) blocks * (uint64_t) g.idx_key_dim * 4;
+}
+
 /// The bytes one tensor holds in the file, from its type.
 ///
 /// The same arithmetic ik2's `load_mat` does: a quantized tensor is a run of blocks, so its size is
@@ -564,6 +599,13 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             Ly.gdn.conv_state = Ly.gdn.state + (int64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
             off += (uint64_t) floats * 4;
         }
+        // la sombra del snapshot: una copia del arena, para deshacer una ronda especulativa
+        if (bytes && cudaMalloc(&m.state_shadow, bytes) != cudaSuccess) {
+            err = "the recurrent state's shadow of " + std::to_string(bytes) + " bytes could not be allocated";
+            return false;
+        } else if (bytes) {
+            m.owned.push_back(m.state_shadow);
+        }
     }
 
     // ---- the QSA layers' KV caches
@@ -586,6 +628,17 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         ok &= cudaMalloc(&st.indexer.dead, (uint64_t) g.idx_key_dim * 4) == cudaSuccess;
         ok &= cudaMalloc(&st.indexer.pooled, pooled) == cudaSuccess;
         ok &= cudaMalloc(&st.indexer.block_pos, 4) == cudaSuccess;
+        // las COPIAS de host de las cuentas del paso, mapeadas al device.  SIN ELLAS el paso nunca se
+        // sube: qsa_step_fill sale por el puntero nulo y `st.step` se queda con memoria sin inicializar -
+        // la atención de las capas QSA leería celdas al azar, y un paso sin inicializar es un fallo que
+        // no cruce: produce una atención plausible sobre las celdas que nadie eligió.
+        ok &= mapped_alloc(&st.host_step, (uint64_t) (strata::kernels::kStepCount + 1) * 4) == cudaSuccess;
+        ok &= mapped_alloc(&st.host_pos, (uint64_t) g.n_head * 4) == cudaSuccess;
+        if (st.host_step) st.host_step[strata::kernels::kStepCount] = 0;
+        // el snapshot del indexer de esta capa (para una ronda especulativa que no se acepte entera)
+        Ly.snap_bytes = qsa_snap_bytes(g);
+        ok &= cudaMalloc(&Ly.snap, Ly.snap_bytes) == cudaSuccess;
+        if (Ly.snap) m.owned.push_back(Ly.snap);
         if (!ok) {
             err = "layer " + std::to_string(l) + ": the QSA layer's state could not be allocated";
             return false;
@@ -677,6 +730,19 @@ void qwen4_free(Qwen4Model& m) {
     for (Qwen4Layer& Ly : m.layers) {
         for (void* p : Ly.owned)
             if (p) cudaFree(p);
+        // las copias mapeadas del paso se liberan con su propio método
+        if (Ly.qsa.host_step) {
+            cudaFreeHost(Ly.qsa.host_step);
+            Ly.qsa.host_step = nullptr;
+        }
+        if (Ly.qsa.host_pos) {
+            cudaFreeHost(Ly.qsa.host_pos);
+            Ly.qsa.host_pos = nullptr;
+        }
+        if (Ly.snap) {
+            cudaFree(Ly.snap);
+            Ly.snap = nullptr;
+        }
         Ly.owned.clear();
         Ly.w = LayerWeights{};
         Ly.gdn = GdnState{};
@@ -689,6 +755,54 @@ void qwen4_free(Qwen4Model& m) {
     m.out_norm = nullptr;
     m.head = nullptr;
     m.state_arena = nullptr;
+}
+
+bool qwen4_snapshot(Qwen4Model& m, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    // los estados recurrentes: el arena entero, en una sola copia
+    if (m.state_arena && m.state_arena_bytes)
+        cudaMemcpyAsync(m.state_shadow, m.state_arena, m.state_arena_bytes, cudaMemcpyDeviceToDevice, cs);
+    // el estado del indexer de cada capa QSA: el paso, la cola y las filas poolables alrededor de n_bid
+    for (Qwen4Layer& Ly : m.layers) {
+        QsaLayerState& st = Ly.qsa;
+        if (!st.k_pool || !Ly.snap) continue;
+        if (!st.host_step) continue;   // sin copia de host no hay cuenta que copiar
+        const int64_t n_bid = st.host_step[2];
+        Ly.snap_n_bid = n_bid;
+        uint8_t* p = (uint8_t*) Ly.snap;
+        cudaMemcpyAsync(p, st.step, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
+        p += strata::kernels::qsa_step_bytes();
+        cudaMemcpyAsync(p, st.indexer.tail, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
+                        cudaMemcpyDeviceToDevice, cs);
+        p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
+        cudaMemcpyAsync(p, st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim,
+                        (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) * (uint64_t) m.g.idx_key_dim * 4,
+                        cudaMemcpyDeviceToDevice, cs);
+    }
+    return true;
+}
+
+void qwen4_restore(Qwen4Model& m, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (m.state_arena && m.state_arena_bytes)
+        cudaMemcpyAsync(m.state_arena, m.state_shadow, m.state_arena_bytes, cudaMemcpyDeviceToDevice, cs);
+    for (Qwen4Layer& Ly : m.layers) {
+        QsaLayerState& st = Ly.qsa;
+        if (!st.k_pool || !Ly.snap) continue;
+        uint8_t* p = (uint8_t*) Ly.snap;
+        // el n_bid que hay que usar es el que GUARDÓ el snapshot, no el de ahora: el lote pudo completar
+        // bloques más, y las filas que hay que devolver están alrededor del n_bid viejo.
+        cudaMemcpyAsync(st.step, p, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
+        const int64_t n_bid = Ly.snap_n_bid;
+        p += strata::kernels::qsa_step_bytes();
+        cudaMemcpyAsync(st.indexer.tail, p, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
+                        cudaMemcpyDeviceToDevice, cs);
+        p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
+        cudaMemcpyAsync(st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim, p,
+                        (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) *
+                            (uint64_t) m.g.idx_key_dim * 4,
+                        cudaMemcpyDeviceToDevice, cs);
+    }
 }
 
 void qwen4_reset(Qwen4Model& m, void* stream) {
@@ -783,6 +897,16 @@ void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, v
         Qwen4Layer& Ly = m.layers[(size_t) l];
         layer_step_batch(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.batch, B, m.batch.R,
                          pos0, (float) m.g.rms_eps, stream);
+        // el tap del drafter de cada token de la capa: la media de sus hc streams, lo mismo que graba el
+        // decode de un token (la referencia es df2_tap_gr con el write pendiente)
+        if (hc && m.taps && l < (int64_t) m.tap_slot.size() && m.tap_slot[(size_t) l] >= 0) {
+            for (int t = 0; t < B; ++t) {
+                float* row = m.taps + (size_t) ((pos0 + t) % m.taps_cap) * (size_t) m.n_taps * (size_t) m.g.n_embd +
+                             (size_t) m.tap_slot[(size_t) l] * (size_t) m.g.n_embd;
+                strata::kernels::df2_tap_rows(m.batch.R + (size_t) t * (size_t) m.g.hc * ne, row,
+                                              (int64_t) m.n_taps * (size_t) m.g.n_embd, ne, m.g.hc, 1, stream);
+            }
+        }
     }
 
     // ---- la cabeza: el mixer final (o la norma final) y la matriz de salida, en lote

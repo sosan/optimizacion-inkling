@@ -6186,14 +6186,25 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     }
     std::fflush(stdout);
 
-    // greedy: the highest logit, and the token it came from
-    int df2_total = 0;
-    for (int i = 0; i < gen && pos < cap; ++i) {
-        std::vector<float> logits((size_t) g.n_vocab);
+    // greedy: el logit más alto, y el token del que salió
+    //
+    // CON EL DRAFTER, la ronda es especulativa: el drafter propone B tokens a partir del que el target
+    // acaba de elegir, y el target los VERIFICA en una sola pasada por lote.  Se acepta el prefijo que el
+    // target também elige (aquí es greedy: basta con que el argmax coincida) y el token del target tras el
+    // último aceptado es el siguiente de verdad.
+    //
+    // EL ESTADO NO SE PUEDE DEJAR COMO ESTA: un lote avanza los estados recurrentes y la caché del QSA
+    // B tokens, y si solo se aceptan n, el estado tiene que volver a como estaba y volver a avanzar por
+    // los n aceptados.  Por eso hay un snapshot (qwen4_snapshot) y por eso el lote se repite con los n.
+    int df2_total = 0, df2_accepted = 0;
+    std::vector<float> logits((size_t) g.n_vocab), row((size_t) g.n_vocab);
+    int emitted = 0;
+    while (emitted < gen && pos < cap) {
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
         int best = 0;
         for (size_t v = 1; v < logits.size(); ++v)
             if (logits[v] > logits[best]) best = (int) v;
+
         // el drafter propone sobre los taps de la posicion que se acaba de decodear
         if (want_df2 && pos > 0) {
             const float* tap_row = M.taps + (size_t) ((pos - 1) % M.taps_cap) * (size_t) M.n_taps *
@@ -6203,16 +6214,66 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
             if (!drafter.draft(tap_row, 1, pos - 1, best, drafts.data(), probs.data(), nullptr, err))
                 die("dflash2: " + err);
             cudaStreamSynchronize(nullptr);
-            for (size_t d = 0; d < drafts.size(); ++d) {
+            const int B = (int) drafts.size();
+            for (int d = 0; d < B; ++d) {
                 ++df2_total;
                 std::printf("[%d:%.2f]", drafts[d], probs[d]);
+            }
+            if (B > 0 && pos + B <= cap) {
+                // ---- el target verifica el lote: UNA pasada por los B tokens
+                ik2::qwen4::qwen4_snapshot(M, nullptr);
+                std::vector<int> chunk((size_t) B);
+                for (int d = 0; d < B; ++d) chunk[(size_t) d] = drafts[(size_t) d];
+                ik2::qwen4::qwen4_decode_batch(M, chunk.data(), B, pos, nullptr);
+                cudaDeviceSynchronize();
+                // ---- el prefijo aceptado: el target tiene que elegir el mismo token que el drafter.
+                // La fila t del lote es la predicción del target DESPUÉS de los t+1 primeros tokens del
+                // lote, así que la del primer token del lote es la de ahora mismo (`best`).
+                int n = 0;
+                for (int d = 0; d < B; ++d) {
+                    int pred = best;
+                    if (d > 0) {
+                        cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, d - 1),
+                                   (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
+                        pred = 0;
+                        for (size_t v = 1; v < row.size(); ++v)
+                            if (row[v] > row[pred]) pred = (int) v;
+                    }
+                    if (pred != drafts[(size_t) d]) break;
+                    ++n;
+                }
+                // ---- el estado vuelve a como estaba y avanza solo por los n aceptados
+                ik2::qwen4::qwen4_restore(M, nullptr);
+                if (n > 0) {
+                    chunk.resize((size_t) n);
+                    ik2::qwen4::qwen4_decode_batch(M, chunk.data(), n, pos, nullptr);
+                    // la predicción del target tras el último aceptado: la fila n-1 del lote
+                    cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, n - 1), (size_t) g.n_vocab * 4,
+                               cudaMemcpyDeviceToHost);
+                    best = 0;
+                    for (size_t v = 1; v < row.size(); ++v)
+                        if (row[v] > row[best]) best = (int) v;
+                    // y los tokens del drafter que el target acepta, con sus taps al anillo del drafter:
+                    // el contexto de la próxima ronda tiene que saber los tokens que se quedaron
+                    const float* acc_taps =
+                        M.taps + (size_t) ((pos + 1) % M.taps_cap) * (size_t) M.n_taps * (size_t) g.n_embd;
+                    if (!drafter.context(acc_taps, n, pos + 1, nullptr, err)) die("dflash2: " + err);
+                    for (int d = 0; d < n; ++d) {
+                        std::printf("%d ", drafts[(size_t) d]);
+                        ++emitted;
+                        ++df2_accepted;
+                    }
+                    pos += n;
+                }
             }
         }
         ik2::qwen4::qwen4_decode(M, best, pos++, nullptr);
         std::printf("%d ", best);
+        ++emitted;
         std::fflush(stdout);
     }
-    if (want_df2) std::printf("\nmaya-ik2: dflash2 propuso %d tokens\n", df2_total);
+    if (want_df2)
+        std::printf("\nmaya-ik2: dflash2 propuso %d tokens, el target acepto %d\n", df2_total, df2_accepted);
     std::printf("\nprompt: %zu tokens; %d generated\n", prompt.size(), gen);
     ik2::qwen4::qwen4_free(M);
 }

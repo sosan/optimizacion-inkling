@@ -49,6 +49,10 @@ struct Qwen4Layer {
     LayerWeights w;
     GdnState gdn;         ///< the recurrent state (a GDN layer's)
     QsaLayerState qsa;    ///< the KV cache and the indexer's state (a QSA layer's)
+    // the snapshot of the indexer's state, for a speculative batch (a QSA layer's)
+    void* snap = nullptr;
+    uint64_t snap_bytes = 0;
+    int64_t snap_n_bid = 0;   ///< el n_bid que guardó el snapshot: las filas poolables de la copia están alrededor de él
     // the device allocations this layer owns, so they can be released
     std::vector<void*> owned;
 };
@@ -80,6 +84,7 @@ struct Qwen4Model {
     LayerScratch scratch;
     // the GDN layers' recurrent state, one arena for all of them
     void* state_arena = nullptr;
+    void* state_shadow = nullptr;  ///< la copia del arena que usa el snapshot de una ronda especulativa
     // ---- los taps del drafter DFlash2: la media de las hc streams de R en las capas que el pack declara.
     // Una fila por posicion: [cap][n_taps][n_embd].  Vacio si el modelo no trae la residual conectora.
     float* taps = nullptr;          ///< (cap, n_taps, n_embd) los taps de cada posicion
@@ -135,5 +140,22 @@ void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, v
 inline const float* qwen4_batch_logits(const Qwen4Model& m, int t) {
     return m.logits_batch + (size_t) t * (size_t) m.g.n_vocab;
 }
+
+/// A COPY of the sequence's state, taken before a speculative batch.
+///
+/// WHAT A SPECULATIVE BATCH TOUCHES, and what has to come back if the batch is not fully accepted:
+///
+///   * the GDN layers' recurrent states and the conv's histories - the whole arena, one copy;
+///   * each QSA layer's step (the token count), its indexer's raw tail, and the pooled blocks the batch
+///     could have completed.  The KV cache itself does NOT need a copy: its cells are positional, the
+///     rejected ones are overwritten by the tokens that follow, and nothing reads a cell beyond the
+///     current position.
+///
+/// The snapshot is a COPY, not a journal: the batch is run and then either kept (all accepted) or undone
+/// (a partial acceptance) and re-run with the accepted tokens only.
+bool qwen4_snapshot(Qwen4Model& m, void* stream);
+
+/// Puts the state back where `qwen4_snapshot` found it.
+void qwen4_restore(Qwen4Model& m, void* stream);
 
 }  // namespace ik2::qwen4
