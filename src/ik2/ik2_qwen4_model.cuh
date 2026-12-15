@@ -28,6 +28,7 @@ typedef struct cublasContext* cublasHandle_t;
 #include <string>
 #include <vector>
 
+#include "ik2_qwen4_batch.cuh"
 #include "ik2_qwen4_bind.cuh"
 #include "ik2_qwen4_layer.cuh"
 #include "ik2_qwen4_state.cuh"
@@ -61,7 +62,6 @@ struct Qwen4Model {
     uint16_t* head = nullptr;    ///< [n_vocab, n_embd] the output matrix, FP16
     // ---- la residual conectora (hyper-connections), sólo cuando g.hc > 0 y el archivo las trae
     float* R = nullptr;          ///< (hc, n_embd) la pila residual: stream c empieza en c*n_embd
-    bool hc_started = false;     ///< false tras qwen4_reset: el primer decode difunde el embedding a cada stream
     float* out_hc_norm = nullptr;   ///< [hc_dim] el gamma del mixer final, F32 como (1 + w)
     const uint16_t* out_hc_down = nullptr;   ///< [hc_dim, hc_lr] GGUF, BF16 bits
     const uint16_t* out_hc_up = nullptr;     ///< [hc_lr, hc_dim] GGUF, BF16 bits
@@ -73,6 +73,9 @@ struct Qwen4Model {
     float* h = nullptr;          ///< [n_embd] the residual stream
     uint16_t* h16 = nullptr;     ///< [n_embd] its FP16 image
     float* logits = nullptr;     ///< [n_vocab]
+    // ---- el lote: los buffers del forward en lote (el verificador del drafter)
+    BatchScratch batch;          ///< el scratch del lote, tallado una vez
+    float* logits_batch = nullptr;  ///< (kBatchMax, n_vocab) los logits de cada fila del lote
     // the scratch (one layer's worth: the layers run in turn, so one scratch serves them all)
     LayerScratch scratch;
     // the GDN layers' recurrent state, one arena for all of them
@@ -117,5 +120,20 @@ void qwen4_reset(Qwen4Model& m, void* stream);
 /// `pos` is the token's position in the sequence (it is the cell the token occupies in the QSA layers'
 /// caches), and it must be the position the sequence has reached: the caches are indexed by it.
 void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream);
+
+/// Runs a CHUNK of tokens and leaves their logits in `m.logits_batch`.
+///
+/// The chunk is a SEQUENCE, not a set: the tokens occupy the positions `pos0`, `pos0 + 1`, ... and the
+/// GDN's recurrence and the QSA's cache advance across it.  `m.logits_batch` is (B, n_vocab) row-major, so
+/// row t is the logits of the token at position `pos0 + t`.
+///
+/// This is what the speculative decoder needs: the target scores B drafted tokens in ONE pass, so the
+/// dense weights are read once for the whole chunk instead of once per token.
+void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, void* stream);
+
+/// The logits of a batched forward: (B, n_vocab), row-major.
+inline const float* qwen4_batch_logits(const Qwen4Model& m, int t) {
+    return m.logits_batch + (size_t) t * (size_t) m.g.n_vocab;
+}
 
 }  // namespace ik2::qwen4

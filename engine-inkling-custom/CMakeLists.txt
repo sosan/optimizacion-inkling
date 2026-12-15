@@ -43,6 +43,7 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_experts.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_state.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_layer.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_batch.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_model.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_mtp.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ple_device.cu"

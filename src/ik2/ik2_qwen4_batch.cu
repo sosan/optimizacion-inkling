@@ -1,0 +1,235 @@
+// src/ik2/ik2_qwen4_batch.cu - the qwen4exp forward over a batch of tokens.
+//
+// The batched counterpart of ik2_qwen4_layer.cu's single-token step.  What it batches and what it does not
+// is written down in the header; the short version is that the DENSE work is done with B rows at a time and
+// the STATEFUL work (the GDN's recurrence, the QSA's cache) walks the chunk in order.
+//
+// THE THREE KERNELS HERE that have no single-token counterpart are the closing norm of the GDN half, the
+// shared expert's middle product, and the broadcast of the embeddings into the stacks.  Everything else is
+// a call to a kernel that already exists, with the chunk's width.
+#include "ik2_qwen4_batch.cuh"
+
+#include <cuda_runtime.h>
+
+#include "ik2_kernels.cuh"
+#include "ik2_qwen4_prefill.cuh"
+#include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/gr.hpp"
+#include "strata/kernels/router_top10.hpp"
+
+namespace ik2::qwen4 {
+
+namespace {
+
+/// dst[i] = a[i] + b[i] - the plain residual, for the model without a gated residual.
+///
+/// The gated residual's path does not come here: its write-back is the mixer's, and the mixer's gate is
+/// per stream.
+__global__ void add_kernel(const float* __restrict__ a, const float* __restrict__ b, float* __restrict__ dst,
+                           int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = a[i] + b[i];
+}
+
+/// R[t][c][i] = emb[t][i] - every token's stack starts as its own embedding.
+///
+/// The reference's `res_hc = repeat_4d(inpL, n_embd, hc, n_tokens)` and the engine's `broadcast_streams`.
+__global__ void broadcast_streams_kernel(const float* __restrict__ emb, float* __restrict__ R, int64_t n,
+                                         int64_t hc) {
+    const int64_t t = blockIdx.y;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n * hc) return;
+    R[(size_t) t * n * hc + i] = emb[(size_t) t * n + i % n];
+}
+
+/// The GDN half's closing norm, over a chunk: y[t][h*S+i] = o[t][h*S+i] * rsqrt(mean(o^2) + eps) *
+/// ssm_norm[i] * sigmoid(z[t][h*S+i]).
+///
+/// The accumulation is in DOUBLE, like the single-token kernel's (src/kernels/cuda/gdn.cu): the sum of S
+/// squares in float loses the low bits that the reciprocal square root then amplifies.
+__global__ void gdn_out_norm_batch_kernel(const float* __restrict__ o, const float* __restrict__ z,
+                                          const float* __restrict__ ssm_norm, float* __restrict__ y, int64_t S,
+                                          int64_t hv, float eps, int64_t T) {
+    const int64_t t = blockIdx.y;
+    const int64_t h = blockIdx.x;
+    const float* po = o + (size_t) t * hv * S + (size_t) h * S;
+    const float* pz = z + (size_t) t * hv * S + (size_t) h * S;
+    float* py = y + (size_t) t * hv * S + (size_t) h * S;
+    double acc = 0.0;
+    for (int64_t i = threadIdx.x; i < S; i += blockDim.x) acc += (double) po[i] * (double) po[i];
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xFFFFFFFFu, acc, off);
+    __shared__ double ssum;
+    if (threadIdx.x == 0) ssum = acc;
+    __syncthreads();
+    const float inv = (float) (1.0 / sqrt(ssum / (double) S + (double) eps));
+    for (int64_t i = threadIdx.x; i < S; i += blockDim.x)
+        py[i] = po[i] * inv * ssm_norm[i] * (1.0f / (1.0f + __expf(-pz[i])));
+}
+
+/// out[t][j] = silu(gate[t][j]) * up[t][j] - the shared expert's middle step, over the chunk.
+__global__ void silu_mul_batch_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                      float* __restrict__ out, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float g = gate[i];
+    out[i] = (g / (1.0f + __expf(-g))) * up[i];
+}
+
+/// out[t][j] = x[t][j] * s[t] - the shared expert's scalar gate, over the chunk.
+__global__ void scale_by_device_batch_kernel(const float* __restrict__ x, const float* __restrict__ s,
+                                             float* __restrict__ out, int64_t n, int64_t stride) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t t = i / stride;
+    out[i] = x[i] * s[t];
+}
+
+}  // namespace
+
+void broadcast_streams(const float* emb, float* R, int64_t n_embd, int64_t hc, int64_t n_tok, void* stream) {
+    if (!emb || !R || n_embd <= 0 || hc <= 0 || n_tok <= 0) return;
+    const int threads = 256;
+    const int64_t blocks = (n_embd * hc + threads - 1) / threads;
+    dim3 grid((unsigned) blocks, (unsigned) n_tok);
+    broadcast_streams_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(emb, R, n_embd, hc);
+}
+
+void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, bool is_qsa, GdnState* gdn_st,
+                      QsaLayerState* qsa_st, LayerScratch& s, BatchScratch& bs, int64_t B, float* R, int64_t pos0,
+                      float eps, void* stream) {
+    const int64_t ne = g.n_embd;
+    const int64_t cc = g.ssm_conv_channels;
+    const int64_t vd = g.ssm_value_dim;
+    const int64_t hv = g.ssm_v_heads;
+    const int64_t hk = g.ssm_k_heads;
+    const int64_t S = g.ssm_state_size;
+    const bool hc = g.hc > 0;
+    const int threads = 256;
+    const int64_t blocks = (ne + threads - 1) / threads;
+    if (B <= 0) return;
+
+    // ---- la mitad de atención: el mixer colapsa cada pila a su vector
+    if (hc) {
+        const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
+        strata::kernels::gr_read_multi(R, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, w.hc_attn_inject, eps, gs,
+                                       s.gr, bs.xn, bs.lo, bs.gated, bs.h_norm, bs.inject, (int) B, stream);
+    } else {
+        strata::kernels::rms_norm_weighted(bs.h, w.attn_norm, (int) B, (int) ne, eps, stream);
+        cudaMemcpyAsync(bs.h_norm, bs.h, (size_t) B * (size_t) ne * 4, cudaMemcpyDeviceToDevice,
+                        (cudaStream_t) stream);
+    }
+    strata::kernels::f32_to_f16_bulk(bs.h_norm, bs.h_norm16, (size_t) B * (size_t) ne, stream);
+
+    if (is_qsa) {
+        // la atención completa: POR TOKEN.  El indexer, la selección y la recogida leen una caché que
+        // crece con el trozo, así que el orden es el del propio trozo.  Las proyecciones de K, V y Q sí se
+        // podrían lotear, pero el indexer y la selección son por query, y las QSA son cinco capas de
+        // cuarenta y una: el resto del lote es donde está el peso.
+        for (int64_t t = 0; t < B; ++t) {
+            qsa_layer_step(blas, g, w.qsa, *qsa_st, s.qsa, bs.h_norm + t * ne, bs.h_norm16 + t * ne,
+                           bs.attn_out + t * ne, pos0 + t, 0, stream);
+        }
+    } else {
+        // la atención lineal: las proyecciones en lote y el recurrence en un kernel que camina el trozo.
+        // Las dos puertas BF16 son matrices pequeñas (h_v columnas), y su GEMV multi es un bucle: no
+        // importa.
+        k::gemm16(blas, w.gdn.w_qkv, (int) cc, (int) ne, bs.h_norm16, (int) B, bs.qkv, (int) cc);
+        k::gemm16(blas, w.gdn.w_gate, (int) vd, (int) ne, bs.h_norm16, (int) B, bs.z, (int) vd);
+        strata::kernels::bf16_gemv_fp32_mmvf_multi(bs.h_norm, ne, w.gdn.w_alpha, bs.ab, 2 * hv, ne, hv, (int) B,
+                                                   stream);
+        strata::kernels::bf16_gemv_fp32_mmvf_multi(bs.h_norm, ne, w.gdn.w_beta, bs.ab + hv, 2 * hv, ne, hv, (int) B,
+                                                   stream);
+        // las puertas, la conv causal, la norma L2 y el recurrence: los kernels del PRE-FILL, que son la
+        // misma aritmética sobre un trozo en vez de sobre un token.
+        gdn_gates(bs.ab, w.ssm_dt, w.ssm_a, bs.gate, bs.beta, B, hv, stream);
+        gdn_conv(gdn_st->conv_state, bs.qkv, w.ssm_conv, bs.conv, B, cc, stream);
+        GdnChunkGeom gg;
+        gg.h_k = hk;
+        gg.h_v = hv;
+        gg.s = S;
+        gg.c = cc;
+        gdn_l2(bs.conv, B, gg, eps, stream);
+        gdn_recurrence(gdn_st->state, bs.conv, bs.gate, bs.beta, bs.oc, B, gg, stream);
+        // el norm de cierre: y = rms_norm(o) * ssm_norm * sigmoid(z)
+        {
+            dim3 grid((unsigned) hv, (unsigned) B);
+            gdn_out_norm_batch_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(bs.oc, bs.z, w.ssm_norm, bs.y,
+                                                                                  (int) S, hv, eps, B);
+        }
+        strata::kernels::f32_to_f16_bulk(bs.y, bs.y16, (size_t) B * (size_t) vd, stream);
+        k::gemm16(blas, w.gdn.w_out, (int) ne, (int) vd, bs.y16, (int) B, bs.attn_out, (int) ne);
+    }
+
+    // ---- el write-back de la atención: cada pila recibe su propia contribución
+    if (hc) {
+        const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
+        strata::kernels::gr_write_multi(R, bs.attn_out, bs.inject, gs, R, (int) B, stream);
+    } else {
+        // la residual plana: el stream más la contribución, fila a fila
+        for (int64_t t = 0; t < B; ++t)
+            add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(bs.h + t * ne, bs.attn_out + t * ne,
+                                                                                bs.h + t * ne, ne);
+    }
+
+    // ---- la mitad MoE: la segunda lectura del mixer (o la norma plana)
+    if (hc) {
+        const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
+        strata::kernels::gr_read_multi(R, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, w.hc_ffn_inject, eps, gs,
+                                       s.gr, bs.xn, bs.lo, bs.gated, bs.f_norm, bs.inject, (int) B, stream);
+    } else {
+        strata::kernels::rms_norm_weighted(bs.h, w.ffn_norm, (int) B, (int) ne, eps, stream);
+        cudaMemcpyAsync(bs.f_norm, bs.h, (size_t) B * (size_t) ne * 4, cudaMemcpyDeviceToDevice,
+                        (cudaStream_t) stream);
+    }
+    strata::kernels::f32_to_f16_bulk(bs.f_norm, bs.f_norm16, (size_t) B * (size_t) ne, stream);
+
+    // ---- el enrutador, en lote
+    strata::kernels::bf16_gemv_fp32_mmvf_multi(bs.f_norm, ne, w.moe.w_router, bs.logits, g.n_expert, ne, g.n_expert,
+                                               (int) B, stream);
+    strata::kernels::router_top10(bs.logits, (int) B, (int) g.n_expert, (int) g.n_expert_used, bs.ids, bs.weights,
+                                   stream);
+
+    // ---- el experto compartido, en lote
+    {
+        const int64_t nff = g.n_ff;
+        const int64_t total = B * nff;
+        k::gemm16(blas, w.moe.w_gate_shexp, (int) nff, (int) ne, bs.f_norm16, (int) B, bs.se_gate, (int) nff);
+        k::gemm16(blas, w.moe.w_up_shexp, (int) nff, (int) ne, bs.f_norm16, (int) B, bs.se_up, (int) nff);
+        silu_mul_batch_kernel<<<(unsigned) ((total + threads - 1) / threads), threads, 0, (cudaStream_t) stream>>>(
+            bs.se_gate, bs.se_up, bs.se_gate, total);
+        strata::kernels::f32_to_f16_bulk(bs.se_gate, bs.se_h16, (size_t) total, stream);
+        k::gemm16(blas, w.moe.w_down_shexp, (int) ne, (int) nff, bs.se_h16, (int) B, bs.moe_out, (int) ne);
+        // la puerta escalar del experto compartido
+        strata::kernels::bf16_gemv_fp32_mmvf_multi(bs.f_norm, ne, w.moe.w_gate_inp_shexp, bs.se_logit, 1, ne, 1,
+                                                   (int) B, stream);
+        const int64_t gblocks = (B * ne + threads - 1) / threads;
+        scale_by_device_batch_kernel<<<(unsigned) gblocks, threads, 0, (cudaStream_t) stream>>>(
+            bs.moe_out, bs.se_logit, bs.moe_out, B * ne, ne);
+    }
+
+    // ---- los expertos ruteados: POR TOKEN.  Cada token tiene su propio conjunto de diez, y el peso de
+    // un experto se lee una vez por token que lo elige: agruparlos es el trabajo del motor (un GEMM
+    // agrupado por experto), no de aquí.
+    for (int64_t t = 0; t < B; ++t) {
+        cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
+        experts_run(blas, g, w.experts, bs.ids + t * g.n_expert_used, bs.weights + t * g.n_expert_used,
+                    (int) g.n_expert_used, bs.f_norm + t * ne, bs.f_norm16 + t * ne, s.experts, stream);
+        // la contribución del ruteado se SUMA a la del compartido
+        add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(bs.moe_out + t * ne, s.experts.acc,
+                                                                            bs.moe_out + t * ne, ne);
+    }
+
+    // ---- el write-back del MoE
+    if (hc) {
+        const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
+        strata::kernels::gr_write_multi(R, bs.moe_out, bs.inject, gs, R, (int) B, stream);
+    } else {
+        for (int64_t t = 0; t < B; ++t)
+            add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(bs.h + t * ne, bs.moe_out + t * ne,
+                                                                                bs.h + t * ne, ne);
+    }
+}
+
+}  // namespace ik2::qwen4

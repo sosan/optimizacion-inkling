@@ -1,0 +1,135 @@
+// src/ik2/ik2_qwen4_batch.cuh - the qwen4exp forward over a BATCH of tokens.
+//
+// WHY THIS FILE EXISTS.  The speculative decoder needs the TARGET to score B drafted tokens in ONE forward
+// pass.  A target that scores them one at a time gains nothing: the drafter's cost is paid and the target
+// does exactly the same work as before.  The win is that the DENSE weights are read once for B tokens
+// instead of once per token, and that the GDN's recurrence - serial by nature - walks the whole chunk in a
+// single kernel instead of B launches.
+//
+// WHAT IS BATCHED, AND WHY THE REST IS NOT:
+//
+//   batched   the embeddings, every dense FP16 projection (cuBLAS with B rows), the RMS norms, the GDN's
+//             gates / conv / L2 / recurrence (the chunk kernels in ik2_qwen4_prefill.cu), the router, the
+//             shared expert, the gated residual's mixer (gr_read_multi / gr_write_multi) and the head.
+//
+//   per token the QSA half's attention (the indexer, the selection, the gather and the softmax read a CACHE
+//             that grows as the chunk is written, so they are ordered), the routed experts (each token has
+//             its own set of ten) and the small BF16 projections (the BF16 GEMV is a loop over the rows, and
+//             the matrices it multiplies are the small ones: the gates, the router and the indexer).
+//
+// THE ORDER OF THE TWO HALVES IS THE ORDER OF THE SINGLE-TOKEN PATH, and it is not negotiable: the
+// attention half's write-back happens BEFORE the MoE half's read.  The gated residual's mixer is what
+// carries that order, so the batched mixer is used, not a loop of the single-token one.
+//
+// THE STACK IS PER TOKEN.  The reference builds it as `res_hc = repeat_4d(inpL, n_embd, hc, n_tokens)` -
+// every token's stack starts as ITS OWN embedding, repeated hc times - and the engine's batched path does
+// the same (`broadcast_streams(emb_, R_, n_embd, hc, T)`).  A stack carried across tokens would be a
+// different model: the mixer would read the previous token's residual.
+#pragma once
+
+#include <cstdint>
+
+#include "ik2_qwen4_geom.cuh"
+#include "ik2_qwen4_layer.cuh"
+
+namespace ik2::qwen4 {
+
+/// The most tokens one batched forward carries.  The drafter proposes seven, and the chunk kernels want
+/// the chunk to fit in a warp's worth of blocks.
+inline constexpr int64_t kBatchMax = 8;
+
+/// The scratch a batch of B tokens needs: the single-token scratch, B rows deep.
+///
+/// Every buffer is [B, ...] with the row stride named next to it.  The carve and this declaration have to
+/// agree, so the sizes are computed in one place: `batch_scratch_bytes`.
+struct BatchScratch {
+    // the residual stream, B rows of n_embd
+    float* h = nullptr;        ///< (B, n_embd) the stream
+    uint16_t* h16 = nullptr;   ///< (B, n_embd) its FP16 image
+    float* h_norm = nullptr;   ///< (B, n_embd) the attention half's input, normalised
+    uint16_t* h_norm16 = nullptr;  ///< (B, n_embd) its FP16 image
+    float* attn_out = nullptr; ///< (B, n_embd) the attention half's contribution
+    float* f_norm = nullptr;   ///< (B, n_embd) the MoE half's input, normalised
+    uint16_t* f_norm16 = nullptr;  ///< (B, n_embd) its FP16 image
+    float* moe_out = nullptr;  ///< (B, n_embd) the MoE half's contribution
+    // the GDN half
+    float* qkv = nullptr;      ///< (B, conv_channels) the q|k|v projection
+    float* ab = nullptr;       ///< (B, 2*h_v) the two gates: alpha in the first half, beta in the second
+    float* gate = nullptr;     ///< (B, h_v) the decay gate
+    float* beta = nullptr;     ///< (B, h_v) the beta
+    float* z = nullptr;        ///< (B, value_dim) the closing gate
+    float* conv = nullptr;     ///< (B, conv_channels) the conv's output, SiLU'd
+    float* oc = nullptr;       ///< (B, value_dim) the recurrence's readout
+    float* y = nullptr;        ///< (B, value_dim) the closing norm's output
+    uint16_t* y16 = nullptr;   ///< (B, value_dim) its FP16 image
+    // the MoE half
+    float* logits = nullptr;   ///< (B, n_expert) the router's scores
+    int32_t* ids = nullptr;    ///< (B, top_k) the experts, best first
+    float* weights = nullptr;  ///< (B, top_k) their weights
+    float* se_gate = nullptr;  ///< (B, n_ff) the shared expert's gate
+    float* se_up = nullptr;    ///< (B, n_ff) the shared expert's up
+    uint16_t* se_h16 = nullptr;///< (B, n_ff) the shared expert's middle, as FP16
+    float* se_logit = nullptr; ///< (B) the shared expert's scalar gate
+    // la residual conectora
+    float* xn = nullptr;       ///< (B, hc*n_embd) the stack's activated streams
+    float* lo = nullptr;       ///< (B, hc_lr) the bottleneck
+    float* gated = nullptr;    ///< (B, hc*n_embd) the bottleneck's output, gated
+    float* inject = nullptr;   ///< (B, hc) the per-stream injection
+    float* R = nullptr;        ///< (B, hc*n_embd) the stacks, one per token
+};
+
+/// The bytes a batch of B tokens' scratch needs on the device.
+///
+/// INLINE, so a host test can check it against the carve: the formula and the carve live in two files, and
+/// a carve that under-allocates is a heap overflow that only shows up when the batch is big.
+inline uint64_t batch_scratch_bytes(const Geometry& g, int64_t B) {
+    const uint64_t ne = (uint64_t) g.n_embd;
+    const uint64_t cc = (uint64_t) g.ssm_conv_channels;
+    const uint64_t vd = (uint64_t) g.ssm_value_dim;
+    const uint64_t hv = (uint64_t) g.ssm_v_heads;
+    const uint64_t nff = (uint64_t) g.n_ff;
+    const uint64_t rows = (uint64_t) B;
+    uint64_t f = 0;
+    // the stream's own buffers
+    f += rows * ne * 4 * 5;    // h, h_norm, attn_out, f_norm and moe_out
+    f += rows * ne * 2 * 3;    // h16, h_norm16 and f_norm16
+    // the GDN half
+    f += rows * cc * 4 * 2;    // qkv and conv
+    f += rows * 2 * hv * 4;    // ab
+    f += rows * hv * 4 * 2;    // gate and beta
+    f += rows * vd * 4 * 3;    // z, oc and y
+    f += rows * vd * 2;        // y16
+    // the MoE half
+    f += rows * (uint64_t) g.n_expert * 4;
+    f += rows * (uint64_t) g.n_expert_used * 4 * 2;   // ids and weights
+    f += rows * nff * 4 * 2;   // se_gate and se_up
+    f += rows * nff * 2;       // se_h16
+    f += rows * 4;             // se_logit
+    // la residual conectora
+    if (g.hc > 0) {
+        f += rows * (uint64_t) g.hc * ne * 4 * 3;      // xn, gated and R
+        f += rows * (uint64_t) g.hc_lr * 4;
+        f += rows * (uint64_t) g.hc * 4;
+    }
+    return f;
+}
+
+/// One layer over a batch of B tokens.
+///
+///   R   (B, hc, n_embd)  f32  IN/OUT: the stacks, one per token.  `R` is UPDATED IN PLACE: the mixer's
+///                         write-back goes back into the token's own stack.
+///
+/// `pos0` is the position of the FIRST token of the batch; the rest follow it.  The GDN's recurrence and
+/// the QSA's cache both advance across the chunk, so the chunk is a sequence, not a set.
+void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, bool is_qsa, GdnState* gdn_st,
+                      QsaLayerState* qsa_st, LayerScratch& s, BatchScratch& bs, int64_t B, float* R, int64_t pos0,
+                      float eps, void* stream);
+
+/// Broadcasts a chunk of embeddings into the stacks: every token's stack starts as ITS OWN embedding,
+/// repeated `hc` times.
+///
+/// This is the reference's `res_hc = repeat_4d(inpL, n_embd, hc, n_tokens)` and the engine's
+/// `broadcast_streams`.  A stack carried over from the previous token would be a different model.
+void broadcast_streams(const float* emb, float* R, int64_t n_embd, int64_t hc, int64_t n_tok, void* stream);
+
+}  // namespace ik2::qwen4

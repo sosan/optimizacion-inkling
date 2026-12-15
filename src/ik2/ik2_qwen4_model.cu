@@ -442,6 +442,38 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
         const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
         strata::kernels::gr_workspace_init(gs, s.gr_raw, s.gr);
     }
+    // ---- el lote: el scratch del forward en lote (el verificador del drafter) y los logits de sus filas
+    {
+        const int64_t B = kBatchMax;
+        BatchScratch& b = m.batch;
+        const uint64_t ne = (uint64_t) g.n_embd;
+        if (!put(b.h, (uint64_t) B * ne * 4) || !put(b.h16, (uint64_t) B * ne * 2) ||
+            !put(b.h_norm, (uint64_t) B * ne * 4) || !put(b.h_norm16, (uint64_t) B * ne * 2) ||
+            !put(b.attn_out, (uint64_t) B * ne * 4) || !put(b.f_norm, (uint64_t) B * ne * 4) ||
+            !put(b.f_norm16, (uint64_t) B * ne * 2) || !put(b.moe_out, (uint64_t) B * ne * 4))
+            return false;
+        if (!put(b.qkv, (uint64_t) B * (uint64_t) cc * 4) || !put(b.conv, (uint64_t) B * (uint64_t) cc * 4) ||
+            !put(b.ab, (uint64_t) B * 2 * (uint64_t) hv * 4) || !put(b.gate, (uint64_t) B * (uint64_t) hv * 4) ||
+            !put(b.beta, (uint64_t) B * (uint64_t) hv * 4) || !put(b.z, (uint64_t) B * (uint64_t) vd * 4) ||
+            !put(b.oc, (uint64_t) B * (uint64_t) vd * 4) || !put(b.y, (uint64_t) B * (uint64_t) vd * 4) ||
+            !put(b.y16, (uint64_t) B * (uint64_t) vd * 2))
+            return false;
+        if (!put(b.logits, (uint64_t) B * (uint64_t) g.n_expert * 4) ||
+            !put(b.ids, (uint64_t) B * (uint64_t) g.n_expert_used * 4) ||
+            !put(b.weights, (uint64_t) B * (uint64_t) g.n_expert_used * 4) ||
+            !put(b.se_gate, (uint64_t) B * (uint64_t) g.n_ff * 4) ||
+            !put(b.se_up, (uint64_t) B * (uint64_t) g.n_ff * 4) ||
+            !put(b.se_h16, (uint64_t) B * (uint64_t) g.n_ff * 2) || !put(b.se_logit, (uint64_t) B * 4))
+            return false;
+        if (g.hc > 0) {
+            if (!put(b.xn, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
+                !put(b.gated, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
+                !put(b.R, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
+                !put(b.lo, (uint64_t) B * (uint64_t) g.hc_lr * 4) || !put(b.inject, (uint64_t) B * (uint64_t) g.hc * 4))
+                return false;
+        }
+        if (!put(m.logits_batch, (uint64_t) B * (uint64_t) g.n_vocab * 4)) return false;
+    }
     return true;
 }
 
@@ -663,8 +695,6 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
     // the recurrent states: every GDN layer's state and conv history, back to zero
     if (m.state_arena && m.state_arena_bytes)
         cudaMemsetAsync(m.state_arena, 0, m.state_arena_bytes, (cudaStream_t) stream);
-    // la pila residual: el primer decode la reinicializa difundiéndole el embedding a cada stream
-    m.hc_started = false;
     // the QSA layers' caches
     for (Qwen4Layer& Ly : m.layers) {
         QsaLayerState& st = Ly.qsa;
@@ -690,12 +720,11 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
     cudaMemcpyAsync(m.h, row.data(), (uint64_t) m.g.n_embd * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
 
     const bool hc = m.g.hc > 0 && m.R != nullptr;
-    if (hc && !m.hc_started) {
-        // la condición inicial de la referencia: el embedding difundido a CADA stream de la pila
-        for (int64_t c = 0; c < m.g.hc; ++c)
-            cudaMemcpyAsync(m.R + (size_t) c * (size_t) m.g.n_embd, m.h, (uint64_t) m.g.n_embd * 4,
-                            cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
-        m.hc_started = true;
+    if (hc) {
+        // la condición inicial de la referencia: el embedding de ESTE token difundido a cada stream de la
+        // pila.  Es POR TOKEN: la pila no se arrastra de un token al siguiente (el upstream la construye
+        // como repeat_4d del embedding, y el motor hace broadcast_streams por token).
+        broadcast_streams(m.h, m.R, m.g.n_embd, m.g.hc, 1, stream);
     }
 
     for (int64_t l = 0; l < m.g.n_layers; ++l) {
@@ -730,6 +759,45 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
     }
     strata::kernels::f32_to_f16_bulk(m.h, m.h16, m.g.n_embd, stream);
     k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) m.g.n_embd, m.h16, 1, m.logits, (int) m.g.n_vocab);
+}
+
+void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, void* stream) {
+    if (!tokens || B <= 0 || B > (int) kBatchMax) return;
+    const int64_t ne = m.g.n_embd;
+
+    // ---- los embeddings: leídos en el HOST, fila a fila (la tabla entera no cabe al lado de las capas).
+    std::vector<float> rows((size_t) B * (size_t) ne);
+    for (int t = 0; t < B; ++t)
+        k::decode_host((int) m.embd_type, m.embd + (size_t) tokens[t] * (size_t) m.embd_row_bytes, (size_t) ne,
+                       rows.data() + (size_t) t * (size_t) ne);
+    cudaMemcpyAsync(m.batch.h, rows.data(), (size_t) B * (size_t) ne * 4, cudaMemcpyHostToDevice,
+                    (cudaStream_t) stream);
+
+    const bool hc = m.g.hc > 0 && m.R != nullptr;
+
+    // ---- la pila de cada token: SU embedding, difundido a cada stream (la referencia: repeat_4d)
+    if (hc) broadcast_streams(m.batch.h, m.batch.R, ne, m.g.hc, B, stream);
+
+    // ---- las capas
+    for (int64_t l = 0; l < m.g.n_layers; ++l) {
+        Qwen4Layer& Ly = m.layers[(size_t) l];
+        layer_step_batch(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.batch, B, m.batch.R,
+                         pos0, (float) m.g.rms_eps, stream);
+    }
+
+    // ---- la cabeza: el mixer final (o la norma final) y la matriz de salida, en lote
+    if (hc) {
+        // el mixer final lee la pila del token y no escribe de vuelta (no hay write-back que portear)
+        const strata::kernels::GrShapes gs{ne, m.g.hc, m.g.hc_lr};
+        for (int t = 0; t < B; ++t)
+            strata::kernels::gr_read(m.batch.R + (size_t) t * m.g.hc * ne, m.out_hc_norm, m.out_hc_down, m.out_hc_up,
+                                     nullptr, (float) m.g.rms_eps, gs, m.scratch.gr, m.batch.h + (size_t) t * ne,
+                                     nullptr, stream);
+    } else {
+        strata::kernels::rms_norm_weighted(m.batch.h, m.out_norm, B, (int) ne, (float) m.g.rms_eps, stream);
+    }
+    strata::kernels::f32_to_f16_bulk(m.batch.h, m.batch.h16, (size_t) B * (size_t) ne, stream);
+    k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) ne, m.batch.h16, B, m.logits_batch, (int) m.g.n_vocab);
 }
 
 }  // namespace ik2::qwen4

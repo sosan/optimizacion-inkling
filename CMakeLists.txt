@@ -92,6 +92,7 @@ add_executable(inkling-custom-engine
   src/ik2/ik2_qwen4_moe.cu
   src/ik2/ik2_qwen4_experts.cu
   src/ik2/ik2_qwen4_layer.cu
+  src/ik2/ik2_qwen4_batch.cu
   src/ik2/ik2_qwen4_mtp.cu
   src/ik2/ik2_qwen4_ple_device.cu
   src/ik2/ik2_qwen4_prefill.cu
