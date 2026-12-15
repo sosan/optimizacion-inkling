@@ -78,7 +78,7 @@ inline constexpr int kRing = 2064;      // the K/V ring's slots (the 2048 window
 
 /// Parses the pack at `path`.  On failure `err` says why and the function returns false.  The reader
 /// validates the geometry against the format's limits, so a pack that loads is one the drafter can run.
-bool load(const std::string& path, Pack& out, std::string& err);
+bool read_pack(const std::string& path, Pack& out, std::string& err);
 
 /// Parses a pack that is already in memory (the index's bytes and the data plane's bytes).  The host
 /// test uses it to check the reader without touching the filesystem.

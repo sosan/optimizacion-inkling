@@ -226,7 +226,7 @@ bool parse(const uint8_t* file, size_t file_bytes, Pack& out, std::string& err) 
     return true;
 }
 
-bool load(const std::string& path, Pack& out, std::string& err) {
+bool read_pack(const std::string& path, Pack& out, std::string& err) {
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (f == nullptr) {
         err = "dflash2: cannot open " + path;

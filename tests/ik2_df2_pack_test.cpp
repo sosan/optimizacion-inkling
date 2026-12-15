@@ -179,10 +179,10 @@ int main() {
         std::fclose(f);
         Pack pack;
         std::string err;
-        CHECK(ik2::df2::load(path, pack, err), "the pack loads from a file: %s", err.c_str());
+        CHECK(ik2::df2::read_pack(path, pack, err), "the pack loads from a file: %s", err.c_str());
         CHECK(pack.path == path, "the loaded pack remembers its path");
         std::remove(path.c_str());
-        CHECK(!ik2::df2::load("/tmp/ik2_df2_pack_test_missing.pack", pack, err), "a missing file is rejected");
+        CHECK(!ik2::df2::read_pack("/tmp/ik2_df2_pack_test_missing.pack", pack, err), "a missing file is rejected");
     }
 
     if (g_fail) {
