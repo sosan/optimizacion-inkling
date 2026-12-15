@@ -321,10 +321,23 @@ aceptados. De ahí `qwen4_snapshot`/`qwen4_restore`:
 - la caché KV **no** hace falta copiarla: sus celdas son posicionales, las rechazadas las sobrescribe el
   token que sigue, y nada lee una celda por encima de la posición actual.
 
-**El bucle de verificación** (`ik2_main.cu`): el drafter propone B tokens a partir del que el target acaba
-de elegir; el target los puntúa en UNA pasada; se acepta el prefijo cuyo argmax coincide (aquí es greedy);
-el estado vuelve al snapshot y el lote se repite sólo con los n aceptados; los taps de los aceptados
-entran al anillo del drafter.
+**El bucle de verificación** (`ik2_main.cu`):
+
+1. `pos` es la posición de `best`, el token que el target acaba de elegir. El drafter propone los B tokens
+   que **vendrán después** de `best`, es decir los de las posiciones `pos+1 .. pos+B`.
+2. El lote es **`[best, d1..dB]`** — B+1 tokens en `pos..pos+B` — porque la predicción de d1 sale de la
+   pasada que consume `best`, no de la pasada anterior. Ése es el desplazamiento: si el lote sólo llevara
+   los drafts, su fila 0 sería la predicción de d2.
+3. La fila k del lote es la predicción para la posición `pos+k+1`, que es `drafts[k]`: se compara su
+   argmax y se acepta el prefijo (aquí es greedy: basta con que coincida).
+4. El estado vuelve al snapshot y el lote **se repite** con lo que se queda: `best` + los n aceptados,
+   n+1 tokens. La fila n del lote es la predicción para la nueva posición, que es el token de la
+   siguiente ronda.
+5. Los taps de los n+1 tokens que se quedaron entran al anillo del drafter (`context`), porque el contexto
+   de la próxima ronda tiene que saber los tokens que de verdad se quedaron.
+
+**Sin snapshot, el verificador corrompería la secuencia**: un lote que no se acepta entero deja el estado
+recurrente B+1 tokens adelantado, y el siguiente token se generaría desde ahí.
 
 ## Lo que queda
 

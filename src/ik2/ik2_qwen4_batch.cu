@@ -116,9 +116,10 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         strata::kernels::gr_read_multi(R, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, w.hc_attn_inject, eps, gs,
                                        s.gr, bs.xn, bs.lo, bs.gated, bs.h_norm, bs.inject, (int) B, stream);
     } else {
-        strata::kernels::rms_norm_weighted(bs.h, w.attn_norm, (int) B, (int) ne, eps, stream);
+        // la norma es IN PLACE: se copia primero, porque el stream mismo es la entrada de las dos mitades
         cudaMemcpyAsync(bs.h_norm, bs.h, (size_t) B * (size_t) ne * 4, cudaMemcpyDeviceToDevice,
                         (cudaStream_t) stream);
+        strata::kernels::rms_norm_weighted(bs.h_norm, w.attn_norm, B, (int) ne, eps, stream);
     }
     strata::kernels::f32_to_f16_bulk(bs.h_norm, bs.h_norm16, (size_t) B * (size_t) ne, stream);
 
@@ -179,9 +180,9 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         strata::kernels::gr_read_multi(R, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, w.hc_ffn_inject, eps, gs,
                                        s.gr, bs.xn, bs.lo, bs.gated, bs.f_norm, bs.inject, (int) B, stream);
     } else {
-        strata::kernels::rms_norm_weighted(bs.h, w.ffn_norm, (int) B, (int) ne, eps, stream);
         cudaMemcpyAsync(bs.f_norm, bs.h, (size_t) B * (size_t) ne * 4, cudaMemcpyDeviceToDevice,
                         (cudaStream_t) stream);
+        strata::kernels::rms_norm_weighted(bs.f_norm, w.ffn_norm, B, (int) ne, eps, stream);
     }
     strata::kernels::f32_to_f16_bulk(bs.f_norm, bs.f_norm16, (size_t) B * (size_t) ne, stream);
 
