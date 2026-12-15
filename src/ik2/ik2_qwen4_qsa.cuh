@@ -113,6 +113,30 @@ inline strata::kernels::QsaShapes qsa_shapes_of(const Geometry& g) {
     return s;
 }
 
+/// The scratch a BATCHED QSA step needs.  ONE SET FOR ALL THE QSA LAYERS: they run one after another, so
+/// the same buffers serve all of them, and the gathered cells - by far the biggest part - are not
+/// multiplied by the number of layers.
+struct QsaBatchScratch {
+    float* q_full = nullptr;   ///< (B, n_head*2*head_dim) the query AND the gate, head-major
+    float* q = nullptr;        ///< (B, n_head*head_dim) the query half
+    float* k = nullptr;        ///< (B, n_head_kv*head_dim)
+    float* v = nullptr;        ///< (B, n_head_kv*head_dim)
+    float* idx_raw = nullptr;  ///< (B, idx_key_dim) the indexer's raw key
+    float* q_idx = nullptr;    ///< (B, idx_q_heads*idx_key_dim) the indexer's query
+    float* scores = nullptr;   ///< (B, max_cells) the indexer's per-cell scores
+    int32_t* ids = nullptr;    ///< (B, cap) the selected cells
+    uint16_t* k_scratch = nullptr;  ///< (B, cap, n_head_kv, head_dim) the gathered cells
+    uint16_t* v_scratch = nullptr;
+    float* attn = nullptr;     ///< (B, n_head*head_dim) the attention
+    float* attn_w = nullptr;   ///< (B, n_head*cap) the softmax's weights
+    float* gate = nullptr;     ///< (B, n_head*head_dim) the gated attention
+    uint16_t* gate16 = nullptr;///< (B, n_head*head_dim) its FP16 image
+    int32_t* steps = nullptr;  ///< (B, kStepCount) device: each token's counts
+    int32_t* host_steps = nullptr;  ///< the mapped host copy
+    int32_t* pos = nullptr;    ///< (B*(n_head_kv + n_head + idx_q_heads + 1)) device: the rows' positions
+    int32_t* host_pos = nullptr;///< the mapped host copy
+};
+
 /// One QSA layer's decode step.
 ///
 ///   x        (n_embd)  f32  IN:  the residual stream
@@ -122,5 +146,20 @@ inline strata::kernels::QsaShapes qsa_shapes_of(const Geometry& g) {
 /// `pos` is the cell this token occupies and `pos_base` the sequence's first cell.
 void qsa_layer_step(cublasHandle_t blas, const Geometry& g, const QsaWeights& w, QsaLayerState& st, QsaScratch& s,
                     const float* x, const uint16_t* x16, float* out, int64_t pos, int32_t pos_base, void* stream);
+
+/// One QSA layer over a CHUNK of B consecutive tokens.
+///
+///   x        (B, n_embd)  f32  IN:  the residual stream
+///   x16      (B, n_embd)  f16  IN:  the same activation as FP16
+///   out      (B, n_embd)  f32  OUT: the layer's contribution, NOT yet added to the residual
+///
+/// `pos0` is the cell of the chunk's FIRST token; the rest follow it.  The chunk is a SEQUENCE, not a set:
+/// every token sees the cells before it and no cell after it.
+///
+/// The scratch is the BATCH's, not the layer's: the layers run one after another, so one set serves all of
+/// them.
+void qsa_layer_step_batch(cublasHandle_t blas, const Geometry& g, const QsaWeights& w, QsaLayerState& st,
+                           QsaBatchScratch& s, const float* x, const uint16_t* x16, float* out, int64_t pos0,
+                           int64_t B, int32_t pos_base, void* stream);
 
 }  // namespace ik2::qwen4

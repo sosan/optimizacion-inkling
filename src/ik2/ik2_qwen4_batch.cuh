@@ -31,6 +31,7 @@
 
 #include "ik2_qwen4_geom.cuh"
 #include "ik2_qwen4_layer.cuh"
+#include "strata/kernels/qsa.hpp"
 
 namespace ik2::qwen4 {
 
@@ -76,13 +77,16 @@ struct BatchScratch {
     float* gated = nullptr;    ///< (B, hc*n_embd) the bottleneck's output, gated
     float* inject = nullptr;   ///< (B, hc) the per-stream injection
     float* R = nullptr;        ///< (B, hc*n_embd) the stacks, one per token
+    // la mitad QSA, en lote.  UN SET para todas las capas QSA: las capas corren una detrás de otra, así que
+    // un solo scratch sirve para todas - y los bloques de celdas recogidos son la mayor parte de esta memoria.
+    QsaBatchScratch qsa;
 };
 
 /// The bytes a batch of B tokens' scratch needs on the device.
 ///
 /// INLINE, so a host test can check it against the carve: the formula and the carve live in two files, and
 /// a carve that under-allocates is a heap overflow that only shows up when the batch is big.
-inline uint64_t batch_scratch_bytes(const Geometry& g, int64_t B) {
+inline uint64_t batch_scratch_bytes(const Geometry& g, int64_t B, int64_t max_cells, int64_t cap) {
     const uint64_t ne = (uint64_t) g.n_embd;
     const uint64_t cc = (uint64_t) g.ssm_conv_channels;
     const uint64_t vd = (uint64_t) g.ssm_value_dim;
@@ -110,6 +114,24 @@ inline uint64_t batch_scratch_bytes(const Geometry& g, int64_t B) {
         f += rows * (uint64_t) g.hc * ne * 4 * 3;      // xn, gated and R
         f += rows * (uint64_t) g.hc_lr * 4;
         f += rows * (uint64_t) g.hc * 4;
+    }
+    // la mitad QSA, en lote
+    if (g.n_qsa_layers() > 0) {
+        const uint64_t nh = (uint64_t) g.n_head, nkv = (uint64_t) g.n_head_kv, hd = (uint64_t) g.head_dim;
+        const uint64_t idx_dim = (uint64_t) g.idx_key_dim, idx_nh = (uint64_t) g.idx_q_heads;
+        const uint64_t cap_n = (uint64_t) cap, cells = (uint64_t) max_cells;
+        f += rows * nh * 2 * hd * 4;          // qsa_q_full
+        f += rows * nh * hd * 4 * 3;          // qsa_q, qsa_attn and qsa_gate
+        f += rows * nkv * hd * 4 * 2;         // qsa_k and qsa_v
+        f += rows * idx_dim * 4;              // qsa_idx_raw
+        f += rows * idx_nh * idx_dim * 4;     // qsa_q_idx
+        f += rows * cells * 4;                // qsa_scores
+        f += rows * cap_n * 4;                // qsa_ids
+        f += rows * cap_n * nkv * hd * 2 * 2; // qsa_k_scratch and qsa_v_scratch
+        f += rows * nh * cap_n * 4;           // qsa_attn_w
+        f += rows * nh * hd * 2;              // qsa_gate16
+        f += rows * (uint64_t) strata::kernels::kStepCount * 4;   // qsa_steps
+        f += rows * (nkv + nh + idx_nh + 1) * 4;                   // qsa_pos
     }
     return f;
 }

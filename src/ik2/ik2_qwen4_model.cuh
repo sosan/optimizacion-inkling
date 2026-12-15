@@ -79,6 +79,8 @@ struct Qwen4Model {
     float* logits = nullptr;     ///< [n_vocab]
     // ---- el lote: los buffers del forward en lote (el verificador del drafter)
     BatchScratch batch;          ///< el scratch del lote, tallado una vez
+    int64_t qsa_max_cells = 0;  ///< la caché de la QSA, en celdas (el scratch del lote la usa)
+    int64_t qsa_cap = 0;         ///< la anchura máxima de la selección de la QSA
     float* logits_batch = nullptr;  ///< (kBatchMax, n_vocab) los logits de cada fila del lote
     // the scratch (one layer's worth: the layers run in turn, so one scratch serves them all)
     LayerScratch scratch;

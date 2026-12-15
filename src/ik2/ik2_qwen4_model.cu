@@ -482,32 +482,82 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
         const int64_t B = kBatchMax;
         BatchScratch& b = m.batch;
         const uint64_t ne = (uint64_t) g.n_embd;
-        if (!put(b.h, (uint64_t) B * ne * 4) || !put(b.h16, (uint64_t) B * ne * 2) ||
-            !put(b.h_norm, (uint64_t) B * ne * 4) || !put(b.h_norm16, (uint64_t) B * ne * 2) ||
-            !put(b.attn_out, (uint64_t) B * ne * 4) || !put(b.f_norm, (uint64_t) B * ne * 4) ||
-            !put(b.f_norm16, (uint64_t) B * ne * 2) || !put(b.moe_out, (uint64_t) B * ne * 4))
+        // el total que este carve reserva, para cruzarlo con la fórmula del header (que es la que un test
+        // de host lee): si las dos se separan, el carve ha cambiado y la fórmula miente.
+        uint64_t carved = 0;
+        auto putb = [&]<class T>(T*& p, uint64_t bytes) {
+            carved += bytes;
+            return put(p, bytes);
+        };
+        if (!putb(b.h, (uint64_t) B * ne * 4) || !putb(b.h16, (uint64_t) B * ne * 2) ||
+            !putb(b.h_norm, (uint64_t) B * ne * 4) || !putb(b.h_norm16, (uint64_t) B * ne * 2) ||
+            !putb(b.attn_out, (uint64_t) B * ne * 4) || !putb(b.f_norm, (uint64_t) B * ne * 4) ||
+            !putb(b.f_norm16, (uint64_t) B * ne * 2) || !putb(b.moe_out, (uint64_t) B * ne * 4))
             return false;
-        if (!put(b.qkv, (uint64_t) B * (uint64_t) cc * 4) || !put(b.conv, (uint64_t) B * (uint64_t) cc * 4) ||
-            !put(b.ab, (uint64_t) B * 2 * (uint64_t) hv * 4) || !put(b.gate, (uint64_t) B * (uint64_t) hv * 4) ||
-            !put(b.beta, (uint64_t) B * (uint64_t) hv * 4) || !put(b.z, (uint64_t) B * (uint64_t) vd * 4) ||
-            !put(b.oc, (uint64_t) B * (uint64_t) vd * 4) || !put(b.y, (uint64_t) B * (uint64_t) vd * 4) ||
-            !put(b.y16, (uint64_t) B * (uint64_t) vd * 2))
+        if (!putb(b.qkv, (uint64_t) B * (uint64_t) cc * 4) || !putb(b.conv, (uint64_t) B * (uint64_t) cc * 4) ||
+            !putb(b.ab, (uint64_t) B * 2 * (uint64_t) hv * 4) || !putb(b.gate, (uint64_t) B * (uint64_t) hv * 4) ||
+            !putb(b.beta, (uint64_t) B * (uint64_t) hv * 4) || !putb(b.z, (uint64_t) B * (uint64_t) vd * 4) ||
+            !putb(b.oc, (uint64_t) B * (uint64_t) vd * 4) || !putb(b.y, (uint64_t) B * (uint64_t) vd * 4) ||
+            !putb(b.y16, (uint64_t) B * (uint64_t) vd * 2))
             return false;
-        if (!put(b.logits, (uint64_t) B * (uint64_t) g.n_expert * 4) ||
-            !put(b.ids, (uint64_t) B * (uint64_t) g.n_expert_used * 4) ||
-            !put(b.weights, (uint64_t) B * (uint64_t) g.n_expert_used * 4) ||
-            !put(b.se_gate, (uint64_t) B * (uint64_t) g.n_ff * 4) ||
-            !put(b.se_up, (uint64_t) B * (uint64_t) g.n_ff * 4) ||
-            !put(b.se_h16, (uint64_t) B * (uint64_t) g.n_ff * 2) || !put(b.se_logit, (uint64_t) B * 4))
+        if (!putb(b.logits, (uint64_t) B * (uint64_t) g.n_expert * 4) ||
+            !putb(b.ids, (uint64_t) B * (uint64_t) g.n_expert_used * 4) ||
+            !putb(b.weights, (uint64_t) B * (uint64_t) g.n_expert_used * 4) ||
+            !putb(b.se_gate, (uint64_t) B * (uint64_t) g.n_ff * 4) ||
+            !putb(b.se_up, (uint64_t) B * (uint64_t) g.n_ff * 4) ||
+            !putb(b.se_h16, (uint64_t) B * (uint64_t) g.n_ff * 2) || !putb(b.se_logit, (uint64_t) B * 4))
             return false;
         if (g.hc > 0) {
-            if (!put(b.xn, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
-                !put(b.gated, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
-                !put(b.R, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
-                !put(b.lo, (uint64_t) B * (uint64_t) g.hc_lr * 4) || !put(b.inject, (uint64_t) B * (uint64_t) g.hc * 4))
+            if (!putb(b.xn, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
+                !putb(b.gated, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
+                !putb(b.R, (uint64_t) B * (uint64_t) g.hc * ne * 4) ||
+                !putb(b.lo, (uint64_t) B * (uint64_t) g.hc_lr * 4) ||
+                !putb(b.inject, (uint64_t) B * (uint64_t) g.hc * 4))
                 return false;
         }
+        // la mitad QSA del lote: UN scratch para todas las capas QSA (corren una detrás de otra)
+        if (g.n_qsa_layers() > 0) {
+            QsaBatchScratch& q = b.qsa;
+            const uint64_t nh = (uint64_t) g.n_head, nkv = (uint64_t) g.n_head_kv, hd = (uint64_t) g.head_dim;
+            const uint64_t idx_dim = (uint64_t) g.idx_key_dim, idx_nh = (uint64_t) g.idx_q_heads;
+            const uint64_t cap = (uint64_t) m.qsa_cap, cells = (uint64_t) m.qsa_max_cells;
+            if (!putb(q.q_full, (uint64_t) B * nh * 2 * hd * 4) || !putb(q.q, (uint64_t) B * nh * hd * 4) ||
+                !putb(q.k, (uint64_t) B * nkv * hd * 4) || !putb(q.v, (uint64_t) B * nkv * hd * 4) ||
+                !putb(q.idx_raw, (uint64_t) B * idx_dim * 4) || !putb(q.q_idx, (uint64_t) B * idx_nh * idx_dim * 4) ||
+                !putb(q.scores, (uint64_t) B * cells * 4) || !putb(q.ids, (uint64_t) B * cap * 4) ||
+                !putb(q.k_scratch, (uint64_t) B * cap * nkv * hd * 2) ||
+                !putb(q.v_scratch, (uint64_t) B * cap * nkv * hd * 2) ||
+                !putb(q.attn, (uint64_t) B * nh * hd * 4) || !putb(q.attn_w, (uint64_t) B * nh * cap * 4) ||
+                !putb(q.gate, (uint64_t) B * nh * hd * 4) || !putb(q.gate16, (uint64_t) B * nh * hd * 2))
+                return false;
+            if (!putb(q.steps, (uint64_t) B * strata::kernels::kStepCount * 4)) return false;
+            if (!putb(q.pos, (uint64_t) B * (nkv + nh + idx_nh + 1) * 4)) return false;
+            // las copias mapeadas en host: los recuentos y las posiciones se suben una vez por trozo
+            {
+                void* hs = nullptr;
+                void* hp = nullptr;
+                if (mapped_alloc(&hs, (uint64_t) B * strata::kernels::kStepCount * 4) != cudaSuccess) {
+                    err = "the batch QSA's host step buffer could not be mapped";
+                    return false;
+                }
+                q.host_steps = (int32_t*) hs;
+                if (mapped_alloc(&hp, (uint64_t) B * (nkv + nh + idx_nh + 1) * 4) != cudaSuccess) {
+                    err = "the batch QSA's host position buffer could not be mapped";
+                    return false;
+                }
+                q.host_pos = (int32_t*) hp;
+            }
+        }
         if (!put(m.logits_batch, (uint64_t) B * (uint64_t) g.n_vocab * 4)) return false;
+        // el cruce: la fórmula del header y este carve tienen que decir lo mismo
+        {
+            const uint64_t formula = batch_scratch_bytes(g, B, m.qsa_max_cells, m.qsa_cap);
+            if (formula != carved) {
+                err = "the batch scratch's carve (" + std::to_string(carved) +
+                      " B) and its formula (" + std::to_string(formula) + " B) disagree";
+                return false;
+            }
+        }
     }
     return true;
 }
@@ -616,6 +666,8 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         st.max_cells = opt.max_cells;
         st.n_pages = (opt.max_cells + k::kKvPageSize - 1) / k::kKvPageSize;
         st.cap = std::min<int64_t>(opt.max_cells, g.idx_top_k + g.idx_block - 1);
+        m.qsa_max_cells = st.max_cells;
+        m.qsa_cap = st.cap;
         const uint64_t kv = (uint64_t) opt.max_cells * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2;
         const uint64_t pooled = (uint64_t) ((opt.max_cells / g.idx_block) + 1) * (uint64_t) g.idx_key_dim * 4;
         bool ok = true;
@@ -731,6 +783,15 @@ void qwen4_free(Qwen4Model& m) {
     for (void* p : m.owned)
         if (p) cudaFree(p);
     m.owned.clear();
+    // las copias mapeadas del lote se liberan con su propio método
+    if (m.batch.qsa.host_steps) {
+        cudaFreeHost(m.batch.qsa.host_steps);
+        m.batch.qsa.host_steps = nullptr;
+    }
+    if (m.batch.qsa.host_pos) {
+        cudaFreeHost(m.batch.qsa.host_pos);
+        m.batch.qsa.host_pos = nullptr;
+    }
     for (Qwen4Layer& Ly : m.layers) {
         for (void* p : Ly.owned)
             if (p) cudaFree(p);

@@ -314,6 +314,48 @@ __global__ void qsa_index_kernel(const float* __restrict__ pooled,
     for (long long j = lo; j < hi; ++j) cell_scores[j] = sc;
 }
 
+/// The batched scoring: one block per (pooled row, token), each token with its OWN query and its OWN counts.
+///
+/// The pooled rows are shared (the indexer's keys do not depend on the query), so the only thing that
+/// changes per token is the query projection and the tail's boundary - and the tail's boundary is exactly what
+/// `n_kv` in the step carries.
+__global__ void qsa_index_batch_kernel(const float* __restrict__ pooled, const float* __restrict__ q_idx,
+                                       const float* __restrict__ bias, int idx_n_head, int idx_dim, long long r,
+                                       long long q_idx_stride, const int32_t* __restrict__ steps, int step_stride,
+                                       float* __restrict__ cell_scores, long long score_stride) {
+    const int tok = (int) blockIdx.y;
+    const int32_t* step = steps + (size_t) tok * step_stride;
+    const long long n_bid = (long long) __ldg(step + kStepNBid);
+    const long long n_kv = (long long) __ldg(step + kStepNKv);
+    __shared__ double s_dot[32];
+    const long long b = blockIdx.x;
+    if (b > n_bid) return;
+    const int wid = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (wid == 0) s_dot[lane] = 0.0;
+    __syncthreads();
+
+    const float* q = q_idx + (size_t) tok * q_idx_stride;
+    double acc = 0.0;
+    for (int d = lane; d < idx_dim; d += 32)
+        acc = __dadd_rn(acc, __dmul_rn((double) pooled[(size_t) b * idx_dim + d],
+                                       (double) q[(size_t) wid * idx_dim + d]));
+    for (int o = 16; o > 0; o >>= 1) acc = __dadd_rn(acc, __shfl_xor_sync(0xffffffffu, acc, o));
+    if (lane == 0) s_dot[wid] = acc;
+    __syncthreads();
+
+    if (threadIdx.x != 0) return;
+    double score = 0.0;
+    for (int h = 0; h < idx_n_head; ++h) score += (s_dot[h] > 0.0) ? s_dot[h] : 0.0;
+    if (bias != nullptr) score += (double) bias[b];
+    long long lo = b * r, hi = lo + r;
+    if (b == n_bid) hi = n_kv;
+    if (hi > n_kv) hi = n_kv;
+    float sc = (float) score;
+    if (b == n_bid && n_kv % r != 0) sc += 1e9f;
+    float* row = cell_scores + (size_t) tok * score_stride;
+    for (long long j = lo; j < hi; ++j) row[j] = sc;
+}
+
 // ================= 4. topk_512 =================
 
 /// Total order over f32 as an unsigned key, so one integer comparison orders scores with numpy's float
@@ -330,8 +372,12 @@ __device__ __forceinline__ uint32_t order_key(float s) {
 
 constexpr int TOPK_THREADS = 256;
 
-__global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __restrict__ step,
-                           int* __restrict__ out_ids) {
+/// THE SELECTION, as a device body, so the single-token and the batched launches run THE SAME CODE.
+///
+/// The tie rule ("ties by ascending index") and the threshold search are the two things that are easy to get
+/// subtly wrong and impossible to notice, so the batched path does not re-transcribe them: it calls this.
+__device__ __forceinline__ void topk_select(const float* __restrict__ scores, const int32_t* __restrict__ step,
+                                            int* __restrict__ out_ids) {
     const long long n_kv = (long long) __ldg(step + kStepNKv);
     const long long width = (long long) __ldg(step + kStepWidth);
     __shared__ int s_a[TOPK_THREADS];
@@ -427,6 +473,23 @@ __global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __r
     }
 }
 
+__global__ void topk_kernel(const float* __restrict__ scores, const int32_t* __restrict__ step,
+                           int* __restrict__ out_ids) {
+    topk_select(scores, step, out_ids);
+}
+
+/// The batched selection: one block per token, each over ITS OWN row of scores and with ITS OWN width.
+///
+/// The rows are `scores + tok * score_stride` and the ids land in `out_ids + tok * id_stride`; the step
+/// (which carries this token's `n_kv` and `width`) is `steps + tok * step_stride`.
+__global__ void topk_batch_kernel(const float* __restrict__ scores, long long score_stride,
+                                  const int32_t* __restrict__ steps, int step_stride,
+                                  int* __restrict__ out_ids, long long id_stride) {
+    const int tok = (int) blockIdx.x;
+    topk_select(scores + (size_t) tok * score_stride, steps + (size_t) tok * step_stride,
+                out_ids + (size_t) tok * id_stride);
+}
+
 // ================= 5. kv_gather =================
 
 __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
@@ -449,6 +512,33 @@ __global__ void kv_gather_kernel(const uint16_t* __restrict__ k_pool, const uint
     reinterpret_cast<uint2*>(v_scratch)[dst] = reinterpret_cast<const uint2*>(v_pool)[src];
 }
 
+/// The batched gathering: one token's ids into ITS OWN scratch region.
+///
+/// The region is `cap` ids wide (the capacity, not this token's width), so the regions of the tokens do not
+/// overlap and the stride between them is the capacity's size in halves.
+__global__ void kv_gather_batch_kernel(const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ ids,
+                                       long long id_stride, const int32_t* __restrict__ steps, int step_stride,
+                                       int kv_heads, int head_dim, int page_size, uint16_t* __restrict__ k_scratch,
+                                       uint16_t* __restrict__ v_scratch, long long scratch_stride) {
+    const int tok = (int) blockIdx.y;
+    const int32_t* step = steps + (size_t) tok * step_stride;
+    const long long n_ids = (long long) __ldg(step + kStepWidth);
+    const int per = head_dim / 4;
+    const long long total = n_ids * kv_heads * per;
+    const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const long long id = i / (kv_heads * (long long) per);
+    const int rem = (int) (i % (kv_heads * (long long) per));
+    const int h = rem / per, q = rem - h * per;
+    const int cell = ids[(size_t) tok * id_stride + id];
+    const long long page = (long long) table[cell / page_size];
+    const long long src = ((page * kv_heads + h) * page_size + (cell % page_size)) * (long long) per + q;
+    const long long dst = tok * scratch_stride + (id * kv_heads + h) * (long long) per + q;
+    reinterpret_cast<uint2*>(k_scratch)[dst] = reinterpret_cast<const uint2*>(k_pool)[src];
+    reinterpret_cast<uint2*>(v_scratch)[dst] = reinterpret_cast<const uint2*>(v_pool)[src];
+}
+
 // ================= 6. qsa_attend =================
 
 __device__ __forceinline__ float warp_max(float v) {
@@ -461,16 +551,18 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-/// One block per query head.  `s` holds the scores, which are then overwritten with the softmax weights.
-__global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
-                                  const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ step,
-                                 int n_head, int n_head_kv, int head_dim,
-                                 float* __restrict__ attn, float* __restrict__ weights) {
+/// THE ATTENTION, as a device body, so the single-token and the batched launches run THE SAME CODE.
+///
+/// The softmax's reduction order is the thing that must not drift between the two paths, so the batched one
+/// does not re-transcribe it.
+__device__ __forceinline__ void qsa_attend_body(const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
+                                                 const uint16_t* __restrict__ v_scratch,
+                                                 const int32_t* __restrict__ step, int h, int n_head,
+                                                 int n_head_kv, int head_dim, float* __restrict__ attn,
+                                                 float* __restrict__ weights, float* s_w) {
     const long long n_ids = (long long) __ldg(step + kStepWidth);
-    extern __shared__ float s_w[];       // CAPACITY floats (scores, then weights) + 32 for the reductions
     float* red = s_w;                    // red[0..31] live past the scores/weights: see the launch
     float* w = s_w + 32;
-    const int h = blockIdx.x;
     const int d = threadIdx.x;
     // AN EMPTY SELECTION IS HANDLED HERE, not by a host early return.  The wrapper used to check `n_ids == 0`
     // and `cudaMemsetAsync` the output, but `n_ids` is a device value now - so the branch has to be on the
@@ -532,6 +624,34 @@ __global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* _
     if (weights != nullptr) {
         for (long long j = d; j < n_ids; j += blockDim.x) weights[(size_t) h * n_ids + j] = w[j] * inv;
     }
+}
+
+__global__ void qsa_attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_scratch,
+                                  const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ step,
+                                 int n_head, int n_head_kv, int head_dim, float* __restrict__ attn,
+                                 float* __restrict__ weights) {
+    extern __shared__ float s_w[];
+    qsa_attend_body(q, k_scratch, v_scratch, step, (int) blockIdx.x, n_head, n_head_kv, head_dim, attn, weights,
+                    s_w);
+}
+
+/// The batched attention: one block per (query head, token), each over ITS OWN gathered cells.
+///
+/// The query, the gathered cells and the output are all the token's own; the shared memory is the capacity's
+/// worth of scores, exactly as in the single-token launch.
+__global__ void qsa_attend_batch_kernel(const float* __restrict__ q, long long q_stride,
+                                        const uint16_t* __restrict__ k_scratch, long long scratch_stride,
+                                        const uint16_t* __restrict__ v_scratch, const int32_t* __restrict__ steps,
+                                        int step_stride, int n_head, int n_head_kv, int head_dim,
+                                        float* __restrict__ attn, long long attn_stride,
+                                        float* __restrict__ weights, long long weights_stride) {
+    extern __shared__ float s_w[];
+    const int tok = (int) blockIdx.y;
+    const int h = (int) blockIdx.x;
+    qsa_attend_body(q + (size_t) tok * q_stride, k_scratch + tok * scratch_stride, v_scratch + tok * scratch_stride,
+                    steps + (size_t) tok * step_stride, h, n_head, n_head_kv, head_dim,
+                    attn + (size_t) tok * attn_stride, weights ? weights + (size_t) tok * weights_stride : nullptr,
+                    s_w);
 }
 
 // ================= 7. qsa_gate_apply =================
@@ -845,6 +965,19 @@ __global__ void qsa_gate_apply_f32_kernel(const float* __restrict__ attn, const 
     out[i] = (float) ((double) attn[i] * sig);
 }
 
+/// The batched gate: every token's attention times its own gate.
+__global__ void qsa_gate_apply_f32_batch_kernel(const float* __restrict__ attn, const float* __restrict__ q_full,
+                                                int n_head, int head_dim, long long attn_stride,
+                                                long long q_full_stride, float* __restrict__ out) {
+    const long long i = blockIdx.x * (long long) blockDim.x + threadIdx.x;
+    if (i >= (long long) n_head * head_dim) return;
+    const int h = (int) (i / head_dim), d = (int) (i % head_dim);
+    const int tok = (int) (blockIdx.y);
+    const double g = (double) q_full[(size_t) tok * q_full_stride + ((size_t) h * 2 * head_dim) + head_dim + d];
+    const double sig = 1.0 / (1.0 + exp(-g));
+    out[(size_t) tok * attn_stride + i] = (float) ((double) attn[(size_t) tok * attn_stride + i] * sig);
+}
+
 void qsa_gate_apply_f32(const float* attn, const float* q_full, const QsaShapes& s, float* out, void* stream) {
     validate(s, "qsa_gate_apply_f32");
     const long long n = s.n_head * s.head_dim;
@@ -861,6 +994,121 @@ void qsa_gate_apply(const float* attn, const float* q_full, const QsaShapes& s, 
                                                                               (int) s.head_dim, out);
     check_launch("qsa_gate_apply");
     if (stream == nullptr) check_sync("qsa_gate_apply");
+}
+
+// ================= the batched entry points =================
+//
+// The chunked counterpart of the five steps above: a CHUNK of tokens is scored, selected, gathered and
+// attended in one launch each, instead of one launch per token.
+//
+// THE SHAPE OF THE BATCH IS NOT A MATRIX.  A chunk's tokens are CONSECUTIVE cells, so token t sees the cells
+// 0..pos0+t and NOT 0..pos0+B-1: each token has its own `n_kv`, its own `n_bid` (and so its own incomplete
+// tail), its own selection width and its own selected cells.  Every one of those lives in the token's STEP,
+// so the batched launches read `steps + tok * step_stride` and the per-token counts come from there.
+//
+// The projections' batch IS a matrix (B rows), and that is the only part that is a plain matrix product.
+
+void qsa_index_batch(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
+                     const int32_t* steps, int step_stride, int64_t max_blocks, long long q_idx_stride,
+                     float* cell_scores, long long score_stride, int n_tokens, void* stream) {
+    validate(s, "qsa_index_batch");
+    if (steps == nullptr) fail("qsa_index_batch: steps is null");
+    if (max_blocks <= 0) fail("qsa_index_batch: max_blocks must be positive");
+    if (n_tokens <= 0) return;
+    const int threads = 32 * (int) s.idx_n_head;
+    const dim3 grid((unsigned) max_blocks, (unsigned) n_tokens);
+    qsa_index_batch_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(
+        pooled, q_idx, bias, (int) s.idx_n_head, (int) s.idx_dim, s.idx_block, q_idx_stride, steps, step_stride,
+        cell_scores, score_stride);
+    check_launch("qsa_index_batch");
+    if (stream == nullptr) check_sync("qsa_index_batch");
+}
+
+void topk_batch(const float* cell_scores, long long score_stride, const QsaShapes& s, int64_t cap,
+                const int32_t* steps, int step_stride, int32_t* ids, long long id_stride, int n_tokens,
+                void* stream) {
+    validate(s, "topk_batch");
+    if (steps == nullptr) fail("topk_batch: steps is null");
+    const int64_t width_max = qsa_selection_width(kTopkMaxCells, s);
+    if (cap < width_max) {
+        std::fprintf(stderr, "qsa: topk_batch: cap %lld < the largest possible selection width %lld\n",
+                     (long long) cap, (long long) width_max);
+        std::exit(1);
+    }
+    if (n_tokens <= 0) return;
+    topk_batch_kernel<<<(unsigned) n_tokens, TOPK_THREADS, 0, (cudaStream_t) stream>>>(
+        cell_scores, score_stride, steps, step_stride, ids, id_stride);
+    check_launch("topk_batch");
+    if (stream == nullptr) check_sync("topk_batch");
+}
+
+void kv_gather_batch(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                     const int32_t* ids, long long id_stride, const int32_t* steps, int step_stride, int64_t max_ids,
+                     const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, long long scratch_stride,
+                     int n_tokens, void* stream) {
+    validate(s, "kv_gather_batch");
+    if (steps == nullptr) fail("kv_gather_batch: steps is null");
+    if (max_ids <= 0) return;
+    if (n_tokens <= 0) return;
+    const long long total = max_ids * s.n_head_kv * (s.head_dim / 4);
+    const dim3 grid(grid_for(total, 256), (unsigned) n_tokens);
+    kv_gather_batch_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, ids, id_stride, steps, step_stride, (int) s.n_head_kv, (int) s.head_dim,
+        (int) s.page_size, k_scratch, v_scratch, scratch_stride);
+    check_launch("kv_gather_batch");
+    if (stream == nullptr) check_sync("kv_gather_batch");
+}
+
+void qsa_attend_batch(const float* q, long long q_stride, const uint16_t* k_scratch, const uint16_t* v_scratch,
+                      long long scratch_stride, const int32_t* steps, int step_stride, int64_t max_ids,
+                      const QsaShapes& s, float* attn, long long attn_stride, float* weights,
+                      long long weights_stride, int n_tokens, void* stream) {
+    validate(s, "qsa_attend_batch");
+    if (steps == nullptr) fail("qsa_attend_batch: steps is null");
+    if (max_ids <= 0) fail("qsa_attend_batch: max_ids must be positive");
+    if (n_tokens <= 0) return;
+    const size_t smem = (size_t) (max_ids + 32) * sizeof(float);
+    // per DEVICE: the opt-in is a device setting (a layer split runs this on two cards)
+    static size_t s_configured_dev[64] = {};
+    int cur_dev = 0;
+    cudaGetDevice(&cur_dev);
+    size_t& s_configured = s_configured_dev[(cur_dev >= 0 && cur_dev < 64) ? cur_dev : 0];
+    if (smem > s_configured) {
+        int dev = 0, max_shared = 0;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&max_shared, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+        max_shared = strata::smem_optin_of(max_shared);
+        if ((int) smem > max_shared) {
+            std::fprintf(stderr, "qsa: qsa_attend_batch: max_ids %lld needs %zu B of shared, over the %d B limit\n",
+                         (long long) max_ids, smem, max_shared);
+            std::exit(1);
+        }
+        const cudaError_t e =
+            cudaFuncSetAttribute(qsa_attend_batch_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem);
+        if (e != cudaSuccess) {
+            std::fprintf(stderr, "qsa: qsa_attend_batch: shared opt-in: %s\n", cudaGetErrorString(e));
+            std::exit(1);
+        }
+        s_configured = smem;
+    }
+    const dim3 grid((unsigned) s.n_head, (unsigned) n_tokens);
+    qsa_attend_batch_kernel<<<grid, (unsigned) s.head_dim, smem, (cudaStream_t) stream>>>(
+        q, q_stride, k_scratch, scratch_stride, v_scratch, steps, step_stride, (int) s.n_head, (int) s.n_head_kv,
+        (int) s.head_dim, attn, attn_stride, weights, weights_stride);
+    check_launch("qsa_attend_batch");
+    if (stream == nullptr) check_sync("qsa_attend_batch");
+}
+
+void qsa_gate_apply_f32_batch(const float* attn, const float* q_full, const QsaShapes& s, long long attn_stride,
+                               long long q_full_stride, float* out, int n_tokens, void* stream) {
+    validate(s, "qsa_gate_apply_f32_batch");
+    if (n_tokens <= 0) return;
+    const long long n = s.n_head * s.head_dim;
+    const dim3 grid(grid_for(n, 256), (unsigned) n_tokens);
+    qsa_gate_apply_f32_batch_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(
+        attn, q_full, (int) s.n_head, (int) s.head_dim, attn_stride, q_full_stride, out);
+    check_launch("qsa_gate_apply_f32_batch");
+    if (stream == nullptr) check_sync("qsa_gate_apply_f32_batch");
 }
 
 }  // namespace strata::kernels

@@ -376,4 +376,59 @@ void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tab
                      int step_stride, const float* kcur, const float* vcur, int cur_stride, int n_tokens,
                      const QsaShapes& s, void* stream, const KvHostPools* host = nullptr);
 
+// ================= THE BATCHED (CHUNKED) ENTRY POINTS =================
+//
+// The chunked counterpart of the steps above: a CHUNK of CONSECUTIVE tokens is scored, selected, gathered and
+// attended in ONE launch each, instead of one launch per token.
+//
+// **A CHUNK IS NOT A MATRIX.**  The chunk's tokens are consecutive cells, so token t sees the cells 0..pos0+t
+// and NOT 0..pos0+B-1: each token has its own `n_kv`, its own `n_bid` (and so its own incomplete tail, and its
+// own +1e9 tail bias), its own selection width and its own selected cells.  Every one of those lives in that
+// token's STEP, so the batched launches read `steps + tok * step_stride` - the SAME step buffer the
+// single-token entry points read, one row per token.
+//
+// THE STRIDES ARE EXPLICIT because every buffer here is per token: `q_idx` is (n_tokens, idx_n_head*idx_dim)
+// with `q_idx_stride` in floats, `cell_scores` is (n_tokens, n_cells) with `score_stride` in floats, `ids` is
+// (n_tokens, cap) with `id_stride` in int32, and the gathered cells are (n_tokens, cap, n_head_kv, head_dim)
+// with `scratch_stride` in halves.
+//
+// The two bodies that are EASY to get subtly wrong - the selection's tie rule and the softmax's reduction
+// order - are NOT re-transcribed here: the batched launches call the same device bodies the single-token ones
+// call, so the two paths cannot drift.
+
+/// The per-CELL indexer scores for every token of the chunk.
+///
+///   q_idx        (n_tokens, idx_n_head*idx_dim) f32, ALREADY normed and rotated
+///   steps        (n_tokens, kStepCount) i32 device
+///   cell_scores  (n_tokens, n_cells) f32, row `t` at `t * score_stride`
+///
+/// `max_blocks` is the CAPACITY (the largest number of pooled rows), not a token's `n_bid + 1`: the kernel
+/// returns for the rows a token does not have, exactly as the single-token one does.
+void qsa_index_batch(const float* pooled, const float* q_idx, const float* bias, const QsaShapes& s,
+                     const int32_t* steps, int step_stride, int64_t max_blocks, long long q_idx_stride,
+                     float* cell_scores, long long score_stride, int n_tokens, void* stream);
+
+/// The selection for every token of the chunk, each over ITS OWN row of scores.
+///
+/// `cap` must be `qsa_selection_width(kTopkMaxCells, s)`, as in the single-token entry point.
+void topk_batch(const float* cell_scores, long long score_stride, const QsaShapes& s, int64_t cap,
+                const int32_t* steps, int step_stride, int32_t* ids, long long id_stride, int n_tokens,
+                void* stream);
+
+/// The gathering for every token of the chunk, each into ITS OWN scratch region.
+void kv_gather_batch(const uint16_t* k_pool, const uint16_t* v_pool, const int32_t* page_table,
+                     const int32_t* ids, long long id_stride, const int32_t* steps, int step_stride, int64_t max_ids,
+                     const QsaShapes& s, uint16_t* k_scratch, uint16_t* v_scratch, long long scratch_stride,
+                     int n_tokens, void* stream);
+
+/// The attention for every token of the chunk, each over ITS OWN gathered cells.
+void qsa_attend_batch(const float* q, long long q_stride, const uint16_t* k_scratch, const uint16_t* v_scratch,
+                      long long scratch_stride, const int32_t* steps, int step_stride, int64_t max_ids,
+                      const QsaShapes& s, float* attn, long long attn_stride, float* weights,
+                      long long weights_stride, int n_tokens, void* stream);
+
+/// The gate for every token of the chunk: `attn * sigmoid(the query's second half)`, in f32.
+void qsa_gate_apply_f32_batch(const float* attn, const float* q_full, const QsaShapes& s, long long attn_stride,
+                               long long q_full_stride, float* out, int n_tokens, void* stream);
+
 }  // namespace strata::kernels

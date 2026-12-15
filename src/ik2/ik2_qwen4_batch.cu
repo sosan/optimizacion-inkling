@@ -124,14 +124,11 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
     strata::kernels::f32_to_f16_bulk(bs.h_norm, bs.h_norm16, (size_t) B * (size_t) ne, stream);
 
     if (is_qsa) {
-        // la atención completa: POR TOKEN.  El indexer, la selección y la recogida leen una caché que
-        // crece con el trozo, así que el orden es el del propio trozo.  Las proyecciones de K, V y Q sí se
-        // podrían lotear, pero el indexer y la selección son por query, y las QSA son cinco capas de
-        // cuarenta y una: el resto del lote es donde está el peso.
-        for (int64_t t = 0; t < B; ++t) {
-            qsa_layer_step(blas, g, w.qsa, *qsa_st, s.qsa, bs.h_norm + t * ne, bs.h_norm16 + t * ne,
-                           bs.attn_out + t * ne, pos0 + t, 0, stream);
-        }
+        // la atención completa, EN LOTE.  El trozo es una SECUENCIA: cada token ve las celdas anteriores y
+        // ninguna posterior, así que el indexer, la selección y la recogida leen los recuentos de cada token
+        // de su propio step - y por eso el lanzamiento es uno para todo el trozo y no uno por token.
+        qsa_layer_step_batch(blas, g, w.qsa, *qsa_st, bs.qsa, bs.h_norm, bs.h_norm16, bs.attn_out, pos0, B, 0,
+                              stream);
     } else {
         // la atención lineal: las proyecciones en lote y el recurrence en un kernel que camina el trozo.
         // Las dos puertas BF16 son matrices pequeñas (h_v columnas), y su GEMV multi es un bucle: no
