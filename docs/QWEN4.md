@@ -256,6 +256,36 @@ incluye **IQ3_S (21)** e **IQ1_M (29)**, con lo que el pack hermano `Qwen4-35B-A
 se puede cargar. Ojo: el MoE de ik2 usa la ruta genérica (un valor por vez) para estos dos, no un kernel
 fused como el de IQ2_XXS: la corrección está, la velocidad no.
 
+## El drafter DFlash2
+
+El drafter del README (`dflash2-q4_0-sel4.pack`, 213 MiB) entra por tres piezas:
+
+- **El pack (DF2P v1)**: `src/ik2/ik2_df2_pack.{hpp,cpp}` lo lee (magic `DF2P`, un indice de texto con las
+  lineas `cfg` de la geometria y `t` de los tensores, y el plano de datos). El lector valida la geometria
+  contra los limites del formato, asi que un pack que carga es un pack que el drafter puede correr.
+  `tests/ik2_df2_pack_test.cpp` monta un pack sintetico, lo relee y comprueba que se rechazan los
+  malformados (magic, version, taps repetidos, tamano de tensor, pack cortado).
+- **Los kernels**: `src/ik2/ik2_df2_kernels.cu` es el `dflash2.cu` del engine **verbatim** (2408 lineas): la
+  conv agrupada dinamica, la atencion de ventana sobre el anillo K/V, los cuantizadores (Q8_1 y el plano
+  int8 de la GEMM), el top-16 y el selector. Sus cabeceras (`include/strata/kernels/dflash2.hpp`,
+  `dflash2_mask.hpp`, `gfx_arch.hpp`, `pdl.hpp`, `include/strata/core/{per_device_flag,sm120_series,
+  defaults_026,emulate,dispatch_stats}.hpp`) se copiaron tal cual; `s26_tsum.cuh` vive en `src/ik2/`.
+- **El core**: `src/ik2/ik2_df2.{hpp,cu}` (el host) sube el pack a la device (las matrices cuantizadas se
+  tilean para la GEMM del drafter), reparte los buffers y hace la ronda: el contexto (los taps -> `fc` ->
+  la norma -> los anillos K/V de cada capa) y el bloque (el ancla + siete filas de mascara -> el modelo del
+  drafter -> la cabeza -> el top-16 -> el selector).
+
+**Los taps**: el drafter se condiciona al estado oculto del target. El tap de una capa es la **media de las
+hc streams de R tras el write de esa capa** (`df2_tap_rows`); es el mismo valor que da `df2_tap_gr` con el
+write pendiente, porque `R_out[c] = R[c] + bo * 2*sigmoid(inject[c]/hc)` y la media de eso es la media de R
+con el write aplicado. El modelo los graba (`qwen4_set_taps`) en las capas que declara el pack (19, 23, 27,
+31 y 35 para el Qwen4-35B-A3B) y guarda una fila por posicion.
+
+**Como se usa**: `--dflash2 <pack>` en el camino qwen4. El drafter propone 7 tokens por posicion y se
+imprimen con su probabilidad (`[123:0.81]`). Ojo: **el target todavia no los verifica en lote** (el camino
+qwen4 de ik2 decodifica de un token en token), asi que las propuestas no aceleran nada todavia: falta el
+forward multi-token del target (ver "Lo que queda").
+
 ## Lo que queda
 
 - **El prefill**: todo lo de arriba es *decode* (un token). El camino de prompt (la atención sobre toda la

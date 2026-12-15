@@ -15,6 +15,7 @@
 #include <cstring>
 
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/elementwise.hpp"
 #include "ik2_kernels.cuh"
 
 namespace ik2::df2 {
@@ -249,33 +250,36 @@ bool Drafter::context(const float* taps, int64_t n, int64_t pos0, void* stream, 
     const int tap_n = (int) g.taps.size() * g.hidden;
     // the window's reach: only the last kRing positions are in the rings
     const int64_t first = std::max<int64_t>(0, n - kRing);
-    const int m = (int) (n - first);
-    if (m <= 0) return true;
+    if (n <= first) return true;
 
-    // the positions of the rows we write (the buffer is the drafter's: a free while the stream still
-    // reads it would be a use-after-free)
-    int32_t* pos = pos_;
-    std::vector<int32_t> h_pos((size_t) m);
-    for (int i = 0; i < m; ++i) h_pos[(size_t) i] = (int32_t) (pos0 + first + i);
-    cu(cudaMemcpyAsync(pos, h_pos.data(), (size_t) m * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream),
-       "the context positions");
-
-    df2_quant_rows(taps + (size_t) first * (size_t) tap_n, tap_n, m, xqc_, xdc_, stream);
-    gemm({"fc.weight"}, {fcy_}, m, xqc_, xdc_, stream);
-    df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, m, g.hidden, g.eps, xqc_, xdc_, stream);
-
-    // the rope table of those rows
-    float* rt = rt_ctx_;
-    df2_rope_table_inv(pos, m, rope_inv_, rt, stream);
     meta_host_[18] = epoch_;
     cu(cudaMemcpyAsync(meta_, meta_host_, 32 * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream), "the meta buffer");
 
-    for (int l = 0; l < g.layers; ++l) {
-        const std::string p = "layers." + std::to_string(l) + ".";
-        gemm({(p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str()}, {kc_, vc_}, m,
-             xqc_, xdc_, stream);
-        df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt, kring_[(size_t) l], vring_[(size_t) l],
-                    kRing, m, g.kv_heads, g.eps, stream, tag_, meta_ + 18);
+    // las filas van en tandas de kRows: los buffers (la activacion, la K/V) son de una tanda
+    for (int64_t r0 = first; r0 < n; r0 += kRows) {
+        const int m = (int) std::min<int64_t>(kRows, n - r0);
+        // the positions of the rows we write (the buffer is the drafter's: a free while the stream still
+        // reads it would be a use-after-free)
+        int32_t* pos = pos_;
+        std::vector<int32_t> h_pos((size_t) m);
+        for (int i = 0; i < m; ++i) h_pos[(size_t) i] = (int32_t) (pos0 + r0 + i);
+        cu(cudaMemcpyAsync(pos, h_pos.data(), (size_t) m * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream),
+           "the context positions");
+
+        df2_quant_rows(taps + (size_t) r0 * (size_t) tap_n, tap_n, m, xqc_, xdc_, stream);
+        gemm({"fc.weight"}, {fcy_}, m, xqc_, xdc_, stream);
+        df2_rms_quant(fcy_, f32("hidden_norm.weight"), nullptr, m, g.hidden, g.eps, xqc_, xdc_, stream);
+
+        // the rope table of those rows
+        df2_rope_table_inv(pos, m, rope_inv_, rt_ctx_, stream);
+
+        for (int l = 0; l < g.layers; ++l) {
+            const std::string p = "layers." + std::to_string(l) + ".";
+            gemm({(p + "self_attn.k_proj.weight").c_str(), (p + "self_attn.v_proj.weight").c_str()}, {kc_, vc_}, m,
+                 xqc_, xdc_, stream);
+            df2_kv_ring(kc_, vc_, f32(p + "self_attn.k_norm.weight"), pos, rt_ctx_, kring_[(size_t) l],
+                        vring_[(size_t) l], kRing, m, g.kv_heads, g.eps, stream, tag_, meta_ + 18);
+        }
     }
     return true;
 }

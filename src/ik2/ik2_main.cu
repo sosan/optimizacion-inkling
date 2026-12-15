@@ -6123,7 +6123,6 @@ struct Q4Src final : ik2::qwen4::TensorSource {
 // El embedding del drafter DFlash2: el del target (el drafter comparte el vocabulario).  Los ids de los
 // tokens viven en la device (el kernel los lee de ahi), asi que bajan al host y las filas se leen como
 // las lee el propio modelo (host-side, una fila por token).
-namespace {
 ik2::qwen4::Qwen4Model* g_df2_model = nullptr;
 void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
     if (!g_df2_model) return;
@@ -6139,7 +6138,6 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
                         cudaMemcpyHostToDevice, (cudaStream_t) stream);
     }
 }
-}  // namespace
 
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
                            const std::string& df2_pack) {
@@ -6179,6 +6177,13 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     int64_t pos = 0;
     for (int t = 0; t < (int) prompt.size() && pos < cap; ++t)
         ik2::qwen4::qwen4_decode(M, prompt[t], pos++, nullptr);
+    // el prompt es contexto del drafter: sus taps van al anillo K/V
+    if (want_df2 && pos > 0) {
+        drafter.reset();
+        const float* prompt_taps = M.taps + (size_t) 0 * (size_t) M.n_taps * (size_t) g.n_embd;
+        if (!drafter.context(prompt_taps, pos, 0, nullptr, err)) die("dflash2: " + err);
+        cudaStreamSynchronize(nullptr);
+    }
     std::fflush(stdout);
 
     // greedy: the highest logit, and the token it came from
