@@ -37,6 +37,10 @@ typedef struct cublasContext* cublasHandle_t;
 
 namespace ik2::qwen4 {
 
+/// CUANTOS tokens propone la cadena del bloque MTP.  Cada paso es UNA capa (la del bloque), asi que la
+/// cadena es barata para el target, pero cada paso son las experts de una capa.
+constexpr int kMtpDepth = 4;
+
 /// What the loader needs to know beyond the file.
 struct LoadOptions {
     /// The KV cache's capacity, in cells (a cell is one token's K and V).  The QSA layers' caches are sized
@@ -107,6 +111,7 @@ struct Qwen4Model {
     // the GDN layers' recurrent state, one arena for all of them
     void* state_arena = nullptr;
     void* state_shadow = nullptr;  ///< la copia del arena que usa el snapshot de una ronda especulativa
+    float* R_shadow = nullptr;     ///< la copia de la pila residual (el drafter MTP la relee tras el rollback)
     // ---- los taps del drafter DFlash2: la media de las hc streams de R en las capas que el pack declara.
     // Una fila por posicion: [cap][n_taps][n_embd].  Vacio si el modelo no trae la residual conectora.
     float* taps = nullptr;          ///< (cap, n_taps, n_embd) los taps de cada posicion
@@ -131,6 +136,7 @@ struct Qwen4Model {
     uint16_t* mtp_res16 = nullptr;///< (hc, n_embd) su imagen FP16 (la capa la lee)
     float* mtp_logits = nullptr;///< (n_vocab) los logits de la propuesta
     float* mtp_host = nullptr;   ///< (n_embd) el buffer de host FIJADO de la embedding (la fila se lee en host)
+    int32_t* mtp_tokens = nullptr;///< (kMtpDepth) los tokens que la cadena propone (en el device)
     int64_t mtp_pos = 0;         ///< la posicion del bloque MTP: su propia secuencia
     // the device's matrix-product handle: the layers' projections and the head both need one, and it is the
     // model's because the layers run in turn
@@ -152,12 +158,26 @@ void qwen4_free(Qwen4Model& m);
 /// The MTP BLOCK's proposal: the token it predicts for the position AFTER the target's last one.
 ///
 /// `token` is the token that follows the target's last (the one to predict), and the block reads the
-/// target's residual stack (`m.R`, the state the last decode left) as the "previous hidden".  The logits
-/// land in `m.mtp_logits` (the model's buffer, n_vocab floats).
+/// target's residual stack as the "previous hidden".  The logits land in `m.mtp_logits` (the model's
+/// buffer, n_vocab floats).
+///
+/// `stack` is that residual stack ([hc][n_embd] F32): null means the target's own `m.R` (the state its
+/// last decode left).  Passing it explicitly is what lets the drafter process the tokens of a round it
+/// has just verified: the batch leaves each accepted position's stack in `m.batch.R`.
 ///
 /// The block is a DRAFTER: one token ahead.  A chain of them would be a chain of blocks, and the file has
 /// one.
-void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream);
+void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* stream);
+
+/// LA CADENA del bloque MTP: `depth` tokens propuestos, uno por paso del bloque.
+///
+/// The block chains on ITSELF: the stack it leaves is the next step's `h` (the upstream says so), so one
+/// layer (the block's) drafts several tokens and the target verifies them in one pass.
+///
+/// `target_stack` is the target's residual stack at the position of `token` (the first step reads it; the
+/// rest read the block's own).  `out` is the device buffer of the proposed tokens (at least `depth` ints).
+void qwen4_mtp_chain(Qwen4Model& m, int token, const float* target_stack, int depth, int32_t* out,
+                     void* stream);
 
 /// Turns on the drafter's taps: the layers whose residual stack the drafter reads (the pack's `taps`).
 /// The model allocates one row of `n_taps` vectors per position (up to `cap` positions) and records

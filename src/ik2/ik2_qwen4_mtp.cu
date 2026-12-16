@@ -80,9 +80,40 @@ __global__ void mtp_f16_to_f32_kernel(const uint16_t* __restrict__ src, float* _
     dst[i] = __half2float(__ushort_as_half(src[i]));
 }
 
+/// EL ARGMAX de los logits del bloque, en el device (una cadena son varios pasos, y una ida y vuelta al
+/// host por paso costaria mas que el paso).  Un bloque, una reduccion.
+__global__ void mtp_argmax_kernel(const float* __restrict__ logits, int64_t n, int* __restrict__ out) {
+    __shared__ float wv[32];
+    __shared__ int wi[32];
+    float v = -3.0e38f;
+    int idx = 0;
+    for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
+        const float x = logits[i];
+        if (x > v) { v = x; idx = (int) i; }
+    }
+    // the reduction: each warp picks its best, then one warp over the warps
+    for (int o = 16; o > 0; o >>= 1) {
+        const float other = __shfl_xor_sync(0xffffffffu, v, o);
+        const int oidx = __shfl_xor_sync(0xffffffffu, idx, o);
+        if (other > v) { v = other; idx = oidx; }
+    }
+    if ((threadIdx.x & 31) == 0) { wv[threadIdx.x >> 5] = v; wi[threadIdx.x >> 5] = idx; }
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float v2 = threadIdx.x < (int) ((blockDim.x + 31) / 32) ? wv[threadIdx.x] : -3.0e38f;
+        int i2 = threadIdx.x < (int) ((blockDim.x + 31) / 32) ? wi[threadIdx.x] : 0;
+        for (int o = 16; o > 0; o >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, v2, o);
+            const int oidx = __shfl_xor_sync(0xffffffffu, i2, o);
+            if (other > v2) { v2 = other; i2 = oidx; }
+        }
+        if (threadIdx.x == 0) *out = i2;
+    }
+}
+
 }  // namespace
 
-/// THE MTP BLOCK'S PROPOSAL (the qwen4exp one: the in-file tail).
+/// THE MTP BLOCK'S STEP: one token of the chain.
 ///
 /// The block is a full-attention layer whose input is the JOIN of the next token's embedding and the
 /// previous token's residual stack:
@@ -96,11 +127,12 @@ __global__ void mtp_f16_to_f32_kernel(const uint16_t* __restrict__ src, float* _
 ///
 /// The upstream (llama.cpp's qwen4exp, src/models/qwen4exp.cpp `graph_mtp`) does exactly this, and the
 /// block's residual stack is what the NEXT draft step would read as its `h`.
-void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream) {
+void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* stream) {
     if (!m.has_mtp || !m.mtp_w.valid()) return;
     const Geometry& g = m.g;
     const int64_t ne = g.n_embd, hc = g.hc;
     cudaStream_t st = (cudaStream_t) stream;
+    const float* R = stack ? stack : m.R;   // la pila del target en la posicion del token
 
     // ---- the embedding, read on the HOST (as the decode does: the table does not fit beside the layers).
     // El buffer de host es FIJADO y del modelo: un vector local moriria antes de que la copia asincrona
@@ -119,7 +151,7 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream) {
         strata::kernels::f32_to_f16_bulk(tmp, m.mtp_h16, ne, st);
     }
     // ---- h_norm: the stack's norm, PER STREAM
-    mtp_stack_norm_kernel<<<(unsigned) hc, 256, 0, st>>>(m.R, m.mtp_w.hnorm, (float) g.rms_eps, ne, m.mtp_res,
+    mtp_stack_norm_kernel<<<(unsigned) hc, 256, 0, st>>>(R, m.mtp_w.hnorm, (float) g.rms_eps, ne, m.mtp_res,
                                                         m.mtp_res16);
     // ---- concat: [e_norm ; h_norm_c] per stream
     mtp_concat_kernel<<<(unsigned) ((hc * 2 * ne + 255) / 256), 256, 0, st>>>(m.mtp_h16, m.mtp_res16, ne,
@@ -143,6 +175,39 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream) {
                                  (float) g.rms_eps, gs, m.scratch.gr, m.mtp_h, nullptr, st);
         strata::kernels::f32_to_f16_bulk(m.mtp_h, m.mtp_h16, ne, st);
         k::gemm16(m.blas, m.head, (int) g.n_vocab, (int) ne, m.mtp_h16, 1, m.mtp_logits, (int) g.n_vocab);
+    }
+    // el bloque ha procesado un token: su propia secuencia avanza
+    ++m.mtp_pos;
+}
+
+/// LA CADENA DEL BLOQUE MTP.
+///
+/// El bloque se encadena SOBRE SI MISMO: su salida (la pila residual que deja el mixer de cabeza) es el
+/// `h` del paso siguiente - el upstream lo dice explicitamente ("the next draft step reads this residual
+/// as its h", llama.cpp's qwen4exp graph_mtp).  Asi una sola capa (la del bloque) propone VARIOS tokens,
+/// y el target los verifica de una vez.
+///
+/// El primer paso lee la pila del TARGET (la que su ultimo decode dejo); los siguientes leen la pila
+/// del propio bloque.  `out` recibe los tokens propuestos (el device), `depth` cuantos.
+///
+/// El bloque es un drafter: un token por capa, y la capa es UNA de las cuarenta del target.
+void qwen4_mtp_chain(Qwen4Model& m, int token, const float* target_stack, int depth, int32_t* out,
+                     void* stream) {
+    if (!m.has_mtp || !m.mtp_w.valid() || depth <= 0) return;
+    cudaStream_t st = (cudaStream_t) stream;
+    int tok = token;
+    int32_t host_tok = 0;
+    for (int k = 0; k < depth; ++k) {
+        // el stack: el del target en el primer paso, el del bloque en los demas (el bloque se encadena
+        // sobre si mismo)
+        const float* stack = (k == 0) ? target_stack : m.mtp_R;
+        qwen4_mtp_propose(m, tok, stack, st);
+        // el token propuesto: el argmax de los logits del bloque, en el device
+        mtp_argmax_kernel<<<1, 256, 0, st>>>(m.mtp_logits, m.g.n_vocab, out + k);
+        // el siguiente paso lo necesita en el host (la embedding se lee por id, en host)
+        cudaMemcpyAsync(&host_tok, out + k, sizeof(int32_t), cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        tok = (int) host_tok;
     }
 }
 

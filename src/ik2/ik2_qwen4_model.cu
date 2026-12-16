@@ -846,6 +846,8 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             void* mh = nullptr;
             ok &= mapped_alloc(&mh, nb * 4) == cudaSuccess;
             m.mtp_host = (float*) mh;
+            // los tokens de la cadena: depth+1 (la cadena rehecha, tras el rollback, llega a n+1 pasos)
+            ok &= cudaMalloc(&m.mtp_tokens, (uint64_t) (kMtpDepth + 1) * 4) == cudaSuccess;
             for (void* p : {(void*) m.mtp_R, (void*) m.mtp_h, (void*) m.mtp_h16, (void*) m.mtp_concat,
                             (void*) m.mtp_res, (void*) m.mtp_res16, (void*) m.mtp_logits})
                 m.owned.push_back(p);
@@ -857,6 +859,12 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
                 return false;
             }
             m.owned.push_back(m.R);
+            // su copia para el snapshot (el drafter MTP la relee tras el rollback)
+            if (cudaMalloc(&m.R_shadow, (uint64_t) g.hc * (uint64_t) g.n_embd * 4) != cudaSuccess) {
+                err = "the residual stack's shadow could not be allocated";
+                return false;
+            }
+            m.owned.push_back(m.R_shadow);
         }
         (void) row;
     }
@@ -975,28 +983,60 @@ void qwen4_free(Qwen4Model& m) {
     m.state_arena = nullptr;
 }
 
+/// UNA CAPA QSA: su estado del indexer (el paso, la cola y las filas poolables alrededor de n_bid).
+///
+/// Su propia funcion porque el bloque MTP tiene una capa QSA mas, con su propio estado: el drafter corre
+/// su propia secuencia, y una ronda especulativa que no se acepte tiene que devolverla.
+void snapshot_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    QsaLayerState& st = Ly.qsa;
+    if (!st.k_pool || !Ly.snap) return;
+    if (!st.host_step) return;   // sin copia de host no hay cuenta que copiar
+    const int64_t n_bid = st.host_step[2];
+    Ly.snap_n_bid = n_bid;
+    uint8_t* p = (uint8_t*) Ly.snap;
+    cudaMemcpyAsync(p, st.step, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
+    p += strata::kernels::qsa_step_bytes();
+    cudaMemcpyAsync(p, st.indexer.tail, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
+                    cudaMemcpyDeviceToDevice, cs);
+    p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
+    cudaMemcpyAsync(p, st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim,
+                    (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) * (uint64_t) m.g.idx_key_dim * 4,
+                    cudaMemcpyDeviceToDevice, cs);
+}
+
+void restore_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    QsaLayerState& st = Ly.qsa;
+    if (!st.k_pool || !Ly.snap) return;
+    uint8_t* p = (uint8_t*) Ly.snap;
+    // el n_bid que hay que usar es el que GUARDÓ el snapshot, no el de ahora: el lote pudo completar
+    // bloques más, y las filas que hay que devolver están alrededor del n_bid viejo.
+    cudaMemcpyAsync(st.step, p, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
+    const int64_t n_bid = Ly.snap_n_bid;
+    p += strata::kernels::qsa_step_bytes();
+    cudaMemcpyAsync(st.indexer.tail, p, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
+                    cudaMemcpyDeviceToDevice, cs);
+    p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
+    cudaMemcpyAsync(st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim, p,
+                    (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) *
+                        (uint64_t) m.g.idx_key_dim * 4,
+                    cudaMemcpyDeviceToDevice, cs);
+}
+
 bool qwen4_snapshot(Qwen4Model& m, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     // los estados recurrentes: el arena entero, en una sola copia
     if (m.state_arena && m.state_arena_bytes)
         cudaMemcpyAsync(m.state_shadow, m.state_arena, m.state_arena_bytes, cudaMemcpyDeviceToDevice, cs);
-    // el estado del indexer de cada capa QSA: el paso, la cola y las filas poolables alrededor de n_bid
-    for (Qwen4Layer& Ly : m.layers) {
-        QsaLayerState& st = Ly.qsa;
-        if (!st.k_pool || !Ly.snap) continue;
-        if (!st.host_step) continue;   // sin copia de host no hay cuenta que copiar
-        const int64_t n_bid = st.host_step[2];
-        Ly.snap_n_bid = n_bid;
-        uint8_t* p = (uint8_t*) Ly.snap;
-        cudaMemcpyAsync(p, st.step, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
-        p += strata::kernels::qsa_step_bytes();
-        cudaMemcpyAsync(p, st.indexer.tail, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
-                        cudaMemcpyDeviceToDevice, cs);
-        p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
-        cudaMemcpyAsync(p, st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim,
-                        (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) * (uint64_t) m.g.idx_key_dim * 4,
-                        cudaMemcpyDeviceToDevice, cs);
-    }
+    // la pila residual: el drafter MTP la relee tras el rollback (su cadena arranca en el ancla)
+    if (m.R && m.R_shadow)
+        cudaMemcpyAsync(m.R_shadow, m.R, (uint64_t) m.g.hc * (uint64_t) m.g.n_embd * 4, cudaMemcpyDeviceToDevice,
+                        cs);
+    // el estado del indexer de cada capa QSA
+    for (Qwen4Layer& Ly : m.layers) snapshot_qsa_layer(m, Ly, stream);
+    // y el del bloque MTP
+    if (m.has_mtp) snapshot_qsa_layer(m, m.mtp, stream);
     return true;
 }
 
@@ -1004,23 +1044,11 @@ void qwen4_restore(Qwen4Model& m, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     if (m.state_arena && m.state_arena_bytes)
         cudaMemcpyAsync(m.state_arena, m.state_shadow, m.state_arena_bytes, cudaMemcpyDeviceToDevice, cs);
-    for (Qwen4Layer& Ly : m.layers) {
-        QsaLayerState& st = Ly.qsa;
-        if (!st.k_pool || !Ly.snap) continue;
-        uint8_t* p = (uint8_t*) Ly.snap;
-        // el n_bid que hay que usar es el que GUARDÓ el snapshot, no el de ahora: el lote pudo completar
-        // bloques más, y las filas que hay que devolver están alrededor del n_bid viejo.
-        cudaMemcpyAsync(st.step, p, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
-        const int64_t n_bid = Ly.snap_n_bid;
-        p += strata::kernels::qsa_step_bytes();
-        cudaMemcpyAsync(st.indexer.tail, p, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
-                        cudaMemcpyDeviceToDevice, cs);
-        p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
-        cudaMemcpyAsync(st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim, p,
-                        (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) *
-                            (uint64_t) m.g.idx_key_dim * 4,
-                        cudaMemcpyDeviceToDevice, cs);
-    }
+    if (m.R && m.R_shadow)
+        cudaMemcpyAsync(m.R, m.R_shadow, (uint64_t) m.g.hc * (uint64_t) m.g.n_embd * 4, cudaMemcpyDeviceToDevice,
+                        cs);
+    for (Qwen4Layer& Ly : m.layers) restore_qsa_layer(m, Ly, stream);
+    if (m.has_mtp) restore_qsa_layer(m, m.mtp, stream);
 }
 
 void qwen4_reset(Qwen4Model& m, void* stream) {

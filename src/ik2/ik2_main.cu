@@ -6212,6 +6212,11 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     int df2_total = 0, df2_accepted = 0;
     std::vector<float> logits((size_t) g.n_vocab), row((size_t) g.n_vocab);
     int emitted = 0;
+    // ---- el bloque MTP como drafter: una CADENA de propuestas (una por paso del bloque), que el target
+    // verifica en un solo lote.  El bloque necesita la pila del target en la posicion del token que
+    // procesa, asi que su ronda va DESPUES del decode del target (el final del bucle).
+    const bool use_mtp = M.has_mtp;
+    int mtp_total = 0, mtp_accepted = 0;
     while (emitted < gen && pos < cap) {
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
         int best = 0;
@@ -6284,10 +6289,79 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         ik2::qwen4::qwen4_decode(M, best, pos++, nullptr);
         std::printf("%d ", best);
         ++emitted;
+
+        // ---- EL MTP: su ronda va aqui, DESPUES del decode del target, porque el bloque procesa un token
+        // con la pila del target en la posicion de ESE token - que es la que el decode acaba de dejar.
+        //
+        // La cadena propone D1 (la posicion siguiente), D2, D3...; el target los verifica en un solo
+        // lote.  La primera comparacion es GRATIS: la prediccion del target para la posicion siguiente
+        // son sus propios logits (los del decode que acabamos de hacer).
+        if (use_mtp && pos + 1 <= cap) {
+            ++mtp_total;
+            const int depth = (int) ik2::qwen4::kMtpDepth;
+            if (pos + depth <= cap) {
+                // ---- (A) LA CADENA: el bloque procesa el ancla (el token que el target acaba de decodificar)
+                // con la pila del target en su posicion, y se encadena sobre si mismo.
+                ik2::qwen4::qwen4_mtp_chain(M, best, M.R, depth, M.mtp_tokens, nullptr);
+                cudaDeviceSynchronize();
+                std::vector<int32_t> drafts((size_t) depth);
+                cudaMemcpy(drafts.data(), M.mtp_tokens, (size_t) depth * 4, cudaMemcpyDeviceToHost);
+                for (int d = 0; d < depth; ++d) std::printf("[%d]", drafts[(size_t) d]);
+
+                // ---- (B) LA VERIFICACION.  La primera comparacion es GRATIS: la prediccion del target para
+                // la posicion siguiente son sus propios logits (los del decode que acabamos de hacer).
+                int n = 0;
+                cudaMemcpy(row.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
+                int pred = 0;
+                for (size_t v = 1; v < row.size(); ++v)
+                    if (row[v] > row[pred]) pred = (int) v;
+                if (pred == drafts[0]) {
+                    // el primero coincide: el target verifica el resto en un solo lote
+                    ik2::qwen4::qwen4_snapshot(M, nullptr);
+                    ik2::qwen4::qwen4_decode_batch(M, drafts.data(), depth, pos, nullptr);
+                    cudaDeviceSynchronize();
+                    n = 1;
+                    for (int k = 1; k < depth; ++k) {
+                        cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, k - 1), (size_t) g.n_vocab * 4,
+                                   cudaMemcpyDeviceToHost);
+                        int p2 = 0;
+                        for (size_t v = 1; v < row.size(); ++v)
+                            if (row[v] > row[p2]) p2 = (int) v;
+                        if (p2 != drafts[(size_t) k]) break;
+                        ++n;
+                    }
+                    ik2::qwen4::qwen4_restore(M, nullptr);
+                }
+
+                // ---- (C) EL ESTADO DEL MTP.  Su KV es su propia secuencia, y tiene que llevar la cuenta de
+                // los tokens ACEPTADOS (el ancla y los n aceptados): la cadena se vuelve a hacer con
+                // n+1 pasos tras el rollback, y su ultima salida es la propuesta de la ronda siguiente.
+                ik2::qwen4::qwen4_mtp_chain(M, best, M.R, n + 1, M.mtp_tokens, nullptr);
+                cudaDeviceSynchronize();
+
+                if (n > 0) {
+                    // los n aceptados se decodifican (el target), y sus logits salen del lote
+                    ik2::qwen4::qwen4_decode_batch(M, drafts.data(), n, pos, nullptr);
+                    cudaDeviceSynchronize();
+                    for (int d = 0; d < n; ++d) {
+                        std::printf("%d ", drafts[(size_t) d]);
+                        ++emitted;
+                        ++mtp_accepted;
+                    }
+                    pos += n;
+                    // el logit siguiente: la fila (n-1) del lote, en el buffer que lee el bucle
+                    cudaMemcpyAsync(M.logits, ik2::qwen4::qwen4_batch_logits(M, n - 1), (size_t) g.n_vocab * 4,
+                                    cudaMemcpyDeviceToDevice, nullptr);
+                    cudaDeviceSynchronize();
+                }
+            }
+        }
         std::fflush(stdout);
     }
     if (want_df2)
         std::printf("\nmaya-ik2: dflash2 propuso %d tokens, el target acepto %d\n", df2_total, df2_accepted);
+    if (use_mtp)
+        std::printf("\nmaya-ik2: el bloque MTP propuso %d tokens, el target acepto %d\n", mtp_total, mtp_accepted);
     std::printf("\nprompt: %zu tokens; %d generated\n", prompt.size(), gen);
     ik2::qwen4::qwen4_free(M);
 }
