@@ -260,6 +260,12 @@ target_include_directories(ik2_qwen4_chunk_equiv_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_chunk_equiv_test COMMAND ik2_qwen4_chunk_equiv_test)
 
+# la semantica del lote del QSA: cada token de un trozo se puntua como lo puntuaria el camino de un token
+add_executable(ik2_qwen4_qsa_batch_test tests/ik2_qwen4_qsa_batch_test.cpp)
+target_include_directories(ik2_qwen4_qsa_batch_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_qsa_batch_test COMMAND ik2_qwen4_qsa_batch_test)
+
 add_executable(ik2_qwen4_mtp_test tests/ik2_qwen4_mtp_test.cpp)
 target_include_directories(ik2_qwen4_mtp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_mtp_test COMMAND ik2_qwen4_mtp_test)
