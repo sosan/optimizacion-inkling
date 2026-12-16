@@ -73,7 +73,8 @@ __global__ void silu_mul_f16_kernel(const float* __restrict__ gate, const float*
     const float g = gate[i];
     const float v = g * up[i];
     out[i] = v;
-    out16[i] = __float_as_half(v);
+    // la MISMA conversion que usa el resto del motor (`f2h`): redondeo a mas cercano, par
+    out16[i] = __half_as_ushort(__float2half_rn(v));
 }
 
 }  // namespace
