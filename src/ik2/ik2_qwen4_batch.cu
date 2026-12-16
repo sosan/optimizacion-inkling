@@ -243,7 +243,8 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         cudaMemsetAsync(s.experts.acc, 0, (size_t) B * (size_t) ne * 4, (cudaStream_t) stream);
         experts_run_grouped(blas, g, w.experts, bs.host_pairs, bs.host_groups, n_groups, s.experts.pair_token,
                             s.experts.pair_slot, bs.weights, bs.f_norm16, s.experts.xg,
-                            (int32_t) (B * g.n_expert_used), s.experts.acc, s.experts, stream);
+                            (int32_t) (B * g.n_expert_used), s.experts.acc, s.experts, s.pool, s.layer_index,
+                            stream);
     }
     // la contribución del ruteado se SUMA a la del compartido
     {

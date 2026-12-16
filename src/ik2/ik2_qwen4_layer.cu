@@ -71,7 +71,7 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
     // router's picks, it runs for every token.
     cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
     experts_run(blas, g, w.experts, s.moe.ids, s.moe.weights, g.n_expert_used, s.f_norm, s.f_norm16, s.experts,
-                stream);
+                s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
 
     // ---- the second residual
@@ -124,7 +124,7 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
     moe_shared_expert(blas, g, w.moe, s.h_norm, s.h_norm16, s.moe, s.moe_out, stream);
     cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
     experts_run(blas, g, w.experts, s.moe.ids, s.moe.weights, g.n_expert_used, s.h_norm, s.h_norm16, s.experts,
-                stream);
+                s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
 
     // ---- el write-back del MoE

@@ -93,6 +93,10 @@ struct Qwen4Model {
     int64_t taps_cap = 0;           ///< las posiciones que caben
     int n_taps = 0;                 ///< los taps por posicion (las capas del pack)
     std::vector<int> tap_slot;      ///< por capa: su slot de tap (-1 si la capa no es un tap)
+    // ---- el pool de los expertos ruteados en VRAM: sin el, cada token copia sus expertos del fichero
+    // mapeado por PCIe.  Vacio cuando no cabe (o cuando el entorno lo desactiva).
+    ExpertPool pool;
+    void* pool_base = nullptr;   ///< la reserva del pool (n_slots * slot_bytes)
     // the device's matrix-product handle: the layers' projections and the head both need one, and it is the
     // model's because the layers run in turn
     cublasHandle_t blas = nullptr;

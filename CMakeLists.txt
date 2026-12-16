@@ -272,6 +272,13 @@ target_include_directories(ik2_qwen4_qsa_batch_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_qsa_batch_test COMMAND ik2_qwen4_qsa_batch_test)
 
+# el pool de los expertos en VRAM: que un acierto no copia, que la eviction funciona y que la clave es
+# (capa, experto)
+add_executable(ik2_qwen4_expert_pool_test tests/ik2_qwen4_expert_pool_test.cpp)
+target_include_directories(ik2_qwen4_expert_pool_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_expert_pool_test COMMAND ik2_qwen4_expert_pool_test)
+
 add_executable(ik2_qwen4_mtp_test tests/ik2_qwen4_mtp_test.cpp)
 target_include_directories(ik2_qwen4_mtp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_mtp_test COMMAND ik2_qwen4_mtp_test)

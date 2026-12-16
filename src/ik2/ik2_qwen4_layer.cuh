@@ -93,6 +93,10 @@ struct LayerScratch {
     float* inject = nullptr;        ///< (hc) la inyección por stream que deja `gr_read`
     strata::kernels::GrWorkspace gr; ///< el workspace de `gr_read`, tallado de gr_raw una sola vez
     void* gr_raw = nullptr;         ///< el buffer del que se talló `gr`
+    // ---- el pool de expertos en VRAM: el modelo lo tiene, la capa lo usa.  `layer_index` es la capa que
+    // se esta ejecutando (la otra mitad de la clave del pool: el mismo id de experto en otra capa es otro).
+    ExpertPool* pool = nullptr;
+    int layer_index = 0;
 };
 
 /// The bytes one layer's scratch needs on the device.

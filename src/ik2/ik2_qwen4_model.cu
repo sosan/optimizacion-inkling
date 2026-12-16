@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <cuda_runtime.h>
@@ -571,6 +572,52 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
 
 }  // namespace
 
+/// THE EXPERTS' VRAM POOL.  Without it, every token copies its experts over PCIe from the mmapped file -
+/// 320 copies of ~1.3 MB for a 40-layer model, and the copy is from pageable memory, so it stages and
+/// blocks.  The pool holds the experts' QUANTIZED bytes (their FP16 image would be five times bigger than
+/// the whole budget) and the dequantizer reads the slot.
+///
+/// THE BUDGET.  `IK2_EXPERT_VRAM_GB` sets it explicitly (0 = auto).  Auto takes a quarter of the VRAM that
+/// is free once the weights are in, capped at 4 GiB - enough for a few hundred experts, which is the hot
+/// set of a few layers.  A pool that does not fit is not an error: the model runs without it, exactly as
+/// before.
+void alloc_expert_pool(Qwen4Model& m) {
+    if (m.g.n_expert <= 0 || m.g.n_layers <= 0) return;
+    const ExpertWeights& w = m.layers[0].w.experts;
+    if (w.stride == 0 || w.n_expert <= 0) return;
+    const uint64_t slot_bytes = 3ull * w.stride;
+
+    // the budget, in bytes
+    size_t free_bytes = 0, total_bytes = 0;
+    if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) return;
+    size_t budget = 0;
+    if (const char* env = std::getenv("IK2_EXPERT_VRAM_GB")) {
+        const double gb = std::atof(env);
+        if (gb > 0) budget = (size_t) (gb * 1073741824.0);
+    } else {
+        budget = free_bytes / 4;                 // a quarter of what is free
+        if (budget > (size_t) (4ull * 1073741824ull)) budget = (size_t) (4ull * 1073741824ull);
+    }
+    if (budget < slot_bytes) return;            // not even one expert fits
+
+    int n_slots = (int) (budget / slot_bytes);
+    // a cap on the slot count: 100k slots would be absurd for a 24 GB card.
+    if (n_slots > 4096) n_slots = 4096;
+    if (n_slots < 1) return;
+
+    void* base = nullptr;
+    if (cudaMalloc(&base, (size_t) n_slots * slot_bytes) != cudaSuccess) {
+        // does not fit: the model runs without the pool
+        return;
+    }
+    m.pool_base = base;
+    m.pool.init((int) m.g.n_layers, (int) m.g.n_expert, n_slots, slot_bytes,
+                [](void* dst, const void* src, size_t bytes, void* stream) {
+                    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                });
+    m.pool.set_base(base);
+}
+
 bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& opt, Qwen4Model& m, std::string& err) {
     m.g = g;
     m.layers.resize((size_t) g.n_layers);
@@ -738,6 +785,7 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         (void) row;
     }
     if (!alloc_scratch(m, err)) return false;
+    alloc_expert_pool(m);
     return true;
 }
 
@@ -786,6 +834,12 @@ void qwen4_free(Qwen4Model& m) {
     if (m.blas) {
         cublasDestroy(m.blas);
         m.blas = nullptr;
+    }
+    // el pool de expertos: su reserva es suya
+    m.pool.release();
+    if (m.pool_base) {
+        cudaFree(m.pool_base);
+        m.pool_base = nullptr;
     }
     for (void* p : m.owned)
         if (p) cudaFree(p);
@@ -918,6 +972,9 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
 
     for (int64_t l = 0; l < m.g.n_layers; ++l) {
         Qwen4Layer& Ly = m.layers[(size_t) l];
+        // el pool de expertos: la capa necesita saber cuál es (la clave del pool es (capa, experto))
+        m.scratch.pool = &m.pool;
+        m.scratch.layer_index = (int) l;
         if (hc) {
             layer_step_hc(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.R, pos, 0,
                           (float) m.g.rms_eps, stream);
@@ -970,6 +1027,9 @@ void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, v
     // ---- las capas
     for (int64_t l = 0; l < m.g.n_layers; ++l) {
         Qwen4Layer& Ly = m.layers[(size_t) l];
+        // el pool de expertos: la capa necesita saber cuál es (la clave del pool es (capa, experto))
+        m.scratch.pool = &m.pool;
+        m.scratch.layer_index = (int) l;
         layer_step_batch(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.batch, B, m.batch.R,
                          pos0, (float) m.g.rms_eps, stream);
         // el tap del drafter de cada token de la capa: la media de sus hc streams, lo mismo que graba el

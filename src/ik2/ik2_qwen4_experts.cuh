@@ -34,6 +34,7 @@ typedef struct cublasContext* cublasHandle_t;
 
 #include "strata/core/layout.hpp"
 
+#include "ik2_qwen4_expert_pool.cuh"
 #include "ik2_qwen4_geom.cuh"
 #include "ik2_qwen4_moe_group.hpp"
 
@@ -150,8 +151,13 @@ inline bool expert_type_supported(uint32_t gguf_type) {
 ///
 /// `x` is the F32 activation the experts read and `x16` its FP16 image - the same pair the shared expert
 /// takes, because both read the residual stream.
+///
+/// `pool` is the VRAM pool of the experts (null: the expert is copied into the scratch, as it always was)
+/// and `layer` the layer's index, which is half of the pool's key: the same expert id in another layer is
+/// another expert.
 void experts_run(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w, const int* ids, const float* weights,
-                 int k, const float* x, const uint16_t* x16, ExpertScratch& s, void* stream);
+                 int k, const float* x, const uint16_t* x16, ExpertScratch& s, ExpertPool* pool, int layer,
+                 void* stream);
 
 /// THE GROUPED run for a WHOLE CHUNK: `groups` names the chunk's experts, and each distinct expert is
 /// copied and expanded ONCE and serves every token that chose it.
@@ -163,6 +169,6 @@ void experts_run(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w,
 void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w, const MoePair* pairs,
                           const MoeGroup* groups, int32_t n_groups, const int32_t* pair_token,
                           const int32_t* pair_slot, const float* weights, const uint16_t* x16, uint16_t* xg,
-                          int32_t n_pairs, float* acc, ExpertScratch& s, void* stream);
+                          int32_t n_pairs, float* acc, ExpertScratch& s, ExpertPool* pool, int layer, void* stream);
 
 }  // namespace ik2::qwen4
