@@ -38,6 +38,8 @@ set(STRATA_KERNEL_SOURCES
   src/kernels/cuda/gr.cu
   src/kernels/cuda/native_gr_norm.cu
   src/kernels/cuda/native_gr_postops.cu
+  # el vector de control sobre la pila residual (seam 5.6)
+  src/kernels/cuda/cvec.cu
   # el drafter DFlash2: la conv agrupada dinamica, la atencion de ventana, los cuantizadores y el selector.
   src/ik2/ik2_df2_kernels.cu
   src/ik2/ik2_df2_pdl.cu
@@ -83,6 +85,7 @@ target_include_directories(inkling_custom_kernels PUBLIC
 add_executable(inkling-custom-engine
   src/ik2/ik2_main.cu
   src/ik2/ik2_df2.cu
+  src/ik2/ik2_cvec.cu
   src/ik2/ik2_draft.cu
   src/ik2/ik2_qwen4.cu
   src/ik2/ik2_qwen4_gdn.cu

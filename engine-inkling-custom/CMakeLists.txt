@@ -28,6 +28,8 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/gr.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/native_gr_norm.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/native_gr_postops.cu"
+  # el vector de control sobre la pila residual (seam 5.6): la proyeccion o la adicion.
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/cvec.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/rope.cu"
   # el drafter DFlash2 (la conv agrupada dinamica, la atencion de ventana, los cuantizadores y el selector).
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2_kernels.cu"
@@ -51,6 +53,7 @@ add_library(inkling_custom_kernels STATIC
   # el drafter DFlash2: el lector del pack DF2P y el core (la ronda que propone).
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2_pack.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_cvec.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_geom.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_bind.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ngram.cpp"

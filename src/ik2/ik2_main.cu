@@ -35,6 +35,7 @@
 #include "ik2_qwen4_bind.cuh"
 #include "ik2_qwen4_geom.cuh"
 #include "ik2_qwen4_model.cuh"
+#include "ik2_cvec.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -6140,7 +6141,8 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
 }
 
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
-                           const std::string& df2_pack) {
+                           const std::string& df2_pack, const std::string& cvec_path, int cvec_mode, int cvec_first,
+                           int cvec_last) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6158,6 +6160,17 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                 (int) g.n_vocab, S.files.size());
 
     const int64_t cap = opt.max_cells;
+
+    // ---- el vector de control (seam 5.6): el GGUF de direcciones, proyectadas fuera de la pila
+    // residual.  Sin el, el modelo corre igual: `covers` es falso y la pila no se toca.
+    if (!cvec_path.empty()) {
+        const ik2::qwen4::CvecMode mode = cvec_mode ? ik2::qwen4::CvecMode::kAdd : ik2::qwen4::CvecMode::kProject;
+        if (!ik2::qwen4::qwen4_load_cvec(cvec_path, mode, cvec_first, cvec_last, g.n_layers, g.n_embd, g.hc, err))
+            die("cvec: " + err);
+        std::printf("maya-ik2: vector de control %s: modo %s, capas %d..%d\n", cvec_path.c_str(),
+                    cvec_mode ? "add" : "project", cvec_first > 0 ? cvec_first : 1,
+                    cvec_last > 0 ? cvec_last : (int) g.n_layers - 1);
+    }
 
     // ---- el drafter DFlash2 (opcional): el pack, los taps del target y la ronda de propuestas
     ik2::df2::Drafter drafter;
@@ -6283,6 +6296,10 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 
 int main(int argc, char** argv) {
     std::string model, toks, dump, draft_path, df2_pack;
+    // el vector de control (el seam 5.6): el GGUF, el modo y el rango de capas
+    std::string cvec_path;
+    int cvec_mode = 0;   // 0 = project (el del paquete de projection de llama.cpp), 1 = add
+    int cvec_first = 0, cvec_last = 0;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     bool serve = false, serve_engine = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
@@ -6316,6 +6333,12 @@ int main(int argc, char** argv) {
         }
         else if (a == "--draft") draft_path = next();
         else if (a == "--dflash2") df2_pack = next();   // el pack DF2P del drafter DFlash2
+        else if (a == "--cvec") cvec_path = next();     // el GGUF del vector de control
+        else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
+        else if (a == "--cvec-layers") {                 // el rango de capas que sigue
+            cvec_first = std::atoi(next().c_str());
+            cvec_last = std::atoi(next().c_str());
+        }
         else if (a == "--serve") serve = true;
         else if (a == "--serve-ik2") serve = true, serve_engine = false;
         else if (a == "--eos") {
@@ -6390,7 +6413,7 @@ int main(int argc, char** argv) {
         const std::string summary = ik2::qwen4::probe(*S.files[0], d, err);
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
-        ik2_qwen4_run(S, prompt, gen, ctx, df2_pack);
+        ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last);
         return 0;
     }
     const std::string a = "inkling2.";

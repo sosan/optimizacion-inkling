@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include "ik2_kernels.cuh"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gr.hpp"
 
@@ -129,6 +130,12 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
 
     // ---- el write-back del MoE
     gr_write(R, s.moe_out, s.inject, gs, R, stream);
+
+    // ---- el vector de control: DESPUES del write del FFN (la referencia: build_cvec, justo detras del
+    // segundo build_hc_combine).  Sin vector cargado, `covers` es falso y no se toca la pila.
+    if (strata::kernels::cvec().covers(s.layer_index)) {
+        strata::kernels::cvec_apply(R, s.layer_index, 1, (int64_t) g.hc * ne, nullptr, 0, nullptr, 0, false, stream);
+    }
 }
 
 }  // namespace ik2::qwen4

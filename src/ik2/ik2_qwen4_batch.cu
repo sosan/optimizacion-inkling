@@ -14,6 +14,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_qwen4_prefill.cuh"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gr.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -257,6 +258,11 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
     if (hc) {
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
         strata::kernels::gr_write_multi(R, bs.moe_out, bs.inject, gs, R, (int) B, stream);
+        // el vector de control, sobre los B tokens del trozo (la pila es [B][hc][n_embd])
+        if (strata::kernels::cvec().covers(s.layer_index)) {
+            strata::kernels::cvec_apply(R, s.layer_index, B, (int64_t) g.hc * ne, nullptr, 0, nullptr, 0, false,
+                                        stream);
+        }
     } else {
         for (int64_t t = 0; t < B; ++t)
             add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(bs.h + t * ne, bs.moe_out + t * ne,
