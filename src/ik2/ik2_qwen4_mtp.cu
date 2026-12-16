@@ -6,10 +6,16 @@
 // weights, both of which the host reference pins down.
 #include "ik2_qwen4_mtp.cuh"
 
+#include "ik2_kernels.cuh"
+#include "ik2_qwen4_layer.cuh"
+#include "ik2_qwen4_model.cuh"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/gr.hpp"
 
 #include <cuda_runtime.h>
+
+#include <vector>
 
 namespace ik2::qwen4 {
 
@@ -22,7 +28,112 @@ __global__ void join_kernel(float* joined, const float* e, const float* h, int64
     joined[i] = i < d ? e[i] : h[i - d];
 }
 
+/// THE STACK'S NORM, PER STREAM.  The MTP's `hnorm` is a gamma per stream ([hc][n_embd]), so each stream's
+/// vector is normalised on its own - not one norm over the whole stack.
+///
+/// One block per stream; the sum of squares is a block reduction, and the gamma's row is the stream's.
+__global__ void mtp_stack_norm_kernel(const float* __restrict__ R, const float* __restrict__ gamma, float eps,
+                                      int64_t n_embd, float* __restrict__ out, uint16_t* __restrict__ out16) {
+    __shared__ float scratch[32];
+    const int64_t c = blockIdx.x;
+    const float* Rc = R + c * n_embd;
+    float* outc = out + c * n_embd;
+    uint16_t* outc16 = out16 + c * n_embd;
+    float ss = 0.0f;
+    for (int64_t d = threadIdx.x; d < n_embd; d += blockDim.x) {
+        const float v = Rc[d];
+        ss += v * v;
+    }
+    // the reduction: a warp's shuffle, then one warp over the partials
+    __shared__ float part[32];
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    if (threadIdx.x < 32) {
+        float p = threadIdx.x < (int) ((blockDim.x + 31) / 32) ? part[threadIdx.x] : 0.0f;
+        for (int o = 16; o > 0; o >>= 1) p += __shfl_xor_sync(0xffffffffu, p, o);
+        if (threadIdx.x == 0) scratch[0] = p;
+    }
+    __syncthreads();
+    const float rs = rsqrtf(scratch[0] / (float) n_embd + eps);
+    for (int64_t d = threadIdx.x; d < n_embd; d += blockDim.x) {
+        const float x = Rc[d] * rs * gamma[c * n_embd + d];
+        outc[d] = x;
+        outc16[d] = __half_as_ushort(__float2half_rn(x));
+    }
+}
+
+/// THE CONCAT of the MTP's input: [enorm(e) ; hnorm(h)_c] per stream.  The embedding's norm is the same
+/// for every stream (the reference repeats it), so it is written hc times.
+__global__ void mtp_concat_kernel(const uint16_t* __restrict__ e16, const uint16_t* __restrict__ h16, int64_t n_embd,
+                                  uint16_t* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= 2 * n_embd) return;
+    out[i] = i < n_embd ? e16[i] : h16[i - n_embd];
+}
+
 }  // namespace
+
+/// THE MTP BLOCK'S PROPOSAL (the qwen4exp one: the in-file tail).
+///
+/// The block is a full-attention layer whose input is the JOIN of the next token's embedding and the
+/// previous token's residual stack:
+///
+///   e_norm  = rms_norm(embedding[token], enorm)              [n_embd]
+///   h_norm  = rms_norm(stack, hnorm) per stream               [hc][n_embd]
+///   concat  = [e_norm ; h_norm_c] per stream                   [hc][2*n_embd]
+///   res     = eh_proj @ concat                                [hc][n_embd]
+///
+/// and then it IS a layer: the mixer, the attention, the MoE, and its own head mixer over the result.
+///
+/// The upstream (llama.cpp's qwen4exp, src/models/qwen4exp.cpp `graph_mtp`) does exactly this, and the
+/// block's residual stack is what the NEXT draft step would read as its `h`.
+void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream) {
+    if (!m.has_mtp || !m.mtp_w.valid()) return;
+    const Geometry& g = m.g;
+    const int64_t ne = g.n_embd, hc = g.hc;
+    cudaStream_t st = (cudaStream_t) stream;
+
+    // ---- the embedding, read on the HOST (as the decode does: the table does not fit beside the layers)
+    float* e = m.mtp_h;   // the model's n_embd buffer, reused
+    {
+        std::vector<float> row((size_t) ne);
+        k::decode_host((int) m.embd_type, m.embd + (size_t) token * (size_t) m.embd_row_bytes, (size_t) ne,
+                       row.data());
+        cudaMemcpyAsync(e, row.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st);
+    }
+    // ---- e_norm: the embedding's norm, and its FP16 image (the concat is FP16)
+    {
+        float* tmp = m.mtp_res;   // hc*n_embd floats: plenty for one row
+        cudaMemcpyAsync(tmp, e, (size_t) ne * 4, cudaMemcpyDeviceToDevice, st);
+        strata::kernels::rms_norm_weighted(tmp, m.mtp_w.enorm, 1, ne, (float) g.rms_eps, st);
+        strata::kernels::f32_to_f16_bulk(tmp, m.mtp_h16, ne, st);
+    }
+    // ---- h_norm: the stack's norm, PER STREAM
+    mtp_stack_norm_kernel<<<(unsigned) hc, 256, 0, st>>>(m.R, m.mtp_w.hnorm, (float) g.rms_eps, ne, m.mtp_res,
+                                                        m.mtp_res16);
+    // ---- concat: [e_norm ; h_norm_c] per stream
+    mtp_concat_kernel<<<(unsigned) ((hc * 2 * ne + 255) / 256), 256, 0, st>>>(m.mtp_h16, m.mtp_res16, ne,
+                                                                              m.mtp_concat);
+    // ---- res = eh_proj @ concat: ONE GEMM with hc rows (one per stream)
+    k::gemm16(m.blas, m.mtp_w.eh_proj, (int) ne, (int) (2 * ne), m.mtp_concat, (int) hc, m.mtp_res16, (int) ne);
+
+    // ---- the block IS a layer: the mixer, la atencion, el MoE.  Su propio estado (la KV y el indexer son
+    // suyos: el drafter corre su propia secuencia).
+    m.scratch.pool = &m.pool;
+    m.scratch.layer_index = (int) g.n_layers;
+    layer_step_hc(m.blas, g, m.mtp.w, true, &m.mtp.gdn, &m.mtp.qsa, m.scratch, m.mtp_R, m.mtp_pos, 0,
+                  (float) g.rms_eps, st);
+
+    // ---- la cabeza del bloque: su propio mixer sobre la pila, y la matriz de salida del TARGET
+    {
+        const strata::kernels::GrShapes gs{ne, hc, g.hc_lr};
+        strata::kernels::gr_read(m.mtp_R, m.mtp_w.hc_head_norm, m.mtp_w.hc_head_down, m.mtp_w.hc_head_up, nullptr,
+                                 (float) g.rms_eps, gs, m.scratch.gr, m.mtp_h, nullptr, st);
+        strata::kernels::f32_to_f16_bulk(m.mtp_h, m.mtp_h16, ne, st);
+        k::gemm16(m.blas, m.head, (int) g.n_vocab, (int) ne, m.mtp_h16, 1, m.mtp_logits, (int) g.n_vocab);
+    }
+}
 
 bool mtp_join(const MtpWeights& w, const MtpParams& p, const float* e, const float* h, float* joined,
               float* state, float eps) {

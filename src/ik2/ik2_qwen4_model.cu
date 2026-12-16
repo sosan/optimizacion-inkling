@@ -192,9 +192,65 @@ struct Loader {
     }
 };
 
+/// A QSA LAYER'S STATE: the KV cache, the indexer's tables and the step's counters.
+///
+/// Its own function because the MTP block has one too - a full-attention layer with its own KV, because
+/// the drafter runs its own sequence.
+bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const LoadOptions& opt, std::string& err) {
+    QsaLayerState& st = Ly.qsa;
+    st.max_cells = opt.max_cells;
+    st.n_pages = (opt.max_cells + k::kKvPageSize - 1) / k::kKvPageSize;
+    st.cap = std::min<int64_t>(opt.max_cells, g.idx_top_k + g.idx_block - 1);
+    m.qsa_max_cells = st.max_cells;
+    m.qsa_cap = st.cap;
+    const uint64_t kv = (uint64_t) opt.max_cells * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2;
+    const uint64_t pooled = (uint64_t) ((opt.max_cells / g.idx_block) + 1) * (uint64_t) g.idx_key_dim * 4;
+    bool ok = true;
+    ok &= cudaMalloc(&st.k_pool, kv) == cudaSuccess;
+    ok &= cudaMalloc(&st.v_pool, kv) == cudaSuccess;
+    ok &= cudaMalloc(&st.page_table, (uint64_t) st.n_pages * 4) == cudaSuccess;
+    ok &= cudaMalloc(&st.step, (uint64_t) strata::kernels::kStepCount * 4) == cudaSuccess;
+    ok &= cudaMalloc(&st.pos_dev, (uint64_t) g.n_head * 4) == cudaSuccess;
+    ok &= cudaMalloc(&st.indexer.tail, (uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4) == cudaSuccess;
+    ok &= cudaMalloc(&st.indexer.dead, (uint64_t) g.idx_key_dim * 4) == cudaSuccess;
+    ok &= cudaMalloc(&st.indexer.pooled, pooled) == cudaSuccess;
+    ok &= cudaMalloc(&st.indexer.block_pos, 4) == cudaSuccess;
+    // las COPIAS de host de las cuentas del paso, mapeadas al device.  SIN ELLAS el paso nunca se
+    // sube: qsa_step_fill sale por el puntero nulo y `st.step` se queda con memoria sin inicializar -
+    // la atención de las capas QSA leería celdas al azar, y un paso sin inicializar es un fallo que
+    // no cruce: produce una atención plausible sobre las celdas que nadie eligió.
+    void* hs = nullptr;
+    void* hp = nullptr;
+    ok &= mapped_alloc(&hs, (uint64_t) (strata::kernels::kStepCount + 1) * 4) == cudaSuccess;
+    ok &= mapped_alloc(&hp, (uint64_t) g.n_head * 4) == cudaSuccess;
+    st.host_step = (int32_t*) hs;
+    st.host_pos = (int32_t*) hp;
+    if (st.host_step) st.host_step[strata::kernels::kStepCount] = 0;
+    // el snapshot del indexer de esta capa (para una ronda especulativa que no se acepte entera)
+    Ly.snap_bytes = qsa_snap_bytes(g);
+    ok &= cudaMalloc(&Ly.snap, Ly.snap_bytes) == cudaSuccess;
+    if (Ly.snap) m.owned.push_back(Ly.snap);
+    if (!ok) {
+        err = "the QSA layer's state could not be allocated";
+        return false;
+    }
+    st.idx_bias = nullptr;
+    st.cos_tab = nullptr;   // (no table: the kernels compute the angle, the default path)
+    st.sin_tab = nullptr;
+    for (void* p : {(void*) st.k_pool, (void*) st.v_pool, (void*) st.page_table, (void*) st.step,
+                    (void*) st.pos_dev, (void*) st.indexer.tail, (void*) st.indexer.dead,
+                    (void*) st.indexer.pooled, (void*) st.indexer.block_pos})
+        m.owned.push_back(p);
+    return true;
+}
+
 /// One layer's weights, bound to the device pointers its halves read.
-bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Layer& out, Loader& ld, std::string& err) {
-    const std::string p = "blk." + std::to_string(l) + ".";
+///
+/// `prefix` is the tensor namespace: "blk.N." for a trunk layer, "blk.N.nextn." for the MTP block (which
+/// is a layer too, with its own names).
+bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Layer& out, Loader& ld, std::string& err,
+                const std::string& prefix = "") {
+    const std::string p = prefix.empty() ? ("blk." + std::to_string(l) + ".") : prefix;
     // 16 fijos + 8 de la residual conectora (hc_attn/ffn × norm/down/up/inject)
     const TensorView* t[24];
     const char* names[24];
@@ -611,7 +667,8 @@ void alloc_expert_pool(Qwen4Model& m) {
         return;
     }
     m.pool_base = base;
-    m.pool.init((int) m.g.n_layers, (int) m.g.n_expert, n_slots, slot_bytes,
+    // el mapa de residencia es (capa, experto): el bloque MTP es una capa mas (la de indice n_layers)
+    m.pool.init((int) (m.g.n_layers + (m.has_mtp ? 1 : 0)), (int) m.g.n_expert, n_slots, slot_bytes,
                 [](void* dst, const void* src, size_t bytes, void* stream) {
                     cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
                 });
@@ -682,6 +739,39 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             return false;
         }
 
+    // ---- el bloque MTP (la cola del fichero).  Es una CAPA MAS: la de atencion completa del bloque
+    // nextn, con sus propios pesos (bajo "blk.<trunk>.nextn.") y su propio estado.
+    if (g.n_mtp_layers > 0) {
+        const int64_t ml = g.n_layers;
+        const std::string mp = "blk." + std::to_string(ml) + ".nextn.";
+        if (!bind_layer(src, g, ml, m.mtp, ld, err, mp)) {
+            err = "the MTP block: " + err;
+            return false;
+        }
+        // sus pesos propios: la proyeccion del join, las dos normas y el mixer de cabeza
+        const TensorView* eh = src.find(mp + "nextn.eh_proj.weight");
+        const TensorView* en = src.find(mp + "nextn.enorm.weight");
+        const TensorView* hn = src.find(mp + "nextn.hnorm.weight");
+        const TensorView* hcn = src.find(mp + "nextn.hc_head_norm.weight");
+        const TensorView* hcd = src.find(mp + "nextn.hc_head_down.weight");
+        const TensorView* hcu = src.find(mp + "nextn.hc_head_up.weight");
+        if (!eh || !en || !hn || !hcn || !hcd || !hcu) {
+            err = "the MTP block: the file does not carry its nextn.* weights";
+            return false;
+        }
+        m.mtp_w.eh_proj = (const uint16_t*) ld.read(*eh, Read::kMatF16, 2 * g.n_embd, g.n_embd, err);
+        m.mtp_w.enorm = (const float*) ld.read(*en, Read::kVecF32, g.n_embd, 1, err);
+        m.mtp_w.hnorm = (const float*) ld.read(*hn, Read::kVecF32, g.hc_dim(), 1, err);
+        m.mtp_w.hc_head_norm = (const float*) ld.read(*hcn, Read::kVecF32, g.hc_dim(), 1, err);
+        m.mtp_w.hc_head_down = (const uint16_t*) ld.read(*hcd, Read::kMatBF16, g.hc_dim(), g.hc_lr, err);
+        m.mtp_w.hc_head_up = (const uint16_t*) ld.read(*hcu, Read::kMatBF16, g.hc_lr, g.hc_dim(), err);
+        if (!m.mtp_w.valid()) {
+            if (err.empty()) err = "the MTP block: its nextn.* weights could not be read";
+            return false;
+        }
+        m.has_mtp = true;
+    }
+
     // ---- the recurrent states: one arena for every GDN layer
     {
         const int64_t floats = gdn_state_floats(g);
@@ -715,51 +805,15 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     // ---- the QSA layers' KV caches
     for (int64_t l = 0; l < g.n_layers; ++l) {
         if (!g.is_qsa(l)) continue;
-        Qwen4Layer& Ly = m.layers[(size_t) l];
-        QsaLayerState& st = Ly.qsa;
-        st.max_cells = opt.max_cells;
-        st.n_pages = (opt.max_cells + k::kKvPageSize - 1) / k::kKvPageSize;
-        st.cap = std::min<int64_t>(opt.max_cells, g.idx_top_k + g.idx_block - 1);
-        m.qsa_max_cells = st.max_cells;
-        m.qsa_cap = st.cap;
-        const uint64_t kv = (uint64_t) opt.max_cells * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2;
-        const uint64_t pooled = (uint64_t) ((opt.max_cells / g.idx_block) + 1) * (uint64_t) g.idx_key_dim * 4;
-        bool ok = true;
-        ok &= cudaMalloc(&st.k_pool, kv) == cudaSuccess;
-        ok &= cudaMalloc(&st.v_pool, kv) == cudaSuccess;
-        ok &= cudaMalloc(&st.page_table, (uint64_t) st.n_pages * 4) == cudaSuccess;
-        ok &= cudaMalloc(&st.step, (uint64_t) strata::kernels::kStepCount * 4) == cudaSuccess;
-        ok &= cudaMalloc(&st.pos_dev, (uint64_t) g.n_head * 4) == cudaSuccess;
-        ok &= cudaMalloc(&st.indexer.tail, (uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4) == cudaSuccess;
-        ok &= cudaMalloc(&st.indexer.dead, (uint64_t) g.idx_key_dim * 4) == cudaSuccess;
-        ok &= cudaMalloc(&st.indexer.pooled, pooled) == cudaSuccess;
-        ok &= cudaMalloc(&st.indexer.block_pos, 4) == cudaSuccess;
-        // las COPIAS de host de las cuentas del paso, mapeadas al device.  SIN ELLAS el paso nunca se
-        // sube: qsa_step_fill sale por el puntero nulo y `st.step` se queda con memoria sin inicializar -
-        // la atención de las capas QSA leería celdas al azar, y un paso sin inicializar es un fallo que
-        // no cruce: produce una atención plausible sobre las celdas que nadie eligió.
-        void* hs = nullptr;
-        void* hp = nullptr;
-        ok &= mapped_alloc(&hs, (uint64_t) (strata::kernels::kStepCount + 1) * 4) == cudaSuccess;
-        ok &= mapped_alloc(&hp, (uint64_t) g.n_head * 4) == cudaSuccess;
-        st.host_step = (int32_t*) hs;
-        st.host_pos = (int32_t*) hp;
-        if (st.host_step) st.host_step[strata::kernels::kStepCount] = 0;
-        // el snapshot del indexer de esta capa (para una ronda especulativa que no se acepte entera)
-        Ly.snap_bytes = qsa_snap_bytes(g);
-        ok &= cudaMalloc(&Ly.snap, Ly.snap_bytes) == cudaSuccess;
-        if (Ly.snap) m.owned.push_back(Ly.snap);
-        if (!ok) {
-            err = "layer " + std::to_string(l) + ": the QSA layer's state could not be allocated";
+        if (!alloc_qsa_state(m, m.layers[(size_t) l], g, opt, err)) {
+            err = "layer " + std::to_string(l) + ": " + err;
             return false;
         }
-        st.idx_bias = nullptr;
-        st.cos_tab = nullptr;   // (no table: the kernels compute the angle, the default path)
-        st.sin_tab = nullptr;
-        for (void* p : {(void*) st.k_pool, (void*) st.v_pool, (void*) st.page_table, (void*) st.step,
-                        (void*) st.pos_dev, (void*) st.indexer.tail, (void*) st.indexer.dead,
-                        (void*) st.indexer.pooled, (void*) st.indexer.block_pos})
-            m.owned.push_back(p);
+    }
+    // el bloque MTP: su propia KV y su propio indexer (el drafter corre su propia secuencia)
+    if (m.has_mtp && !alloc_qsa_state(m, m.mtp, g, opt, err)) {
+        err = "the MTP block: " + err;
+        return false;
     }
 
     // ---- the sequence's buffers and the scratch
@@ -774,6 +828,24 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         m.owned.push_back(m.h);
         m.owned.push_back(m.h16);
         m.owned.push_back(m.logits);
+        // los buffers del bloque MTP: su pila, su activacion, el concat del join y sus logits
+        if (m.has_mtp) {
+            const uint64_t nb = (uint64_t) g.n_embd, nh = (uint64_t) g.hc_dim();
+            bool ok = cudaMalloc(&m.mtp_R, nh * 4) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_h, nb * 4) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_h16, nb * 2) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_concat, (uint64_t) g.hc * 2 * nb * 2) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_res, nh * 4) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_res16, nh * 2) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_logits, (uint64_t) g.n_vocab * 4) == cudaSuccess;
+            if (!ok) {
+                err = "the MTP block's buffers could not be allocated";
+                return false;
+            }
+            for (void* p : {(void*) m.mtp_R, (void*) m.mtp_h, (void*) m.mtp_h16, (void*) m.mtp_concat,
+                            (void*) m.mtp_res, (void*) m.mtp_res16, (void*) m.mtp_logits})
+                m.owned.push_back(p);
+        }
         // la pila residual: hc streams de n_embd, inicializada con el embedding del primer token
         if (g.hc > 0) {
             if (cudaMalloc(&m.R, (uint64_t) g.hc * (uint64_t) g.n_embd * 4) != cudaSuccess) {
@@ -852,6 +924,18 @@ void qwen4_free(Qwen4Model& m) {
     if (m.batch.qsa.host_pos) {
         cudaFreeHost(m.batch.qsa.host_pos);
         m.batch.qsa.host_pos = nullptr;
+    }
+    // el bloque MTP: sus pesos y su estado son suyos
+    for (void* p : m.mtp.owned)
+        if (p) cudaFree(p);
+    m.mtp.owned.clear();
+    if (m.mtp.qsa.host_step) {
+        cudaFreeHost(m.mtp.qsa.host_step);
+        m.mtp.qsa.host_step = nullptr;
+    }
+    if (m.mtp.qsa.host_pos) {
+        cudaFreeHost(m.mtp.qsa.host_pos);
+        m.mtp.qsa.host_pos = nullptr;
     }
     for (Qwen4Layer& Ly : m.layers) {
         for (void* p : Ly.owned)

@@ -38,7 +38,7 @@ from _paths import gguf_lib  # noqa: E402
 gguf = gguf_lib()
 
 
-def merged_splits(meta: dict) -> dict:
+def merged_splits(meta: dict, keep_mtp: bool = False) -> dict:
     """source name -> [(target name, first row, end row)], the output-dimension ranges llama.cpp fuses."""
     p = "qwen4exp."
     block_count = int(meta[p + "block_count"])
@@ -72,6 +72,18 @@ def merged_splits(meta: dict) -> dict:
             (b + "hc_ffn_down.weight", 0, lr),
             (b + "hc_ffn_inject.weight", lr, lr + hc),
         ]
+    if keep_mtp and n_mtp > 0:
+        # el bloque MTP: sus tensores viven bajo "blk.<trunk>.nextn.", y los fundidos se parten igual que
+        # los del tronco (el bloque es una capa mas, con sus nombres "nextn." delante)
+        b = "blk.%d.nextn." % trunk
+        out[b + "hc_attn_down_inject.weight"] = [
+            (b + "hc_attn_down.weight", 0, lr),
+            (b + "hc_attn_inject.weight", lr, lr + hc),
+        ]
+        out[b + "hc_ffn_down_inject.weight"] = [
+            (b + "hc_ffn_down.weight", 0, lr),
+            (b + "hc_ffn_inject.weight", lr, lr + hc),
+        ]
     return out
 
 
@@ -79,6 +91,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--gguf", required=True, help="the model's shard 1")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--keep-mtp", action="store_true",
+                    help="keep the in-file MTP block (blk.<trunk>.nextn.*) and the metadata that says it is "
+                         "there, so the engine can use it as a drafter")
     a = ap.parse_args()
     src = Path(a.gguf)
     r = gguf.GGUFReader(str(src))
@@ -93,8 +108,12 @@ def main() -> int:
     trunk = block_count - n_mtp
     if n_mtp <= 0:
         print("the file has no in-file MTP block (block_count %d); nothing to cut" % block_count)
-    splits = merged_splits(meta)
+    splits = merged_splits(meta, keep_mtp=a.keep_mtp)
     drop_prefix = "blk.%d." % trunk
+    # con --keep-mtp el bloque se queda: la metadata lo declara (block_count y nextn_predict_layers) y la
+    # geometria lo resta del tronco, que es justo como el motor lo trata
+    if a.keep_mtp and n_mtp > 0:
+        drop_prefix = "blk.%d.nope." % trunk
 
     w = gguf.GGUFWriter(a.out, arch="qwen4exp")
     w.data_alignment = r.alignment
@@ -107,12 +126,14 @@ def main() -> int:
         vtype = gguf.GGUFValueType(f.types[0])
         subtype = gguf.GGUFValueType(f.types[1]) if len(f.types) > 1 else None
         val = f.contents()
-        if key == p + "block_count":
-            val = trunk
-        elif key == p + "nextn_predict_layers":
-            continue
-        elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
-            val = list(val)[:trunk]
+        if not (a.keep_mtp and n_mtp > 0):
+            # sin el bloque MTP, la metadata lo quita: el tronco es un archivo de 40 capas
+            if key == p + "block_count":
+                val = trunk
+            elif key == p + "nextn_predict_layers":
+                continue
+            elif key in (p + "attention.compress_ratios", p + "attention.recurrent_layers"):
+                val = list(val)[:trunk]
         w.add_key_value(key, val, vtype, subtype)
 
     for t in r.tensors:
@@ -141,8 +162,12 @@ def main() -> int:
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
-    print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
-          % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
+    if a.keep_mtp and n_mtp > 0:
+        print("wrote %s: %d tensors, trunk %d (+%d MTP kept as blk.%d.nextn.*), %d splits"
+              % (a.out, written, trunk, n_mtp, trunk, sum(len(v) for v in splits.values())))
+    else:
+        print("wrote %s: %d tensors, trunk %d (+%d MTP left out), %d splits"
+              % (a.out, written, trunk, n_mtp, sum(len(v) for v in splits.values())))
     return 0
 
 

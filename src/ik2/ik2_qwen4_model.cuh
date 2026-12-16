@@ -57,7 +57,27 @@ struct Qwen4Layer {
     std::vector<void*> owned;
 };
 
-/// The whole model on the device.
+/// The MTP BLOCK's own weights: the `nextn.*` tensors, the ones the in-file tail brings.
+///
+/// The block is a full-attention layer whose INPUT is the join of the next token's embedding and the
+/// previous token's residual stack, and whose HEAD is its own mixer over the stack.
+///
+///   eh_proj      [n_embd][2*n_embd]  FP16: the projection of [enorm(e) ; hnorm(h)] per stream
+///   enorm        [n_embd]            F32: the embedding's norm gamma
+///   hnorm        [hc_dim]            F32: the residual stack's norm gamma, one per stream ([hc][n_embd])
+///   hc_head_norm [hc_dim]            F32: the head mixer's norm gamma
+///   hc_head_down [hc_dim][hc_lr]     BF16 bits: the head mixer's down projection
+///   hc_head_up   [hc_lr][hc_dim]     BF16 bits: the head mixer's up projection
+struct MtpBlockWeights {
+    const uint16_t* eh_proj = nullptr;
+    const float* enorm = nullptr;
+    const float* hnorm = nullptr;
+    const float* hc_head_norm = nullptr;
+    const uint16_t* hc_head_down = nullptr;
+    const uint16_t* hc_head_up = nullptr;
+    bool valid() const { return eh_proj && enorm && hnorm && hc_head_norm && hc_head_down && hc_head_up; }
+};
+
 struct Qwen4Model {
     Geometry g;
     std::vector<Qwen4Layer> layers;
@@ -97,6 +117,20 @@ struct Qwen4Model {
     // mapeado por PCIe.  Vacio cuando no cabe (o cuando el entorno lo desactiva).
     ExpertPool pool;
     void* pool_base = nullptr;   ///< la reserva del pool (n_slots * slot_bytes)
+    // ---- el bloque MTP: la cola del fichero (nextn_predict_layers).  Es una CAPA MAS (de atencion
+    // completa) con sus propios pesos y su propio estado: la KV y el indexer son suyos, no los del
+    // tronco, porque el drafter corre su propia secuencia.
+    Qwen4Layer mtp;             ///< la capa del bloque MTP
+    MtpBlockWeights mtp_w;      ///< sus pesos propios (los nextn.*)
+    bool has_mtp = false;       ///< el fichero trae el bloque
+    float* mtp_R = nullptr;     ///< (hc, n_embd) la pila residual del bloque
+    float* mtp_h = nullptr;     ///< (n_embd) la activacion del bloque (la entrada del mixer de cabeza)
+    uint16_t* mtp_h16 = nullptr;///< (n_embd) su imagen FP16
+    float* mtp_concat = nullptr;///< (hc, 2*n_embd) el [enorm(e) ; hnorm(h)] de cada stream
+    float* mtp_res = nullptr;   ///< (hc, n_embd) la salida de eh_proj
+    uint16_t* mtp_res16 = nullptr;///< (hc, n_embd) su imagen FP16 (la capa la lee)
+    float* mtp_logits = nullptr;///< (n_vocab) los logits de la propuesta
+    int64_t mtp_pos = 0;         ///< la posicion del bloque MTP: su propia secuencia
     // the device's matrix-product handle: the layers' projections and the head both need one, and it is the
     // model's because the layers run in turn
     cublasHandle_t blas = nullptr;
@@ -113,6 +147,16 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
 
 /// Releases every allocation the model owns.
 void qwen4_free(Qwen4Model& m);
+
+/// The MTP BLOCK's proposal: the token it predicts for the position AFTER the target's last one.
+///
+/// `token` is the token that follows the target's last (the one to predict), and the block reads the
+/// target's residual stack (`m.R`, the state the last decode left) as the "previous hidden".  The logits
+/// land in `m.mtp_logits` (the model's buffer, n_vocab floats).
+///
+/// The block is a DRAFTER: one token ahead.  A chain of them would be a chain of blocks, and the file has
+/// one.
+void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream);
 
 /// Turns on the drafter's taps: the layers whose residual stack the drafter reads (the pack's `taps`).
 /// The model allocates one row of `n_taps` vectors per position (up to `cap` positions) and records
