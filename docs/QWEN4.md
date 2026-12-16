@@ -297,9 +297,9 @@ B tokens**, y en que la recurrencia del GDN —serial por naturaleza— recorre 
 
 | lote | por token |
 |---|---|
-| los embeddings, las proyecciones densas FP16 (cuBLAS con B filas), las normas RMS | la atención del QSA: el indexer, la selección y la recogida leen una caché que crece con el trozo |
-| las puertas, la conv, la L2 y la recurrencia del GDN (los kernels del prefill) | los expertos ruteados: cada token tiene su propio conjunto de diez |
-| el enrutador, el experto compartido, el mixer (`gr_read_multi`/`gr_write_multi`) y la cabeza | las proyecciones BF16 pequeñas (las puertas, el router, el indexer): su GEMV multi es un bucle |
+| los embeddings, las proyecciones densas FP16 (cuBLAS con B filas), las normas RMS | las proyecciones BF16 pequeñas (las puertas, el router, el indexer): su GEMV multi es un bucle |
+| la conv, la L2 y la recurrencia del GDN (los kernels del prefill), el enrutador, el experto compartido, los expertos ruteados AGRUPADOS y la atención del QSA (un lanzamiento por pieza) | - |
+| el mixer (`gr_read_multi`/`gr_write_multi`) y la cabeza | - |
 
 **El orden de las dos mitades es el del camino de un token** y no es negociable: el write-back de la
 atención ocurre ANTES de la lectura del MoE.
@@ -338,6 +338,38 @@ aceptados. De ahí `qwen4_snapshot`/`qwen4_restore`:
 
 **Sin snapshot, el verificador corrompería la secuencia**: un lote que no se acepta entero deja el estado
 recurrente B+1 tokens adelantado, y el siguiente token se generaría desde ahí.
+
+## Los expertos ruteados, agrupados por experto
+
+Con B tokens y K expertos hay **B\*K pares (token, experto)**, y la mayoría nombra al **mismo** experto:
+con 256 expertos y B = 8, los 80 pares nombran unos 69 distintos. Sin agrupar, cada par copia los bytes del
+experto del fichero mapeado, los desquantiza y lee la imagen FP16 completa — y esos bytes son el coste del
+MoE (los expertos son la mayor parte del fichero).
+
+Ahora cada experto distinto se copia y expande **una vez** y sus proyecciones sirven a todos los tokens que
+lo eligieron:
+
+1. la agrupación es **en el host** (`ik2_qwen4_moe_group.hpp`), porque la copia del experto la lanza el
+   host: el host tiene que saber qué experto viene. Se ordena por `(experto, token)`, que es un orden total
+   y por tanto **determinista**;
+2. la copia de los ids del router al host se pide **antes** del experto compartido, para que el compartido
+   la rellene mientras viaja; el sincronismo sólo espera la copia;
+3. una **recogida** por capa (`gather_rows_kernel`) pone las filas del chunk en orden de par, así que las
+   filas de un grupo son contiguas y sus proyecciones son **un GEMM con tantas filas como tokens tenga el
+   grupo**;
+4. las sumas ponderadas son **un lanzamiento por grupo** (`axpy_group_kernel`), no uno por par.
+
+Y dos fusiones que salen gratis:
+
+- la desquantización de las tres matrices es **una llamada** (el tipo es el mismo y los dos buffers las
+  contienen contiguas);
+- `silu(gate)*up` escribe su imagen FP16 **en el mismo kernel** que el producto (antes era un lanzamiento
+  propio).
+
+**Lo que NO mejora:** el camino de un token sigue usando `experts_run`, con sus proyecciones de una fila.
+Y el agrupamiento **no** reduce los lanzamientos por experto (el motor lo hace con sus propios kernels:
+cuatro lanzamientos por capa, no cinco por experto); aquí el ahorro está en los bytes y en las filas de los
+GEMM.
 
 ## El lote del QSA
 
