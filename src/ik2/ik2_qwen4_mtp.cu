@@ -72,6 +72,14 @@ __global__ void mtp_concat_kernel(const uint16_t* __restrict__ e16, const uint16
     out[i] = i < n_embd ? e16[i] : h16[i - n_embd];
 }
 
+/// FP16 -> F32.  The eh_proj's GEMM writes FP16 (cuBLAS), and the block's residual stack is F32 - like the
+/// trunk's, because that is what the mixer reads.
+__global__ void mtp_f16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    dst[i] = __half2float(__ushort_as_half(src[i]));
+}
+
 }  // namespace
 
 /// THE MTP BLOCK'S PROPOSAL (the qwen4exp one: the in-file tail).
@@ -94,13 +102,14 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream) {
     const int64_t ne = g.n_embd, hc = g.hc;
     cudaStream_t st = (cudaStream_t) stream;
 
-    // ---- the embedding, read on the HOST (as the decode does: the table does not fit beside the layers)
+    // ---- the embedding, read on the HOST (as the decode does: the table does not fit beside the layers).
+    // El buffer de host es FIJADO y del modelo: un vector local moriria antes de que la copia asincrona
+    // terminase, y la fila se leeria a medio escribir.
     float* e = m.mtp_h;   // the model's n_embd buffer, reused
-    {
-        std::vector<float> row((size_t) ne);
+    if (m.mtp_host) {
         k::decode_host((int) m.embd_type, m.embd + (size_t) token * (size_t) m.embd_row_bytes, (size_t) ne,
-                       row.data());
-        cudaMemcpyAsync(e, row.data(), (size_t) ne * 4, cudaMemcpyHostToDevice, st);
+                       m.mtp_host);
+        cudaMemcpyAsync(e, m.mtp_host, (size_t) ne * 4, cudaMemcpyHostToDevice, st);
     }
     // ---- e_norm: the embedding's norm, and its FP16 image (the concat is FP16)
     {
@@ -117,6 +126,8 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, void* stream) {
                                                                               m.mtp_concat);
     // ---- res = eh_proj @ concat: ONE GEMM with hc rows (one per stream)
     k::gemm16(m.blas, m.mtp_w.eh_proj, (int) ne, (int) (2 * ne), m.mtp_concat, (int) hc, m.mtp_res16, (int) ne);
+    // y su imagen F32: la pila del bloque es F32, como la del tronco (es lo que el mixer lee)
+    mtp_f16_to_f32_kernel<<<(unsigned) ((hc * ne + 255) / 256), 256, 0, st>>>(m.mtp_res16, m.mtp_R, hc * ne);
 
     // ---- the block IS a layer: the mixer, la atencion, el MoE.  Su propio estado (la KV y el indexer son
     // suyos: el drafter corre su propia secuencia).

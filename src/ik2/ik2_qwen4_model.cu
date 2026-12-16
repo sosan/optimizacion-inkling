@@ -842,6 +842,10 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
                 err = "the MTP block's buffers could not be allocated";
                 return false;
             }
+            // el buffer de host de la embedding: FIJADO, porque la copia al device es asincrona
+            void* mh = nullptr;
+            ok &= mapped_alloc(&mh, nb * 4) == cudaSuccess;
+            m.mtp_host = (float*) mh;
             for (void* p : {(void*) m.mtp_R, (void*) m.mtp_h, (void*) m.mtp_h16, (void*) m.mtp_concat,
                             (void*) m.mtp_res, (void*) m.mtp_res16, (void*) m.mtp_logits})
                 m.owned.push_back(p);
@@ -929,6 +933,10 @@ void qwen4_free(Qwen4Model& m) {
     for (void* p : m.mtp.owned)
         if (p) cudaFree(p);
     m.mtp.owned.clear();
+    if (m.mtp_host) {
+        cudaFreeHost(m.mtp_host);
+        m.mtp_host = nullptr;
+    }
     if (m.mtp.qsa.host_step) {
         cudaFreeHost(m.mtp.qsa.host_step);
         m.mtp.qsa.host_step = nullptr;

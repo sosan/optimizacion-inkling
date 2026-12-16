@@ -130,6 +130,7 @@ struct Qwen4Model {
     float* mtp_res = nullptr;   ///< (hc, n_embd) la salida de eh_proj
     uint16_t* mtp_res16 = nullptr;///< (hc, n_embd) su imagen FP16 (la capa la lee)
     float* mtp_logits = nullptr;///< (n_vocab) los logits de la propuesta
+    float* mtp_host = nullptr;   ///< (n_embd) el buffer de host FIJADO de la embedding (la fila se lee en host)
     int64_t mtp_pos = 0;         ///< la posicion del bloque MTP: su propia secuencia
     // the device's matrix-product handle: the layers' projections and the head both need one, and it is the
     // model's because the layers run in turn
