@@ -339,6 +339,36 @@ aceptados. De ahí `qwen4_snapshot`/`qwen4_restore`:
 **Sin snapshot, el verificador corrompería la secuencia**: un lote que no se acepta entero deja el estado
 recurrente B+1 tokens adelantado, y el siguiente token se generaría desde ahí.
 
+## El lote del QSA
+
+La atención del QSA (cinco capas) es lo que más pesa del target y era lo último que iba por token. Ahora
+`qsa_layer_step_batch` puntúa, selecciona, recoge y atiende **un trozo entero en un lanzamiento cada uno**
+(`qsa_index_batch`, `topk_batch`, `kv_gather_batch`, `qsa_attend_batch`, `qsa_gate_apply_f32_batch`).
+
+**El hueco que no se puede mover: el append del indexador.** El agrupamiento es una RECURRENCIA sobre las
+celdas (la cola guarda las últimas `idx_block - 1` claves en crudo), así que los appends van uno a uno y en
+orden: no se pueden reordenar ni fusionar. Son pequeños, y son el precio del agrupamiento.
+
+**La cola se puntúa contra `dead`, no contra `pooled[n_bid]`.** Este es el detalle que hace que el lote dé
+lo mismo que el camino de un token:
+
+- el indexador agrupa las celdas en bloques de `idx_block` y, al completar uno, escribe su clave en la fila
+  `n_bid` y **mueve la fila de repuesto** a `n_bid + 1`;
+- el camino de un token puntúa la cola justo después de su propio append, así que allí `pooled[n_bid]` ES
+  el repuesto;
+- en un trozo el puntuado ocurre **después de todos** los appends, y esa fila puede contener ya la clave de
+  un bloque completado: los tokens iniciales se puntuarían contra la clave equivocada;
+- la clave de repuesto tiene un **valor constante** para toda la secuencia, así que `dead` es contra lo que
+  hay que puntuar la cola.
+
+`tests/ik2_qwen4_qsa_batch_test.cpp` fija esa propiedad en host: token a token, las puntuaciones del lote
+son **exactamente** las del camino de un token. Comprobé que el test caza el fallo (con la cola puntuada
+contra `pooled[n_bid]` fallan seis tokens).
+
+**Un detalle de unidades que no se ve:** la recogida copia las celdas de cuatro en cuatro (un `uint2` son
+cuatro mitades) mientras que la atención lee mitades. Las dos regiones son la misma memoria; sólo cambia la
+unidad del paso.
+
 ## Lo que queda
 
 - **El prefill**: todo lo de arriba es *decode* (un token). El camino de prompt (la atención sobre toda la
