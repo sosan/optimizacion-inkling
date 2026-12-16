@@ -58,7 +58,7 @@ if(STRATA_ENABLE_HIP)
     PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;hip")
   set(IK2_GPU_TESTS)
   # ik2_fuse_test / ik2_experts_test / ik2_dsc_test exercise AMD-only paths (PR #25/#26).
-  foreach(t ik2_expert_bench ik2_kernels_test)
+  foreach(t ik2_expert_bench ik2_kernels_test ik2_cvec_test)
     if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/${t}.cu")
       list(APPEND IK2_GPU_TESTS ${t})
       set_source_files_properties(tests/${t}.cu PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;hip")
@@ -133,6 +133,12 @@ else()
   target_include_directories(ik2_expert_bench PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" ${IK2_GPU_INCLUDE})
   target_link_libraries(ik2_expert_bench PRIVATE inkling_custom_kernels ${IK2_GPU_BLAS} Threads::Threads)
+  # El vector de control (seam 5.6) contra una referencia de host: necesita GPU.
+  add_executable(ik2_cvec_test tests/ik2_cvec_test.cu)
+  target_include_directories(ik2_cvec_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" ${IK2_GPU_INCLUDE})
+  target_link_libraries(ik2_cvec_test PRIVATE inkling_custom_kernels ${IK2_GPU_BLAS} Threads::Threads)
+
   # Upstream PR #31: prompt NVFP4 grouped GEMMs, decode + cuBLAS against the kernel variants.
   add_executable(ik2_pf_bench tests/ik2_pf_bench.cu)
   target_include_directories(ik2_pf_bench PRIVATE
