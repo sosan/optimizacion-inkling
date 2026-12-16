@@ -465,10 +465,17 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
     uint64_t raw = elems * 2;
     int ep = 0, bp = 0;
     if (strata::block_geometry(e_type, ep, bp) && ep > 0 && elems % (uint64_t) ep == 0) raw = elems / (uint64_t) ep * (uint64_t) bp;
+    // LOS PROYECTOS MIDE PARA UN GRUPO ENTERO.  El camino agrupado procesa un grupo de hasta B tokens con
+    // un GEMM de tantas filas, así que gate/up/h/y son B filas; el camino de un token usa sólo la primera
+    // fila y no cambia.  `s.experts.acc` es (B, n_embd) en el agrupado y (n_embd) en el de un token.
+    const uint64_t ng = (uint64_t) kBatchMax;
+    const uint64_t np = ng * (uint64_t) g.n_expert_used;
     if (!put(s.experts.raw, raw * 3) || !put(s.experts.w, elems * 2 * 3) ||
-        !put(s.experts.gate, (uint64_t) g.n_ff * 4) || !put(s.experts.up, (uint64_t) g.n_ff * 4) ||
-        !put(s.experts.h, (uint64_t) g.n_ff * 4) || !put(s.experts.h16, (uint64_t) g.n_ff * 2) ||
-        !put(s.experts.y, (uint64_t) ne * 4) || !put(s.experts.acc, (uint64_t) ne * 4))
+        !put(s.experts.gate, ng * (uint64_t) g.n_ff * 4) || !put(s.experts.up, ng * (uint64_t) g.n_ff * 4) ||
+        !put(s.experts.h, ng * (uint64_t) g.n_ff * 4) || !put(s.experts.h16, ng * (uint64_t) g.n_ff * 2) ||
+        !put(s.experts.y, ng * ne * 4) || !put(s.experts.acc, ng * ne * 4) ||
+        !put(s.experts.xg, np * ne * 2) || !put(s.experts.pair_token, np * 4) ||
+        !put(s.experts.pair_slot, np * 4))
         return false;
     // la residual conectora: la inyección y el workspace de gr_read (tallado una sola vez, en el load)
     if (g.hc > 0) {

@@ -188,6 +188,12 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
                                                (int) B, stream);
     strata::kernels::router_top10(bs.logits, (int) B, (int) g.n_expert, (int) g.n_expert_used, bs.ids, bs.weights,
                                    stream);
+    // LA COPIA DE LOS IDS AL HOST, ENCUENTRA EN ESTE PUNTO.  La agrupación de los expertos vive en el host
+    // (la copia del experto la lanza el host), así que el host necesita los ids; y la copia se pide AQUÍ,
+    // antes del experto compartido, para que el compartido la rellene mientras viaja: el sincronismo de
+    // abajo sólo espera la copia, no los GEMMs del experto compartido.
+    cudaMemcpyAsync(bs.host_ids, bs.ids, (size_t) B * (size_t) g.n_expert_used * 4, cudaMemcpyDeviceToHost,
+                    (cudaStream_t) stream);
 
     // ---- el experto compartido, en lote
     {
@@ -207,16 +213,43 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
             bs.moe_out, bs.se_logit, bs.moe_out, B * ne, ne);
     }
 
-    // ---- los expertos ruteados: POR TOKEN.  Cada token tiene su propio conjunto de diez, y el peso de
-    // un experto se lee una vez por token que lo elige: agruparlos es el trabajo del motor (un GEMM
-    // agrupado por experto), no de aquí.
-    for (int64_t t = 0; t < B; ++t) {
-        cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
-        experts_run(blas, g, w.experts, bs.ids + t * g.n_expert_used, bs.weights + t * g.n_expert_used,
-                    (int) g.n_expert_used, bs.f_norm + t * ne, bs.f_norm16 + t * ne, s.experts, stream);
-        // la contribución del ruteado se SUMA a la del compartido
-        add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(bs.moe_out + t * ne, s.experts.acc,
-                                                                            bs.moe_out + t * ne, ne);
+    // ---- los expertos ruteados, AGRUPADOS por experto.
+    //
+    // Con B tokens y K expertos hay B*K pares, y la mayoría nombra al MISMO experto: con 256 expertos y
+    // B = 8, los 80 pares nombran unos 69 distintos.  Sin agrupar, cada par copia los bytes del experto del
+    // fichero, los desquantiza y lee la imagen FP16 completa; con el experto agrupado eso ocurre UNA vez y
+    // sus proyecciones sirven a todos los tokens que lo eligieron, en un GEMM con tantas filas como tokens
+    // tenga el grupo.
+    //
+    // La agrupación se hace en el HOST: la copia del experto la lanza el host, así que el host tiene que
+    // saber qué experto viene.  Los ids del router están en el device, así que se copian hacia el host y el
+    // experto compartido corre MIENTRAS, para que la copia no se note.
+    cudaStreamSynchronize((cudaStream_t) stream);
+    const int32_t n_groups =
+        moe_group_pairs(bs.host_ids, (int32_t) B, (int32_t) g.n_expert_used, bs.host_pairs, bs.host_groups,
+                        (int32_t) (B * g.n_expert_used));
+    if (n_groups > 0) {
+        // la columna del par en el device: el token de cada par y el hueco de su peso en el router.  El
+        // origen es el scratch, NO un temporal: la copia es asíncrona.
+        const size_t np = (size_t) B * (size_t) g.n_expert_used;
+        for (size_t i = 0; i < np; ++i) {
+            bs.host_token[i] = bs.host_pairs[i].token;
+            bs.host_slot[i] = bs.host_pairs[i].weight;
+        }
+        cudaMemcpyAsync(s.experts.pair_token, bs.host_token, np * 4, cudaMemcpyHostToDevice,
+                        (cudaStream_t) stream);
+        cudaMemcpyAsync(s.experts.pair_slot, bs.host_slot, np * 4, cudaMemcpyHostToDevice,
+                        (cudaStream_t) stream);
+        cudaMemsetAsync(s.experts.acc, 0, (size_t) B * (size_t) ne * 4, (cudaStream_t) stream);
+        experts_run_grouped(blas, g, w.experts, bs.host_pairs, bs.host_groups, n_groups, s.experts.pair_token,
+                            s.experts.pair_slot, bs.weights, bs.f_norm16, s.experts.xg,
+                            (int32_t) (B * g.n_expert_used), s.experts.acc, s.experts, stream);
+    }
+    // la contribución del ruteado se SUMA a la del compartido
+    {
+        const int64_t total = B * ne;
+        add_kernel<<<(unsigned) ((total + threads - 1) / threads), threads, 0, (cudaStream_t) stream>>>(
+            bs.moe_out, s.experts.acc, bs.moe_out, total);
     }
 
     // ---- el write-back del MoE

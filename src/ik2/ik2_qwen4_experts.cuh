@@ -35,6 +35,7 @@ typedef struct cublasContext* cublasHandle_t;
 #include "strata/core/layout.hpp"
 
 #include "ik2_qwen4_geom.cuh"
+#include "ik2_qwen4_moe_group.hpp"
 
 #pragma once
 
@@ -62,14 +63,22 @@ struct ExpertScratch {
     // the device side: the quantized bytes of one expert (three slices), and their FP16 image
     uint8_t* raw = nullptr;
     uint16_t* w = nullptr;
-    // the projections' outputs
+    // the projections' outputs.  In the GROUPED path they hold a WHOLE GROUP (up to `max_group` tokens),
+    // not one token: the group's projections are one GEMM with as many rows as the group has tokens.
     float* gate = nullptr;
     float* up = nullptr;
     float* h = nullptr;
     uint16_t* h16 = nullptr;
     float* y = nullptr;
-    // the accumulated routed output (n_embd)
+    // the accumulated routed output: (n_tokens, n_embd) in the grouped path, (n_embd) in the single one
     float* acc = nullptr;
+    // the grouped path's gathered activations: (n_pairs, n_embd) FP16, the pairs' rows in pair order
+    uint16_t* xg = nullptr;
+    // the pair list on the device: the token of each pair and the router's weight slot of each pair
+    int32_t* pair_token = nullptr;
+    int32_t* pair_slot = nullptr;
+    // how many tokens a group may hold (the chunk's size)
+    int32_t max_group = 1;
 };
 
 /// The bytes one layer's routed experts need on the device, for experts of this type.
@@ -86,6 +95,24 @@ inline uint64_t expert_scratch_bytes(const Geometry& g, uint32_t type) {
         raw = elems / (uint64_t) elems_per_block * (uint64_t) bytes_per_block;
     return raw * 3 + elems * 2 * 3 + (uint64_t) g.n_ff * 4 * 3 + (uint64_t) g.n_ff * 2 +
            (uint64_t) g.n_embd * 4 * 2;
+}
+
+/// The bytes the GROUPED path needs: the same expert buffers, but sized for a WHOLE GROUP instead of one
+/// token, plus the chunk's gather (`B*K` rows) and the pair list on the device.
+///
+/// A group may hold up to `B` tokens, so the projections are sized for `B`.  The formula and the carve have
+/// to agree, exactly as the single-token one's do.
+inline uint64_t expert_scratch_bytes_grouped(const Geometry& g, uint32_t type, int32_t B, int32_t K) {
+    const uint64_t elems = (uint64_t) g.n_embd * (uint64_t) g.n_ff;
+    uint64_t raw = elems * 2;   // the widest a plain tensor gets: F16 or BF16
+    int elems_per_block = 0, bytes_per_block = 0;
+    if (strata::block_geometry(type, elems_per_block, bytes_per_block) && elems_per_block > 0 &&
+        elems % (uint64_t) elems_per_block == 0)
+        raw = elems / (uint64_t) elems_per_block * (uint64_t) bytes_per_block;
+    const uint64_t ng = (uint64_t) B;   // a group may hold every token of the chunk
+    const uint64_t np = (uint64_t) B * (uint64_t) K;
+    return raw * 3 + elems * 2 * 3 + ng * g.n_ff * 4 * 3 + ng * g.n_ff * 2 + ng * g.n_embd * 4 +
+           (uint64_t) B * g.n_embd * 4 + np * g.n_embd * 2 + np * 4 * 2;
 }
 
 /// Whether the dequantizer can read this type.  The expert path needs it: an unknown type would be expanded
@@ -125,5 +152,17 @@ inline bool expert_type_supported(uint32_t gguf_type) {
 /// takes, because both read the residual stream.
 void experts_run(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w, const int* ids, const float* weights,
                  int k, const float* x, const uint16_t* x16, ExpertScratch& s, void* stream);
+
+/// THE GROUPED run for a WHOLE CHUNK: `groups` names the chunk's experts, and each distinct expert is
+/// copied and expanded ONCE and serves every token that chose it.
+///
+/// `pairs` and `groups` are the host-side grouping (`moe_group_pairs`); `pair_token` and `pair_slot` are
+/// the device copies of the pair list's token and weight-slot columns; `weights` is the router's weight
+/// array (the device one, `(B, K)` f32).  `x16` is the chunk's FP16 image and `xg` the gather's target.
+/// `acc` is `(B, n_embd)` and the caller zeroed it.
+void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w, const MoePair* pairs,
+                          const MoeGroup* groups, int32_t n_groups, const int32_t* pair_token,
+                          const int32_t* pair_slot, const float* weights, const uint16_t* x16, uint16_t* xg,
+                          int32_t n_pairs, float* acc, ExpertScratch& s, void* stream);
 
 }  // namespace ik2::qwen4

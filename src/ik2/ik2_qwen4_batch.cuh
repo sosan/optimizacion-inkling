@@ -31,6 +31,7 @@
 
 #include "ik2_qwen4_geom.cuh"
 #include "ik2_qwen4_layer.cuh"
+#include "ik2_qwen4_moe_group.hpp"
 #include "strata/kernels/qsa.hpp"
 
 namespace ik2::qwen4 {
@@ -38,6 +39,10 @@ namespace ik2::qwen4 {
 /// The most tokens one batched forward carries.  The drafter proposes seven, and the chunk kernels want
 /// the chunk to fit in a warp's worth of blocks.
 inline constexpr int64_t kBatchMax = 8;
+
+/// The most experts one token routes to.  The router takes at most 64 (router_top10), and every artifact
+/// this engine reads routes to ten.
+inline constexpr int64_t kExpertUsedMax = 64;
 
 /// The scratch a batch of B tokens needs: the single-token scratch, B rows deep.
 ///
@@ -80,6 +85,15 @@ struct BatchScratch {
     // la mitad QSA, en lote.  UN SET para todas las capas QSA: las capas corren una detrás de otra, así que
     // un solo scratch sirve para todas - y los bloques de celdas recogidos son la mayor parte de esta memoria.
     QsaBatchScratch qsa;
+    // los expertos ruteados, AGRUPADOS.  La copia de los bytes de un experto la lanza el host (viven en el
+    // fichero mapeado), así que la agrupación tiene que estar en el host: el host sabe qué experto viene.
+    int32_t host_ids[kBatchMax * kExpertUsedMax];   ///< los ids del router, la copia de host
+    MoePair host_pairs[kBatchMax * kExpertUsedMax]; ///< los pares ordenados por (experto, token)
+    MoeGroup host_groups[kBatchMax * kExpertUsedMax];///< los grupos de pares
+    // las dos columnas del par que van al device.  SON PARTE DEL SCRATCH, NO UN TEMPORAL: la copia es
+    // asíncrona, y un vector de pila moriría antes de que la copia terminara.
+    int32_t host_token[kBatchMax * kExpertUsedMax]; ///< el token de cada par, en orden de par
+    int32_t host_slot[kBatchMax * kExpertUsedMax];  ///< el hueco del peso del router de cada par
 };
 
 /// The bytes a batch of B tokens' scratch needs on the device.
