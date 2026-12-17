@@ -8,7 +8,7 @@
 namespace ik2::qwen4 {
 
 #ifdef __CUDACC__
-#define IK2_Q4_HD __host__ __device__
+#define IK2_Q4_HD __host__ __device__ inline
 #else
 #define IK2_Q4_HD inline
 #endif
@@ -24,8 +24,10 @@ namespace ik2::qwen4 {
 /// A positive float keeps its bits and gets its sign bit set (so it lands above every negative); a negative
 /// one has its bits inverted (so -2.0 falls below -1.0).
 ///
-/// `__host__ __device__` so a HOST test can check the ordering without a GPU: the property is arithmetic,
-/// not parallelism.
+/// `__host__ __device__ inline` so a HOST test can check the ordering without a GPU: the property is
+/// arithmetic, not parallelism.  `inline` es lo que evita el "multiple definition" del enlazador - dos
+/// traslados (ik2_main.cu y ik2_qwen4_sample.cu) ven la cabecera y cada uno emitiria su propia copia con
+/// enlace externo.
 IK2_Q4_HD unsigned monotone_key(float f) {
     unsigned u;
     memcpy(&u, &f, sizeof(u));
