@@ -28,24 +28,22 @@ __global__ void join_kernel(float* joined, const float* e, const float* h, int64
     joined[i] = i < d ? e[i] : h[i - d];
 }
 
-/// THE STACK'S NORM, PER STREAM.  The MTP's `hnorm` is a gamma per stream ([hc][n_embd]), so each stream's
-/// vector is normalised on its own - not one norm over the whole stack.
+/// THE STACK'S NORM.  The MTP's `hnorm` is a gamma over the WHOLE stack ([hc][n_embd]), and the norm reduces
+/// over all of it - NOT per stream (the trunk's hc norms are per stream; this one is not, because the
+/// reference's `h` is the flat [hc*n_embd] vector and its norm runs over that whole vector).
 ///
-/// One block per stream; the sum of squares is a block reduction, and the gamma's row is the stream's.
+/// One block; the sum of squares is a block reduction over the entire stack.
 __global__ void mtp_stack_norm_kernel(const float* __restrict__ R, const float* __restrict__ gamma, float eps,
-                                      int64_t n_embd, float* __restrict__ out, uint16_t* __restrict__ out16) {
+                                      int64_t n_embd, int64_t hc, uint16_t* __restrict__ out16) {
     __shared__ float scratch[32];
-    const int64_t c = blockIdx.x;
-    const float* Rc = R + c * n_embd;
-    float* outc = out + c * n_embd;
-    uint16_t* outc16 = out16 + c * n_embd;
+    __shared__ float part[32];
+    const int64_t total = hc * n_embd;
     float ss = 0.0f;
-    for (int64_t d = threadIdx.x; d < n_embd; d += blockDim.x) {
-        const float v = Rc[d];
+    for (int64_t i = threadIdx.x; i < total; i += blockDim.x) {
+        const float v = R[i];
         ss += v * v;
     }
     // the reduction: a warp's shuffle, then one warp over the partials
-    __shared__ float part[32];
     for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
     __syncthreads();
@@ -55,29 +53,24 @@ __global__ void mtp_stack_norm_kernel(const float* __restrict__ R, const float* 
         if (threadIdx.x == 0) scratch[0] = p;
     }
     __syncthreads();
-    const float rs = rsqrtf(scratch[0] / (float) n_embd + eps);
-    for (int64_t d = threadIdx.x; d < n_embd; d += blockDim.x) {
-        const float x = Rc[d] * rs * gamma[c * n_embd + d];
-        outc[d] = x;
-        outc16[d] = __half_as_ushort(__float2half_rn(x));
+    const float rs = rsqrtf(scratch[0] / (float) total + eps);
+    for (int64_t i = threadIdx.x; i < total; i += blockDim.x) {
+        const float x = R[i] * rs * gamma[i];
+        out16[i] = __half_as_ushort(__float2half_rn(x));
     }
 }
 
 /// THE CONCAT of the MTP's input: [enorm(e) ; hnorm(h)_c] per stream.  The embedding's norm is the same
 /// for every stream (the reference repeats it), so it is written hc times.
+///
+/// The output is [hc][2*n_embd]: the stream-major layout the reference's reshape produces.
 __global__ void mtp_concat_kernel(const uint16_t* __restrict__ e16, const uint16_t* __restrict__ h16, int64_t n_embd,
-                                  uint16_t* __restrict__ out) {
+                                  int64_t hc, uint16_t* __restrict__ out) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 2 * n_embd) return;
-    out[i] = i < n_embd ? e16[i] : h16[i - n_embd];
-}
-
-/// FP16 -> F32.  The eh_proj's GEMM writes FP16 (cuBLAS), and the block's residual stack is F32 - like the
-/// trunk's, because that is what the mixer reads.
-__global__ void mtp_f16_to_f32_kernel(const uint16_t* __restrict__ src, float* __restrict__ dst, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    dst[i] = __half2float(__ushort_as_half(src[i]));
+    if (i >= hc * 2 * n_embd) return;
+    const int64_t c = i / (2 * n_embd);          // the stream
+    const int64_t j = i - c * 2 * n_embd;        // the place inside the stream
+    out[i] = (j < n_embd) ? e16[j] : h16[c * n_embd + (j - n_embd)];
 }
 
 /// EL ARGMAX de los logits del bloque, en el device (una cadena son varios pasos, y una ida y vuelta al
@@ -145,21 +138,20 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* strea
     }
     // ---- e_norm: the embedding's norm, and its FP16 image (the concat is FP16)
     {
-        float* tmp = m.mtp_res;   // hc*n_embd floats: plenty for one row
+        float* tmp = m.mtp_tmp;   // n_embd floats: the embedding's row, normalised in place
         cudaMemcpyAsync(tmp, e, (size_t) ne * 4, cudaMemcpyDeviceToDevice, st);
         strata::kernels::rms_norm_weighted(tmp, m.mtp_w.enorm, 1, ne, (float) g.rms_eps, st);
         strata::kernels::f32_to_f16_bulk(tmp, m.mtp_h16, ne, st);
     }
-    // ---- h_norm: the stack's norm, PER STREAM
-    mtp_stack_norm_kernel<<<(unsigned) hc, 256, 0, st>>>(R, m.mtp_w.hnorm, (float) g.rms_eps, ne, m.mtp_res,
-                                                        m.mtp_res16);
+    // ---- h_norm: the stack's norm, over the WHOLE stack (the reference's `h` is the flat [hc*n_embd])
+    mtp_stack_norm_kernel<<<1, 256, 0, st>>>(R, m.mtp_w.hnorm, (float) g.rms_eps, ne, hc, m.mtp_hnorm16);
     // ---- concat: [e_norm ; h_norm_c] per stream
-    mtp_concat_kernel<<<(unsigned) ((hc * 2 * ne + 255) / 256), 256, 0, st>>>(m.mtp_h16, m.mtp_res16, ne,
+    mtp_concat_kernel<<<(unsigned) ((hc * 2 * ne + 255) / 256), 256, 0, st>>>(m.mtp_h16, m.mtp_hnorm16, ne, hc,
                                                                               m.mtp_concat);
-    // ---- res = eh_proj @ concat: ONE GEMM with hc rows (one per stream)
-    k::gemm16(m.blas, m.mtp_w.eh_proj, (int) ne, (int) (2 * ne), m.mtp_concat, (int) hc, m.mtp_res16, (int) ne);
-    // y su imagen F32: la pila del bloque es F32, como la del tronco (es lo que el mixer lee)
-    mtp_f16_to_f32_kernel<<<(unsigned) ((hc * ne + 255) / 256), 256, 0, st>>>(m.mtp_res16, m.mtp_R, hc * ne);
+    // ---- res = eh_proj @ concat: ONE GEMM with hc rows (one per stream).  The GEMM's output is F32 (that
+    // is the accumulator's type), and the block's residual stack is F32 - like the trunk's, because that is
+    // what the mixer reads.
+    k::gemm16(m.blas, m.mtp_w.eh_proj, (int) ne, (int) (2 * ne), m.mtp_concat, (int) hc, m.mtp_R, (int) ne);
 
     // ---- the block IS a layer: the mixer, la atencion, el MoE.  Su propio estado (la KV y el indexer son
     // suyos: el drafter corre su propia secuencia).

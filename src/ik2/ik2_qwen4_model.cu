@@ -835,8 +835,8 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             ok &= cudaMalloc(&m.mtp_h, nb * 4) == cudaSuccess;
             ok &= cudaMalloc(&m.mtp_h16, nb * 2) == cudaSuccess;
             ok &= cudaMalloc(&m.mtp_concat, (uint64_t) g.hc * 2 * nb * 2) == cudaSuccess;
-            ok &= cudaMalloc(&m.mtp_res, nh * 4) == cudaSuccess;
-            ok &= cudaMalloc(&m.mtp_res16, nh * 2) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_tmp, nb * 4) == cudaSuccess;
+            ok &= cudaMalloc(&m.mtp_hnorm16, nh * 2) == cudaSuccess;
             ok &= cudaMalloc(&m.mtp_logits, (uint64_t) g.n_vocab * 4) == cudaSuccess;
             if (!ok) {
                 err = "the MTP block's buffers could not be allocated";
@@ -849,7 +849,7 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             // los tokens de la cadena: depth+1 (la cadena rehecha, tras el rollback, llega a n+1 pasos)
             ok &= cudaMalloc(&m.mtp_tokens, (uint64_t) (kMtpDepth + 1) * 4) == cudaSuccess;
             for (void* p : {(void*) m.mtp_R, (void*) m.mtp_h, (void*) m.mtp_h16, (void*) m.mtp_concat,
-                            (void*) m.mtp_res, (void*) m.mtp_res16, (void*) m.mtp_logits})
+                            (void*) m.mtp_tmp, (void*) m.mtp_hnorm16, (void*) m.mtp_logits})
                 m.owned.push_back(p);
         }
         // la pila residual: hc streams de n_embd, inicializada con el embedding del primer token

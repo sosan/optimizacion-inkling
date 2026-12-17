@@ -128,12 +128,12 @@ struct Qwen4Model {
     Qwen4Layer mtp;             ///< la capa del bloque MTP
     MtpBlockWeights mtp_w;      ///< sus pesos propios (los nextn.*)
     bool has_mtp = false;       ///< el fichero trae el bloque
-    float* mtp_R = nullptr;     ///< (hc, n_embd) la pila residual del bloque
+    float* mtp_R = nullptr;     ///< (hc, n_embd) la pila residual del bloque (F32: lo que el mixer lee)
     float* mtp_h = nullptr;     ///< (n_embd) la activacion del bloque (la entrada del mixer de cabeza)
     uint16_t* mtp_h16 = nullptr;///< (n_embd) su imagen FP16
-    float* mtp_concat = nullptr;///< (hc, 2*n_embd) el [enorm(e) ; hnorm(h)] de cada stream
-    float* mtp_res = nullptr;   ///< (hc, n_embd) la salida de eh_proj
-    uint16_t* mtp_res16 = nullptr;///< (hc, n_embd) su imagen FP16 (la capa la lee)
+    uint16_t* mtp_concat = nullptr;///< (hc, 2*n_embd) el [enorm(e) ; hnorm(h)] de cada stream, en FP16
+    float* mtp_tmp = nullptr;   ///< (n_embd) el temporal de la norma de la embedding
+    uint16_t* mtp_hnorm16 = nullptr;///< (hc, n_embd) el h_norm de cada stream, en FP16
     float* mtp_logits = nullptr;///< (n_vocab) los logits de la propuesta
     float* mtp_host = nullptr;   ///< (n_embd) el buffer de host FIJADO de la embedding (la fila se lee en host)
     int32_t* mtp_tokens = nullptr;///< (kMtpDepth) los tokens que la cadena propone (en el device)

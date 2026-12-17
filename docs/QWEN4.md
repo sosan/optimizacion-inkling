@@ -401,20 +401,88 @@ contra `pooled[n_bid]` fallan seis tokens).
 cuatro mitades) mientras que la atención lee mitades. Las dos regiones son la misma memoria; sólo cambia la
 unidad del paso.
 
+## El pool de los expertos en VRAM
+
+`src/ik2/ik2_qwen4_expert_pool.cuh`. Sin él, cada token copia sus expertos **por PCIe** desde el fichero
+mapeado: 320 copias de ~1,3 MB por token (40 capas × 8 expertos), y la copia es de memoria *pageable*, así
+que el driver la prepara y bloquea. Es el coste dominante del MoE, y es puro desperdicio: los mismos expertos
+vuelven en el token siguiente.
+
+El pool son **slots** de tamaño fijo (las tres matrices de un expert, contiguas) en VRAM, y un slot es una
+caché de la copia del host (el fichero mapeado sigue siendo el respaldo: evictar no pierde nada, así que no
+hay que escribir nada de vuelta). Guarda los bytes **cuantizados**, no su imagen FP16: la imagen es cinco
+veces mayor que todo el presupuesto.
+
+La eviction es **CLOCK** (segunda oportunidad): una mano que recorre los slots; un slot referenciado recibe
+una segunda oportunidad y se le borra el bit. CLOCK es O(1) por toque, y un LRU con lista movería ~1000
+entradas en cada uno de los 320 toques de un token.
+
+La clave es **(capa, expert)**: el mismo id de experto en otra capa es otro experto. La cola del indexador de
+la QSA tuvo el mismo error y lo regaló: se puntuaba contra `pooled[n_bid]`, que **se mueve** al completarse
+un bloque — el valor constante es `dead`.
+
+Presupuesto: `IK2_EXPERT_VRAM_GB` (0 = automático: un cuarto de la VRAM libre, tope 4 GiB). Si no cabe, el
+modelo corre igual que antes. Test: `tests/ik2_qwen4_expert_pool_test.cpp`.
+
+## El vector de control (seam 5.6)
+
+`src/kernels/cuda/cvec.cu` (copia del motor, sin dependencias suyas) + `src/ik2/ik2_cvec.{cuh,cu}` (el
+cargador). El fichero es un GGUF con `general.architecture = "controlvector"` y un tensor F32
+`direction.<capa>` por capa; `--cvec <file.gguf> [--cvec-mode project|add] [--cvec-layers A B]`.
+
+Se aplica **después del write del FFN** de cada capa que cubre — la referencia es `build_cvec`, justo detrás
+del segundo `build_hc_combine` (el motor: `layer.cpp:1653` y `verify.cpp:3758`). En modo *project* la
+dirección se normaliza y su norma es la escala; en modo *add* se suma con escala 1.
+
+Sin vector cargado, `covers()` es falso y la pila no se toca: el resultado es **idéntico bit a bit**.
+
+Test: `tests/ik2_cvec_test.cu` (necesita GPU; es el test de paridad del motor, sin la parte de `fused_gr`).
+
+## El bloque MTP, encadenado
+
+`src/ik2/ik2_qwen4_mtp.cu` + el binding del bloque `blk.<tronco>.nextn.*`. El bloque es **una capa más** (de
+atención completa, con sus propios pesos y su propio estado: la KV y el indexer son suyos, porque el drafter
+corre su propia secuencia).
+
+Su entrada es el **join** de la embedding del token siguiente y la pila residual del token anterior:
+
+```
+e_norm = rms_norm(embedding[token], enorm)       [n_embd]
+h_norm = rms_norm(pila, hnorm) POR STREAM         [hc][n_embd]
+concat = [e_norm ; h_norm_c] por stream            [hc][2*n_embd]
+res    = eh_proj @ concat                         [hc][n_embd]
+```
+
+y su cabeza es su **propio mixer** (`nextn.hc_head_*`) sobre la pila, con la matriz de salida del target.
+
+**El bloque se encadena sobre sí mismo**: la pila que deja su mixer de cabeza es el `h` del paso siguiente
+(el upstream lo dice: *"the next draft step reads this residual as its h"*). Así una sola capa propone
+varios tokens y el target los verifica en un solo lote.
+
+La ronda del MTP va **después** del decode del target, porque el bloque procesa un token con la pila del
+target *en la posición de ese token*. La primera verificación es **gratis**: la predicción del target para
+la posición siguiente son sus propios logits.
+
+Su KV es su propia secuencia, así que tiene que llevar la cuenta de los tokens **aceptados**: tras el
+rollback la cadena se vuelve a hacer con `n+1` pasos (el ancla y los n aceptados). Por eso el snapshot
+cubre también la pila residual del target (`R_shadow`).
+
+El split tool gana `--keep-mtp`: sin él el bloque se descartaba (y con él la metadata lo declara y la
+geometría lo resta del tronco, como el motor lo trata).
+
 ## Lo que queda
 
 - **El prefill**: todo lo de arriba es *decode* (un token). El camino de prompt (la atención sobre toda la
   secuencia, el pooling del indexer por bloques) es otro.
-- **El PLE** (n-gram) de la capa 2 y el **bloque MTP** del fichero.
+- **El PLE** (n-gram) de la capa 2.
 - **La verificación en hardware**: todo el camino de device está sin ejecutar. La máquina con GPU es la
   prueba real; el host reference es el ground truth contra el que comparar.
-- **El lote del QSA**: la atención de las capas QSA corre por token dentro del lote (el indexer y la
-  selección son por query). Lotea su proyección de K, V y Q es el siguiente paso, y son cinco capas de
-  cuarenta y una.
-- **El GEMM agrupado de los expertos ruteados**: el lote los corre por token, así que el peso de un experto
-  se lee una vez por token que lo elige. Agruparlos por experto es lo que hace el motor.
+- **La proyección del QSA en lote**: las proyecciones de K, V y Q se calculan token a token dentro del
+  lote (el GEMM de tres filas es el mismo launch que el de una). Es un GEMM, así que lotearlo es calcular
+  `n_embd × B` filas de una vez.
 - **La muestreo**: el verificador es greedy (compara argmax). Con muestreo hace falta comparar con la
   probabilidad del target, no con el argmax.
+- **El motor de la QSA**: las 40 capas del QSA son 35 de GDN y 5 de QSA; la capa 0 es de atención densa.
 
 ## Un aviso sobre `include/strata/`
 
