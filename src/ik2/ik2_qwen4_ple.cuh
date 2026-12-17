@@ -33,9 +33,13 @@
 
 #include <cstdint>
 
+#include "ik2_qwen4_geom.cuh"
+
 namespace ik2::qwen4 {
 
-// The geometry, as the artifact's own constants (include/strata/kernels/ngram.hpp:31-48).
+// The ARTIFACT's geometry (include/strata/kernels/ngram.hpp:31-48): the constants a Qwen4-35B-A3B file says.
+// They are DEFAULTS, not the contract - a GSQ-RCO file says n_embd 2048 and a gathered row of 128, and the
+// block is handed `ple_geom()` of its own geometry instead of these.
 inline constexpr int kPleNEmbD = strata::kernels::NG_N_EMBD;   // 2560
 inline constexpr int kPleHeadDim = strata::kernels::PLE_HEAD_DIM;   // 160
 inline constexpr int kPleNgramSize = strata::kernels::NGRAM_SIZE;   // 3
@@ -49,6 +53,19 @@ inline constexpr int kPleDil = strata::kernels::NGRAM_SIZE;   // 3: the conv's d
 inline constexpr int32_t kPleTokenNull = strata::kernels::TOKEN_NULL;   // -1
 inline constexpr int32_t kPleEosTokenId = strata::kernels::PLE_EOS_TOKEN_ID;
 inline constexpr float kPleRmsEps = strata::kernels::NG_RMS_EPS;
+
+/// The block's runtime geometry for a model: everything the constants above assume is the artifact's, taken
+/// from the file's own metadata.  `ple.layers` says which block carries the PLE (the artifact says [1]).
+inline strata::kernels::PleGeom ple_geom(const Geometry& g) {
+    strata::kernels::PleGeom p;
+    p.n_embd = (int) g.n_embd;
+    p.head_dim = (int) g.ple_head_dim;
+    p.ngram_size = (int) g.ple_ngram_size;
+    p.heads_per_ngram = (int) g.ple_heads_per_ngram;
+    p.conv_kernel = (int) g.ple_conv_kernel;
+    p.hc = (int) g.hc;
+    return p;
+}
 
 /// The block's weight names, for a loader that checks them before reading.
 const char* const kPleKey = "blk.1.ple_key.weight";

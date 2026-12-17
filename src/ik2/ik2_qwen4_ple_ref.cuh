@@ -88,8 +88,9 @@ inline void grouped_norm(std::vector<float>& x, const float* w, int hc, int n_em
 /// The block does NOT write back to the history: the caller owns that state, and the block stays a pure
 /// function of its inputs, which is what makes the chunked-versus-single-shot property testable.
 inline void ple_block(const strata::kernels::PleWeights& w, const float* emb, const float* hidden,
-                      const float* hist_rows, strata::kernels::PleOut& out, float eps) {
-    const int n_embd = kPleNEmbD, hc = kPleHc, hc_dim = kPleHcDim;
+                      const float* hist_rows, strata::kernels::PleOut& out, float eps,
+                      const strata::kernels::PleGeom& g = strata::kernels::kPleArtifactGeom) {
+    const int n_embd = g.n_embd, hc = g.hc, hc_dim = g.hc_dim();
 
     // key = grouped_norm(ple_key @ emb).  The weight is [n_embd][hc_dim] row-major, w[o*n_embd+i].
     std::vector<float> key(static_cast<size_t>(hc_dim), 0.0f);
@@ -150,13 +151,13 @@ inline void ple_block(const strata::kernels::PleWeights& w, const float* emb, co
     // The weight is GGML-NATIVE: `kW[k + kern*c]`.  The manifest's shape is [4, 10240] with ne0 = 4 fast,
     // and the reference's numpy `kernel[k][c]` is its TRANSPOSE.
     std::vector<float> conv(static_cast<size_t>(hc_dim), 0.0f);
-    for (int k = 0; k < kPleConvKernel; ++k) {
-        const int row = kPleHist - (kPleConvKernel - 1 - k) * kPleDil;   // tap 0 reads the FURTHEST back
+    const int nhist = g.hist();
+    for (int k = 0; k < g.conv_kernel; ++k) {
+        const int row = nhist - (g.conv_kernel - 1 - k) * g.dil();   // tap 0 reads the FURTHEST back
         for (int c = 0; c < hc_dim; ++c) {
-            const uint16_t wv = w.conv1d_f16[static_cast<size_t>(k) + static_cast<size_t>(kPleConvKernel) * c];
-            const float v = (row == kPleHist) ? normalized[static_cast<size_t>(c)]
-                                              : hist_rows[static_cast<size_t>(row) +
-                                                          static_cast<size_t>(kPleHist) * c];
+            const uint16_t wv = w.conv1d_f16[static_cast<size_t>(k) + static_cast<size_t>(g.conv_kernel) * c];
+            const float v = (row == nhist) ? normalized[static_cast<size_t>(c)]
+                                           : hist_rows[static_cast<size_t>(row) + static_cast<size_t>(nhist) * c];
             conv[static_cast<size_t>(c)] += f16_to_f32(wv) * v;
         }
     }
@@ -185,11 +186,13 @@ inline void ple_block(const strata::kernels::PleWeights& w, const float* emb, co
 ///
 /// The layout is `hist[row + NG_HIST*channel]` - the row varies fastest inside each channel - the same one the
 /// conv reads.  A channel-slowest layout would read a transposed state.
-inline void ple_history_advance(float* hist, const float* normalized) {
-    for (int c = 0; c < kPleHcDim; ++c) {
-        float* column = hist + static_cast<size_t>(c) * kPleHist;
-        for (int r = 0; r + 1 < kPleHist; ++r) column[r] = column[r + 1];
-        column[kPleHist - 1] = normalized[c];
+inline void ple_history_advance(float* hist, const float* normalized,
+                                const strata::kernels::PleGeom& g = strata::kernels::kPleArtifactGeom) {
+    const int hc_dim = g.hc_dim(), nhist = g.hist();
+    for (int c = 0; c < hc_dim; ++c) {
+        float* column = hist + static_cast<size_t>(c) * nhist;
+        for (int r = 0; r + 1 < nhist; ++r) column[r] = column[r + 1];
+        column[nhist - 1] = normalized[c];
     }
 }
 

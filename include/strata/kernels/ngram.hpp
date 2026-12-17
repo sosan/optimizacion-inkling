@@ -41,6 +41,42 @@ inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
+/// THE PLE'S GEOMETRY AT RUNTIME.  The constants above are the ARTIFACT's (Qwen4-35B-A3B: n_embd 2560, one
+/// gathered row 160); a model's own metadata can say something else - the GSQ-RCO files declare
+/// `embedding_length = 2048` and `embedding_length_per_layer_input = 128` - so every entry point that used to
+/// read a constant reads one of these instead.  The derived values are the same formulas the constants use.
+struct PleGeom {
+    int n_embd = NG_N_EMBD;              // the model's width: the key/value projection's width
+    int head_dim = PLE_HEAD_DIM;         // embedding_length_per_layer_input: one gathered row
+    int ngram_size = NGRAM_SIZE;         // the hash's window
+    int heads_per_ngram = HEADS_PER_NGRAM;
+    int conv_kernel = PLE_CONV_KERNEL;   // the conv's taps
+    int hc = NG_HC;                      // hyper_connection.count: the residual's streams
+
+    /// The hash's columns: (ngram_size - 1) * heads_per_ngram.
+    constexpr int n_heads() const { return (ngram_size - 1) * heads_per_ngram; }
+    /// The conv's history rows: (conv_kernel - 1) * ngram_size.
+    constexpr int hist() const { return (conv_kernel - 1) * ngram_size; }
+    /// The conv's dilation IS the n-gram size (the artifact's own; see ple.hpp's conv comment).
+    constexpr int dil() const { return ngram_size; }
+    /// The residual stack's width: hc streams of n_embd.
+    constexpr int hc_dim() const { return hc * n_embd; }
+    /// One IQ4_NL row's bytes: head_dim/32 blocks of 18 (fp16 d + 16 code bytes).
+    constexpr uint64_t row_bytes() const { return (uint64_t) (head_dim / 32) * 18; }
+    /// The shape every kernel needs: positive, head_dim a multiple of 32, a window of at least two.
+    constexpr bool valid() const {
+        return n_embd > 0 && n_embd % 32 == 0 && head_dim > 0 && head_dim % 32 == 0 && ngram_size >= 2 &&
+               heads_per_ngram > 0 && conv_kernel >= 1 && hc > 0;
+    }
+};
+inline constexpr PleGeom kPleArtifactGeom{};
+constexpr bool operator==(const PleGeom& a, const PleGeom& b) {
+    return a.n_embd == b.n_embd && a.head_dim == b.head_dim && a.ngram_size == b.ngram_size &&
+           a.heads_per_ngram == b.heads_per_ngram && a.conv_kernel == b.conv_kernel && a.hc == b.hc;
+}
+/// Whether this IS the artifact's geometry (the pinned native post-ops path only accepts it).
+constexpr bool ple_is_artifact(PleGeom g) { return g == kPleArtifactGeom; }
+
 // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
 inline constexpr uint64_t PLE_TABLE_ROWS = 320001536ull;

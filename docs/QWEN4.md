@@ -536,7 +536,7 @@ y el MoE, el `layout.hpp` del engine (que es el que trae `qsa_shapes`) hace falt
 Sincronizar **todo** `include/strata/` con el engine es un trabajo aparte, y conviene hacerlo antes de que
 la ruta qwen4 dependa de mas cabeceras: cada `.cu` que se trae del engine arrastra las suyas.
 
-## PLE (n-gram): el bloque está escrito y **bloqueado**
+## PLE (n-gram): el bloque está escrito y su geometría YA está parametrizada
 
 El device está completo (`src/ik2/ik2_qwen4_ple_device.cu`, copia de `engine/src/kernels/cuda/ple.cu`):
 `ple_block`, `ple_block_projected`, `ple_history_advance`, la dequant de IQ4_NL y el hash canónico en
@@ -545,18 +545,30 @@ El device está completo (`src/ik2/ik2_qwen4_ple_device.cu`, copia de `engine/sr
 guarda EOS 248044, y las ventanas son PREFIJOS - bigram heads 0..7, trigram 8..15). La conv es dilación 3,
 layout `hist[row + NG_HIST*canal]`, y ya aplica SiLU. Test: `tests/ik2_qwen4_ple_test.cpp`.
 
-**NO está cableado, y hay dos bloqueos que no son de cableado:**
+**La geometría ya es de ejecución.** Antes las constantes del artifact (`NG_N_EMBD = 2560`,
+`PLE_HEAD_DIM = 160`) eran EL contrato, y el modelo real dice otra cosa: su metadata trae
+`qwen4exp.embedding_length = 2048` y `qwen4exp.embedding_length_per_layer_input = 128` (el README del repo
+lo confirma: `token_embd.weight` 248,320 x **2048**; la tabla n-gram 160,003,584 x **128**). Ahora:
 
-1. **La geometría no casa.** `include/strata/kernels/ngram.hpp` fija `NG_N_EMBD = 2560` y
-   `PLE_HEAD_DIM = 160`. El modelo real dice otra cosa: su metadata trae
-   `qwen4exp.embedding_length = 2048` y `qwen4exp.embedding_length_per_layer_input = 128`, y el README del
-   repo lo confirma (`token_embd.weight` 248,320 x **2048**; la tabla n-gram 160,003,584 x **128**). El
-   bloque leería los pesos con la forma equivocada y produciría basura en silencio. Parametrizarlo es
-   viable (las constantes se usan como valores de ejecución, no como tamaños de shared memory: 13 usos en
-   `ple_device.cu`), pero es un cambio propio, no un cableado.
-2. **La tabla n-gram es un fichero aparte.** No va dentro del shard del modelo: es
-   `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (21.76 GB) o `…-BF16.gguf` (40.96 GB), y el README lo pasa con
-   `--ple`. `ik2_main.cu` no tiene ningún `--ple-gguf`, así que la tabla no se puede cargar.
+- `include/strata/kernels/ngram.hpp` define `PleGeom`: la geometría en runtime (n_embd, head_dim,
+  ngram_size, heads_per_ngram, conv_kernel, hc) con los derivados como fórmulas (`n_heads()`, `hist()`,
+  `dil()`, `hc_dim()`, `row_bytes()`), `valid()` y `ple_is_artifact()`. Las constantes viejas siguen ahí,
+  como valores por defecto del artifact.
+- `ple.hpp`: `ple_block`, `ple_block_projected`, `ple_history_advance`, `ple_iq4nl_dequant` y
+  `ple_block_scratch_bytes` reciben `const PleGeom& g` (default: el del artifact).
+- `ik2_qwen4_geom`: `Geometry` trae `ple_head_dim`, `ple_ngram_size`, `ple_heads_per_ngram`,
+  `ple_conv_kernel`, leídos de `embedding_length_per_layer_input`, `ple.ngram_size`, `ple.heads_per_ngram`
+  y `ple.conv_kernel` (ausentes = default del artifact), validados en `read_geometry`.
+- `ik2_qwen4_ple.cuh`: `ple_geom(const Geometry&)` convierte la geometría del fichero en `PleGeom`.
+- La ruta nativa de post-ops (`native_ple_postops`) sigue clavada a la geometría del artifact: cualquier
+  otra geometría lanza en vez de correr constantes equivocadas sobre los pesos del modelo.
+
+**Queda UN bloqueo, y no es de cableado:** la tabla n-gram es un fichero aparte. No va dentro del shard del
+modelo: es `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (21.76 GB) o `…-BF16.gguf` (40.96 GB), y el README lo pasa
+con `--ple`. `ik2_main.cu` no tiene ningún `--ple-gguf`, así que la tabla no se puede cargar. Además el
+hash (`PleConsts`: multipliers, vocab/offset por cabeza) son constantes del artifact: si la tabla del
+modelo trae los suyos en metadata (`ple.layer_multipliers`, `ple.head_vocab_sizes`, `ple.head_offsets`),
+hay que leerlos antes de usar el hash con ese fichero.
 
 ## Bloque MTP
 

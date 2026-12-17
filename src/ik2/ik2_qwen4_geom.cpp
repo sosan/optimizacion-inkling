@@ -60,6 +60,11 @@ bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
         {"hyper_connection.low_rank", &g.hc_lr},
         {"expert_feed_forward_length", &g.n_ff},
         {"expert_shared_feed_forward_length", &g.n_ff_shexp},
+        // the PLE's own geometry: absent keys keep the artifact's defaults.
+        {"embedding_length_per_layer_input", &g.ple_head_dim},
+        {"ple.ngram_size", &g.ple_ngram_size},
+        {"ple.heads_per_ngram", &g.ple_heads_per_ngram},
+        {"ple.conv_kernel", &g.ple_conv_kernel},
     };
     for (const Key& k : keys)
         if (!read_int(src, (p + k.key).c_str(), *k.out, false, err)) return false;
@@ -126,6 +131,14 @@ bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
     if (g.n_rot > g.head_dim || g.n_rot > g.idx_key_dim || g.n_rot % 2) {
         err = p + "rope.dimension_count = " + std::to_string(g.n_rot) +
               " is not an even slice of the head widths";
+        return false;
+    }
+    if (g.ple_head_dim <= 0 || g.ple_head_dim % 32 || g.ple_ngram_size < 2 || g.ple_heads_per_ngram <= 0 ||
+        g.ple_conv_kernel < 1) {
+        err = p + "the PLE geometry is not usable: embedding_length_per_layer_input = " +
+              std::to_string(g.ple_head_dim) + ", ple.ngram_size = " + std::to_string(g.ple_ngram_size) +
+              ", ple.heads_per_ngram = " + std::to_string(g.ple_heads_per_ngram) + ", ple.conv_kernel = " +
+              std::to_string(g.ple_conv_kernel);
         return false;
     }
     if (const strata::MetaValue* v = src.get((p + "attention.layer_norm_rms_epsilon").c_str())) {

@@ -219,6 +219,100 @@ int main() {
         CHECK(hist[static_cast<size_t>(1) * kPleHist + kPleHist - 1] == 99.0f);
     }
 
+    // ---- the geometry is RUNTIME: a model's own metadata says its dimensions, and the derived ones follow.
+    {
+        // A GSQ-RCO-shaped geometry: 2048 wide, gathered rows of 128.
+        Geometry g;
+        g.n_embd = 2048;
+        g.ple_head_dim = 128;
+        strata::kernels::PleGeom p = ple_geom(g);
+        CHECK(p.n_embd == 2048);
+        CHECK(p.head_dim == 128);
+        CHECK(p.hc_dim() == 4 * 2048);
+        CHECK(p.n_heads() == (3 - 1) * 8);
+        CHECK(p.hist() == (4 - 1) * 3);
+        CHECK(p.dil() == 3);
+        CHECK(p.row_bytes() == (uint64_t) (128 / 32) * 18);
+        CHECK(p.valid());
+        // It is NOT the artifact's: the width alone says so, and the artifact's own geometry IS.
+        CHECK(!strata::kernels::ple_is_artifact(p));
+        CHECK(strata::kernels::ple_is_artifact(strata::kernels::kPleArtifactGeom));
+        // A geometry the kernels cannot use is refused by `valid()`.
+        strata::kernels::PleGeom bad = p;
+        bad.head_dim = 100;   // not a multiple of 32
+        CHECK(!bad.valid());
+    }
+
+    // ---- the block runs on a SMALL, non-artifact geometry: every property above holds there too, which is
+    // what says the dimensions are parameters and not the constants they started as.
+    {
+        const int n_embd = 64, hc = 2, hc_dim = 128, nhist = 2;   // conv_kernel 2, ngram_size 2 -> hist 2
+        strata::kernels::PleGeom g;
+        g.n_embd = n_embd;
+        g.head_dim = 32;
+        g.ngram_size = 2;
+        g.heads_per_ngram = 1;
+        g.conv_kernel = 2;
+        g.hc = hc;
+        CHECK(g.valid());
+        CHECK(g.hist() == nhist);
+
+        strata::kernels::PleWeights w;
+        std::vector<uint16_t> key(static_cast<size_t>(hc_dim) * n_embd, 0);
+        std::vector<uint16_t> val(static_cast<size_t>(n_embd) * n_embd, 0);
+        std::vector<float> nkey(static_cast<size_t>(hc_dim), 1.0f);
+        std::vector<float> nquery(static_cast<size_t>(hc_dim), 1.0f);
+        std::vector<float> nconv(static_cast<size_t>(hc_dim), 1.0f);
+        std::vector<uint16_t> conv_w(static_cast<size_t>(g.conv_kernel) * hc_dim, 0);
+        w.key_bf16 = key.data();
+        w.value_bf16 = val.data();
+        w.norm_key = nkey.data();
+        w.norm_query = nquery.data();
+        w.norm_conv = nconv.data();
+        w.conv1d_f16 = conv_w.data();
+        for (int i = 0; i < n_embd; ++i) key[static_cast<size_t>(i)] = 0x3F80;
+        for (int i = 0; i < n_embd; ++i) val[static_cast<size_t>(i)] = 0x3F80;
+
+        std::vector<float> emb(static_cast<size_t>(n_embd), 1.0f);
+        std::vector<float> hidden(static_cast<size_t>(hc_dim), 0.0f);
+        std::vector<float> hist(static_cast<size_t>(nhist) * hc_dim, 0.0f);
+        strata::kernels::PleOut out;
+        std::vector<float> key_o(static_cast<size_t>(hc_dim)), value_o(static_cast<size_t>(n_embd));
+        std::vector<float> gate_o(static_cast<size_t>(hc)), gated_o(static_cast<size_t>(hc_dim));
+        std::vector<float> norm_o(static_cast<size_t>(hc_dim)), conv_o(static_cast<size_t>(hc_dim));
+        std::vector<float> result_o(static_cast<size_t>(hc_dim));
+        out.key = key_o.data();
+        out.value = value_o.data();
+        out.gate = gate_o.data();
+        out.gated = gated_o.data();
+        out.normalized = norm_o.data();
+        out.conv = conv_o.data();
+        out.result = result_o.data();
+
+        ref::ple_block(w, emb.data(), hidden.data(), hist.data(), out, kEps, g);
+
+        // The same three properties as the artifact geometry, at the small dimensions.
+        CHECK(std::abs(key_o[0] - std::sqrt(static_cast<float>(n_embd))) < 1e-2f);
+        CHECK(std::abs(value_o[0] - static_cast<float>(n_embd)) < 1e-3f);
+        for (int c = 0; c < hc; ++c) CHECK(gate_o[c] > 0.0f && gate_o[c] < 1.0f);
+        {
+            double sum = 0;
+            for (int d = 0; d < n_embd; ++d) sum += static_cast<double>(norm_o[d]) * norm_o[d];
+            CHECK(std::abs(std::sqrt(sum / n_embd) - 1.0) < 1e-3);
+        }
+        CHECK(std::abs(result_o[0] - (hidden[0] + gated_o[0])) < 1e-4f);
+
+        // The history advance honours the small geometry too: nhist rows, row-fastest.
+        std::vector<float> h2(static_cast<size_t>(nhist) * hc_dim, 0.0f);
+        for (int c = 0; c < hc_dim; ++c)
+            for (int r = 0; r < nhist; ++r) h2[static_cast<size_t>(c) * nhist + r] = static_cast<float>(r + 1);
+        std::vector<float> normalized(static_cast<size_t>(hc_dim), 99.0f);
+        ref::ple_history_advance(h2.data(), normalized.data(), g);
+        CHECK(h2[0] == 2.0f);
+        CHECK(h2[nhist - 1] == 99.0f);
+        CHECK(h2[static_cast<size_t>(1) * nhist + nhist - 1] == 99.0f);
+    }
+
     std::printf("ik2_qwen4_ple_test: all OK\n");
     return 0;
 }

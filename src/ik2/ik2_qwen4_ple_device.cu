@@ -44,12 +44,13 @@ bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
     return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
 }
 
-__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized) {
+__global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized,
+                                       int nhist, int hc_dim) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
-    if (channel >= NG_HC_DIM) return;
-    float* column = history + (size_t) channel * NG_HIST;
-    for (int row = 0; row + 1 < NG_HIST; ++row) column[row] = column[row + 1];
-    column[NG_HIST - 1] = normalized[channel];
+    if (channel >= hc_dim) return;
+    float* column = history + (size_t) channel * nhist;
+    for (int row = 0; row + 1 < nhist; ++row) column[row] = column[row + 1];
+    column[nhist - 1] = normalized[channel];
 }
 
 __device__ __forceinline__ uint16_t bf16_bits(float f) {
@@ -204,13 +205,16 @@ bool ple_native_bf16_enabled() { return native_bf16; }
 void ple_set_native_postops(bool enabled) { native_postops = enabled; }
 bool ple_native_postops_enabled() { return native_postops; }
 
-void ple_history_advance(float* hist, const float* normalized, void* stream) {
+void ple_history_advance(float* hist, const float* normalized, void* stream, const PleGeom& g) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (overlap(hist, (size_t) NG_HIST * NG_HC_DIM * sizeof(float),
-                normalized, (size_t) NG_HC_DIM * sizeof(float)))
+    if (!g.valid()) throw std::invalid_argument("ple_history_advance: invalid geometry");
+    const int hc_dim = g.hc_dim(), nhist = g.hist();
+    if (overlap(hist, (size_t) nhist * hc_dim * sizeof(float),
+                normalized, (size_t) hc_dim * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
-    history_advance_kernel<<<(NG_HC_DIM + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(hist, normalized);
+    history_advance_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(
+        hist, normalized, nhist, hc_dim);
     ck(cudaGetLastError(), "history advance launch");
 }
 
@@ -219,17 +223,18 @@ bool ple_block_available() {
     return cudaGetDeviceCount(&n) == cudaSuccess && n > 0;
 }
 
-uint64_t ple_block_scratch_bytes() {
+uint64_t ple_block_scratch_bytes(const PleGeom& g) {
+    if (!g.valid()) throw std::invalid_argument("ple_block_scratch_bytes: invalid geometry");
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
     // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
-    const size_t f = (size_t) (5 * NG_HC_DIM + NG_N_EMBD + NG_HC) * sizeof(float);
-    const size_t q = (size_t) (NG_N_EMBD / 32) * 34;
-    const size_t e = (size_t) NG_N_EMBD * sizeof(uint16_t);
+    const size_t f = (size_t) (5 * g.hc_dim() + g.n_embd + g.hc) * sizeof(float);
+    const size_t q = (size_t) (g.n_embd / 32) * 34;
+    const size_t e = (size_t) g.n_embd * sizeof(uint16_t);
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + e + 256;
 }
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
-               PleOut& out, void* scratch, void* stream) {
+               PleOut& out, void* scratch, void* stream, const PleGeom& g) {
     const bool native_key = w.key_native_data != nullptr && w.key_bf16 == nullptr;
     if (native_key && (!emb || !hidden || !hist_rows || !out.result || !scratch || !stream ||
                        !w.key_native_q8_1 ||
@@ -237,8 +242,8 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
                         w.key_native_type != 8)))
         throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
-    static_assert(NG_N_EMBD % 32 == 0 && NG_HC_DIM == NG_HC * NG_N_EMBD, "native PLE key geometry changed");
+    if (!g.valid()) throw std::invalid_argument("ple_block: invalid geometry");
+    const int n_embd = g.n_embd, hc = g.hc, hc_dim = g.hc_dim();
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
 
@@ -269,8 +274,9 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         {out.normalized, (size_t) hc_dim, "normalized"}, {out.conv, (size_t) hc_dim, "conv"},
         {out.result, (size_t) hc_dim, "result"}
     };
+    const size_t scratch_bytes = (size_t) ple_block_scratch_bytes(g);
     for (const auto& item : exports) {
-        if (overlap(item.pointer, item.count * sizeof(float), scratch, (size_t) ple_block_scratch_bytes()))
+        if (overlap(item.pointer, item.count * sizeof(float), scratch, scratch_bytes))
             throw std::invalid_argument(std::string("ple_block: output ") + item.name + " overlaps scratch");
     }
     if (native_key) {
@@ -280,11 +286,11 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
             (reinterpret_cast<uintptr_t>(w.key_native_q8_1) & 3u))
             throw std::invalid_argument("ple_block: native key buffers require four-byte alignment");
         const struct Region { const void* pointer; size_t bytes; } regions[] = {
-            {scratch, (size_t) ple_block_scratch_bytes()}, {emb, (size_t) n_embd * 4},
-            {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) NG_HIST * hc_dim * 4},
+            {scratch, scratch_bytes}, {emb, (size_t) n_embd * 4},
+            {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) g.hist() * hc_dim * 4},
             {w.key_native_data, weight_bytes}, {w.value_bf16, (size_t) n_embd * n_embd * 2},
             {w.norm_key, (size_t) hc_dim * 4}, {w.norm_query, (size_t) hc_dim * 4},
-            {w.norm_conv, (size_t) hc_dim * 4}, {w.conv1d_f16, (size_t) PLE_CONV_KERNEL * hc_dim * 2}
+            {w.norm_conv, (size_t) hc_dim * 4}, {w.conv1d_f16, (size_t) g.conv_kernel * hc_dim * 2}
         };
         for (const auto& region : regions)
             if (overlap(w.key_native_q8_1, native_bytes, region.pointer, region.bytes))
@@ -337,6 +343,10 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 
     const float* normalized_key = d_key;
     if (native_postops) {
+        // The pinned native path is hard-wired to the ARTIFACT's dimensions; any other geometry takes the
+        // canonical path above rather than run the wrong constants over the model's weights.
+        if (!ple_is_artifact(g))
+            throw std::invalid_argument("ple_block: native post-ops are pinned to the artifact geometry");
         // The key norm has a distinct destination; temporary query storage can
         // be reused for normalized gated values after the gate consumes it.
         NativePlePostopsBuffers buffers{d_query,d_norm,d_gate,d_gated,d_norm,d_conv,out.result};
@@ -347,8 +357,8 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         bcast_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_value, d_gate, d_gated, n_embd, hc);
         gnorm_kernel<<<hc, THREADS, 0, st>>>(d_gated, w.norm_conv, d_norm, n_embd, NG_RMS_EPS);
         conv_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hist_rows, d_norm, w.conv1d_f16, d_conv,
-                                                                         hc_dim, PLE_CONV_KERNEL, NGRAM_SIZE,
-                                                                         NG_HIST);
+                                                                         hc_dim, g.conv_kernel, g.dil(),
+                                                                         g.hist());
         add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result,
                                                                          hc_dim);
     }
@@ -374,9 +384,15 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 }
 
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
-                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream) {
+                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream,
+                        const PleGeom& g) {
     if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
-    const int n_embd = NG_N_EMBD, hc = NG_HC, hc_dim = NG_HC_DIM;
+    if (!g.valid()) throw std::invalid_argument("ple_block_projected: invalid geometry");
+    // the pinned native path only accepts the artifact's dimensions; anything else is refused here rather
+    // than run the wrong constants over the model's weights.
+    if (!ple_is_artifact(g))
+        throw std::invalid_argument("ple_block_projected: native post-ops are pinned to the artifact geometry");
+    const int n_embd = g.n_embd, hc = g.hc, hc_dim = g.hc_dim();
     float* d_scratch = (float*) scratch;
     float* d_key = d_scratch;
     float* d_query = d_key + hc_dim;
@@ -394,22 +410,25 @@ namespace {
 __constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 // one thread a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: low nibble of
 // qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
-__global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out) {
+__global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out,
+                                         int head_dim, uint64_t row_bytes) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
-    const int64_t r = i / PLE_HEAD_DIM;
-    const int e = (int) (i - r * PLE_HEAD_DIM), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * PLE_ROW_BYTES + b * 18;
+    const int64_t r = i / head_dim;
+    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * row_bytes + b * 18;
     const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
 }  // namespace
 
-void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream) {
-    const int64_t n = rows * PLE_HEAD_DIM;
+void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, const PleGeom& g) {
+    if (!g.valid()) throw std::invalid_argument("ple_iq4nl_dequant: invalid geometry");
+    const int64_t n = rows * g.head_dim;
     if (n <= 0) return;
-    ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out);
+    ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        raw, n, out, g.head_dim, g.row_bytes());
 }
 
 }  // namespace strata::kernels

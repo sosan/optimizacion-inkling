@@ -75,6 +75,13 @@ struct Geometry {
     int64_t hc = 4;                 ///< hyper_connection.count
     int64_t hc_lr = 320;            ///< hyper_connection.low_rank
 
+    // the PLE: the artifact's n-gram block (layer 1).  The defaults are the ARTIFACT's; the GSQ-RCO files
+    // declare a different width for the gathered rows (128, not 160) and a different model width (2048).
+    int64_t ple_head_dim = 160;      ///< embedding_length_per_layer_input: one gathered row's width
+    int64_t ple_ngram_size = 3;      ///< ple.ngram_size: the hash's window
+    int64_t ple_heads_per_ngram = 8; ///< ple.heads_per_ngram: the heads per n-gram prefix
+    int64_t ple_conv_kernel = 4;     ///< ple.conv_kernel: the conv's taps
+
     // the MoE, on every layer
     int64_t n_expert = 512;         ///< expert_count
     int64_t n_expert_used = 10;     ///< expert_used_count

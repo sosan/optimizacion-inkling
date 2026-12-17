@@ -28,6 +28,8 @@
 
 #include <cstdint>
 
+#include "strata/kernels/ngram.hpp"   // PleGeom: the block's geometry at runtime
+
 namespace strata::kernels {
 
 /// Opt in to pinned CUDA BF16/F32 MMVF for the PLE value projection only (default false).
@@ -108,25 +110,31 @@ struct PleOut {
 /// `cudaMalloc` three times and `cudaStreamSynchronize` once per call, and inside a graph both are errors -
 /// `ple_block: scratch: operation not permitted when stream is capturing`.  Same defect, same fix as
 /// `shared_expert`.
-uint64_t ple_block_scratch_bytes();
+/// `g` is the block's geometry: every dimension the arithmetic needs, from the model's metadata.  The default
+/// is the ARTIFACT's (Qwen4-35B-A3B); a GSQ-RCO file says 2048/128 and is handed its own.
+uint64_t ple_block_scratch_bytes(const PleGeom& g = kPleArtifactGeom);
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
-               PleOut& out, void* scratch, void* stream);
+               PleOut& out, void* scratch, void* stream, const PleGeom& g = kPleArtifactGeom);
 
 void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
-                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream);
+                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream,
+                         const PleGeom& g = kPleArtifactGeom);
 
 /// Advance the row-fastest normalized history by one token: hist[r,c] = old_hist[r+1,c], then append
 /// normalized[c] at row NG_HIST-1. One thread owns each channel, making the in-place shift well-defined.
 /// hist and normalized must be nonnull, disjoint device regions of NG_HIST*NG_HC_DIM and NG_HC_DIM floats.
 /// Async on stream, allocation-free and capture-safe. Throws on null or overlapping regions.
-void ple_history_advance(float* hist, const float* normalized, void* stream);
+void ple_history_advance(float* hist, const float* normalized, void* stream,
+                        const PleGeom& g = kPleArtifactGeom);
 
 /// Whether the CUDA path is available.  The host hash and the table read work without it; the block does not.
 bool ple_block_available();
 
-/// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl, PLE_ROW_BYTES each) to 160 floats each,
-/// the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on `stream`.
-void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream);
+/// STRATA_PLE_COMPACT: `rows` raw IQ4_NL PLE rows (PleTable::gather_raw_iq4nl, g.row_bytes() each) to
+/// g.head_dim floats each, the floats iq4nl_dequant_row writes (d times the code's value, one multiply), on
+/// `stream`.
+void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream,
+                       const PleGeom& g = kPleArtifactGeom);
 
 }  // namespace strata::kernels
