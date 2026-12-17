@@ -536,15 +536,27 @@ y el MoE, el `layout.hpp` del engine (que es el que trae `qsa_shapes`) hace falt
 Sincronizar **todo** `include/strata/` con el engine es un trabajo aparte, y conviene hacerlo antes de que
 la ruta qwen4 dependa de mas cabeceras: cada `.cu` que se trae del engine arrastra las suyas.
 
-## PLE (n-gram) de la capa 2
+## PLE (n-gram): el bloque está escrito y **bloqueado**
 
-`src/ik2/ik2_qwen4_ple.cuh` + `ik2_qwen4_ple_ref.cuh` (host) + `ik2_qwen4_ple_device.cu` (device, copia de
-`engine/src/kernels/cuda/ple.cu`). El hash canónico vive en `src/ik2/ik2_qwen4_ngram.cpp`
-(`strata::kernels::ngram_rows` / `ngram_mixed` / `iq4nl_dequant_row`), sacado de
-`engine/src/kernels/ngram.cpp`: la ventana es `[token, predicción más reciente, predicción anterior]`
-(token PRIMERO), `prev` va del más viejo al más nuevo, el corte guarda EOS 248044, y las ventanas se usan
-como PREFIJOS (bigram heads 0..7, trigram 8..15). La conv es dilación 3, layout `hist[row + NG_HIST*canal]`,
-y ya aplica SiLU. Test: `tests/ik2_qwen4_ple_test.cpp`.
+El device está completo (`src/ik2/ik2_qwen4_ple_device.cu`, copia de `engine/src/kernels/cuda/ple.cu`):
+`ple_block`, `ple_block_projected`, `ple_history_advance`, la dequant de IQ4_NL y el hash canónico en
+`src/ik2/ik2_qwen4_ngram.cpp` (`ngram_rows` / `ngram_mixed` / `iq4nl_dequant_row`: la ventana es
+`[token, predicción más reciente, predicción anterior]`, `prev` va del más viejo al más nuevo, el corte
+guarda EOS 248044, y las ventanas son PREFIJOS - bigram heads 0..7, trigram 8..15). La conv es dilación 3,
+layout `hist[row + NG_HIST*canal]`, y ya aplica SiLU. Test: `tests/ik2_qwen4_ple_test.cpp`.
+
+**NO está cableado, y hay dos bloqueos que no son de cableado:**
+
+1. **La geometría no casa.** `include/strata/kernels/ngram.hpp` fija `NG_N_EMBD = 2560` y
+   `PLE_HEAD_DIM = 160`. El modelo real dice otra cosa: su metadata trae
+   `qwen4exp.embedding_length = 2048` y `qwen4exp.embedding_length_per_layer_input = 128`, y el README del
+   repo lo confirma (`token_embd.weight` 248,320 x **2048**; la tabla n-gram 160,003,584 x **128**). El
+   bloque leería los pesos con la forma equivocada y produciría basura en silencio. Parametrizarlo es
+   viable (las constantes se usan como valores de ejecución, no como tamaños de shared memory: 13 usos en
+   `ple_device.cu`), pero es un cambio propio, no un cableado.
+2. **La tabla n-gram es un fichero aparte.** No va dentro del shard del modelo: es
+   `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (21.76 GB) o `…-BF16.gguf` (40.96 GB), y el README lo pasa con
+   `--ple`. `ik2_main.cu` no tiene ningún `--ple-gguf`, así que la tabla no se puede cargar.
 
 ## Bloque MTP
 
@@ -560,6 +572,27 @@ sobre la salida completa, history `hist[ch*3 + k]`), `gdn_l2` (solo cabezas q/k,
 (cadena serial por chunk, pairing q/k→v por MÓDULO, estado `(S, HV, S)` con j más rápido, salida × 1/√S) y
 `route` (softmax sobre todos los expertos, top-k con empate al id MENOR, pesos renormalizados sobre los
 seleccionados; una warp por token, probabilidades en registros). Test: `tests/ik2_qwen4_prefill_test.cpp`.
+
+## El prompt en trozos, y el muestreo
+
+**El prefill** (`qwen4_prefill`, en `ik2_qwen4_model.cu`): el prompt ya no va token a token. Recorre el
+MISMO forward en lote que verifica al drafter, en trozos de `--batch-tokens` (32 por defecto). Solo la
+ultima fila del ultimo trozo pasa por la cabeza - la matriz mas grande del modelo - y sus logits se copian
+de `last_logits` a `logits`, que es donde los lee el bucle de generacion. El tamano del lote es una
+decision de carga (`LoadOptions::batch_size`, entre `kBatchMin = 8` y `kBatchMax = 64`): el scratch se
+talla para el, y las tablas de host del agrupado de expertos pasaron de arreglos fijos de ocho
+tokens a vectores dimensionados por el lote.
+
+**El muestreo** (`src/ik2/ik2_qwen4_sample.{hpp,cuh,cu}`): `--temp`, `--top-p`, `--top-k` y `--seed`. La
+aritmetica de la distribucion vive en el HEADER (`ik2_qwen4_sample.hpp`), donde un test de host la
+comprueba sin GPU; el top-k de los logits se elige en el device (`cand_topk` del motor) porque son 151936
+y elegir los 64 mayores en el host cuesta mas que el paso del modelo. Con temperatura <= 0 el camino es el
+greedy de siempre (el argmax, y entre empates el token menor) y NO toca el azar.
+
+El verificador especulativo usa la regla de Leviathan cuando hay muestreo: se acepta la propuesta con
+probabilidad `min(1, p/q)` (`p` la del target, `q` la del drafter), y el token que queda en lugar del
+rechazado se SAKEA de la distribucion del propio target. El bloque MTP no da probabilidades, así que su
+ronda sigue aceptando en greedy.
 
 ## Compilar y probar
 

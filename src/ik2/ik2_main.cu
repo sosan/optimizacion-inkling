@@ -6302,17 +6302,38 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                 ik2::qwen4::qwen4_snapshot(M, nullptr);
                 ik2::qwen4::qwen4_decode_batch(M, chunk.data(), B + 1, pos, nullptr);
                 cudaDeviceSynchronize();
-                // ---- el prefijo aceptado: la fila k del lote es la predicción para la posición pos+k+1,
+                // ---- el prefijo aceptado.  La fila k del lote es la prediccion para la posicion pos+k+1,
                 // que es d(k+1) - es decir, drafts[k].
+                //
+                // GREEDY: se acepta mientras el argmax del target coincida con el del drafter.
+                //
+                // MUESTREO: la regla de Leviathan, aceptar con probabilidad min(1, p/q) - `p` es la
+                // probabilidad que el TARGET da al token del drafter y `q` la que le da el drafter.  Si
+                // p <= q el token se acepta siempre (el drafter no puede estar mas seguro de lo que esta);
+                // si p > q se acepta una proporcion, y el token que queda en su lugar se SAKEA de la
+                // distribucion del propio target (no de la residual p-q, que es una optimizacion de
+                // eficiencia: el drafter no da su distribucion completa, solo la de su propuesta).
+                // Sacar de `p` directamente es correcto: el token sale de la distribucion del target.
                 int n = 0;
                 for (int k = 0; k < B; ++k) {
                     cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, k), (size_t) g.n_vocab * 4,
                                cudaMemcpyDeviceToHost);
-                    int pred = 0;
-                    for (size_t v = 1; v < row.size(); ++v)
-                        if (row[v] > row[pred]) pred = (int) v;
-                    if (pred != drafts[(size_t) k]) break;
-                    ++n;
+                    if (sampling) {
+                        const std::vector<ik2::qwen4::Cand> cs =
+                            top_cands(ik2::qwen4::qwen4_batch_logits(M, k));
+                        const double p = ik2::qwen4::token_probability(cs, samp, drafts[(size_t) k]);
+                        const double q = probs[(size_t) k];
+                        const double accept = (q > 0.0) ? std::min(1.0, p / q) : 0.0;
+                        const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng);
+                        if (u >= accept) break;
+                        ++n;
+                    } else {
+                        int pred = 0;
+                        for (size_t v = 1; v < row.size(); ++v)
+                            if (row[v] > row[pred]) pred = (int) v;
+                        if (pred != drafts[(size_t) k]) break;
+                        ++n;
+                    }
                 }
                 // ---- el estado vuelve al snapshot y el lote se repite con lo que se queda
                 ik2::qwen4::qwen4_restore(M, nullptr);
@@ -6321,12 +6342,19 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                     const std::vector<int> keep(chunk.begin(), chunk.begin() + n + 1);
                     ik2::qwen4::qwen4_decode_batch(M, keep.data(), n + 1, pos, nullptr);
                     cudaDeviceSynchronize();
-                    // la predicción para la nueva posición: la fila n del lote
-                    cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, n), (size_t) g.n_vocab * 4,
-                               cudaMemcpyDeviceToHost);
-                    best = 0;
-                    for (size_t v = 1; v < row.size(); ++v)
-                        if (row[v] > row[best]) best = (int) v;
+                    // LA PREDICCION PARA LA NUEVA POSICION: la fila n del lote.
+                    //
+                    // GREEDY: su argmax.  MUESTREO: el token que la distribucion de esa fila SACA - que es
+                    // la parte correcta de la regla de Leviathan, el token que queda en lugar del rechazado.
+                    if (sampling) {
+                        best = ik2::qwen4::sample_token(top_cands(ik2::qwen4::qwen4_batch_logits(M, n)), samp, rng);
+                    } else {
+                        cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, n), (size_t) g.n_vocab * 4,
+                                   cudaMemcpyDeviceToHost);
+                        best = 0;
+                        for (size_t v = 1; v < row.size(); ++v)
+                            if (row[v] > row[best]) best = (int) v;
+                    }
                     // los taps de lo que se quedó entran al anillo del drafter: la próxima ronda tiene
                     // que saber los tokens que de verdad se quedaron
                     const float* acc_taps = M.taps + (size_t) (pos % M.taps_cap) * (size_t) M.n_taps *
