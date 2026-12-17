@@ -448,10 +448,14 @@ Su entrada es el **join** de la embedding del token siguiente y la pila residual
 
 ```
 e_norm = rms_norm(embedding[token], enorm)       [n_embd]
-h_norm = rms_norm(pila, hnorm) POR STREAM         [hc][n_embd]
+h_norm = rms_norm(pila, hnorm) SOBRE TODA LA PILA  [hc][n_embd]
 concat = [e_norm ; h_norm_c] por stream            [hc][2*n_embd]
 res    = eh_proj @ concat                         [hc][n_embd]
 ```
+
+**El `hnorm` reduce sobre toda la pila, no stream por stream** (las normas del tronco sí son por stream).
+La razón: el upstream normaliza el vector **plano** `[hc*n_embd]` — su `h` es ese vector, y su norma corre
+sobre él entero. El gamma sí es por elemento.
 
 y su cabeza es su **propio mixer** (`nextn.hc_head_*`) sobre la pila, con la matriz de salida del target.
 
@@ -469,6 +473,35 @@ cubre también la pila residual del target (`R_shadow`).
 
 El split tool gana `--keep-mtp`: sin él el bloque se descartaba (y con él la metadata lo declara y la
 geometría lo resta del tronco, como el motor lo trata).
+
+El bloque tiene **su propio snapshot** (`qwen4_mtp_snapshot` / `qwen4_mtp_restore`): la cadena se hace dos
+veces por ronda (la primera propone `depth` tokens, la segunda `n+1` tras el rollback), y entre ambas el
+bloque tiene que volver a su punto de partida —su posición y el estado de su indexer—. El snapshot del
+target no puede servir para eso (cubre el estado del bloque *después* de la primera cadena).
+
+## El fichero real: lo que trae y en qué forma
+
+Del `Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf` (leído por rangos, sin bajarlo entero):
+
+| | |
+|---|---|
+| `block_count` | 41 → **40 capas** del tronco + **1** bloque MTP (`blk.40.nextn.*`) |
+| `embedding_length` | 2048 |
+| `hyper_connection.count` / `.low_rank` | 4 / 256 → `hc_dim` = 8192 |
+| `token_embd.weight` | BF16, 248320 × 2048 |
+| `output.weight` | Q6_K |
+| `hc_attn_down_inject` / `hc_attn_up` (del tronco) | **Q8_0** |
+| `hc_attn_norm` / `hc_ffn_norm` | F32 |
+| `nextn.eh_proj` / `nextn.hc_head_down` / `nextn.hc_head_up` | **Q4_K** |
+| `nextn.enorm` / `nextn.hnorm` / `nextn.hc_head_norm` | F32 |
+
+**Ninguno de los pesos del mixer viene en BF16.** El `Loader` los dequantiza al cargar y los guarda en bits
+BF16 (que es lo que el kernel del mixer multiplica), con redondeo al **más cercano par** — el mismo del
+empaquetador del motor. Para Q8_0 eso da el mismo resultado que un truncamiento (su dequantizado tiene 8
+bits de mantisa y BF16 tiene 8), así que el camino del tronco no cambia ni un bit.
+
+El `bind` acepta un tensor cuantizado para una lectura BF16, pero **no** un F32 ni un F16: sus bytes no
+son un float del ancho que el kernel lee.
 
 ## Lo que queda
 
