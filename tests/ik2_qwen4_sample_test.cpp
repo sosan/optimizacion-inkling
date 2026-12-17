@@ -4,6 +4,7 @@
 // `cand_topk`.  What is tested is what the sampling decides GIVEN the candidates - the temperature, the
 // top-k, the top-p and the greedy path - because that arithmetic is host-side and a mistake there is a
 // silent one: the tokens still come out, they are just not the tokens the flags asked for.
+#include "ik2_qwen4_sample.cuh"
 #include "ik2_qwen4_sample.hpp"
 
 #include <cstdio>
@@ -151,6 +152,29 @@ int main() {
         cut.top_p = 0.5;
         expect(ik2::qwen4::token_probability(cs2, cut, 1) > 0.99, "the nucleus keeps the leader");
         expect(ik2::qwen4::token_probability(cs2, cut, 2) < 1e-6, "the tail is cut away");
+    }
+
+    // ---- LA CLAVE MONOTONA: el orden de los `unsigned` tiene que conservar el orden de los `float`.
+    //
+    // Es la pieza del reduction que decide el rango del top-k, y `atomicMin` sobre los BITS de un float no
+    // conserva el orden con negativos: -2.0 (0xC0000000) es mayor que -1.0 (0xBF800000) como entero con
+    // signo.  Los logits son negativos todo el rato, así que un rango mal calculado hace que el histograma
+    // agrupe mal y el top-k elija otro conjunto - en silencio.
+    {
+        // el orden de los float, ascendente
+        const float vals[] = {-1e30f, -1000.0f, -2.0f, -1.0f, -0.5f, 0.0f, 0.25f, 1.0f, 2.0f, 1000.0f, 1e30f};
+        for (size_t i = 1; i < sizeof(vals) / sizeof(vals[0]); ++i)
+            expect(ik2::qwen4::monotone_key(vals[i - 1]) < ik2::qwen4::monotone_key(vals[i]),
+                   "the monotone key preserves the order of the floats");
+        // la inversa
+        for (float v : vals) expect(ik2::qwen4::from_monotone_key(ik2::qwen4::monotone_key(v)) == v,
+                                   "the key is invertible");
+        // el centinela: el minimo empieza en la clave de +inf (la MAYOR) y el maximo en la de -inf (la
+        // MENOR), para que el atomicMin/atomicMax encuentren siempre un valor real
+        expect(ik2::qwen4::monotone_key(INFINITY) > ik2::qwen4::monotone_key(1e30f),
+               "the min's sentinel starts above every value");
+        expect(ik2::qwen4::monotone_key(-INFINITY) < ik2::qwen4::monotone_key(-1e30f),
+               "the max's sentinel starts below every value");
     }
 
     if (g_fail == 0)

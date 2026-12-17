@@ -6244,6 +6244,18 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         // 2 (el recuento y el umbral) + 2*cap (los ids y sus logits) + 2 para el rango de los logits
         cudaMalloc((void**) &samp_out, (size_t) (2 + 2 * kSampCap + 2) * 4);
     }
+    // los sesenta mayores logits de una fila, ya en el host.  Es lo que la distribucion necesita, y lo que
+    // el verificador necesita para puntuar el token del drafter.
+    auto top_cands = [&](const float* logits_dev) -> std::vector<ik2::qwen4::Cand> {
+        ik2::qwen4::qwen4_topk_candidates(logits_dev, (int64_t) g.n_vocab, kSampK, kSampCap, samp_scratch, samp_out,
+                                         nullptr);
+        cudaStreamSynchronize(nullptr);
+        std::vector<ik2::qwen4::Cand> cs;
+        const float* vals = reinterpret_cast<const float*>(samp_out + 2 + kSampCap);
+        const int n = samp_out[0];
+        for (int j = 0; j < n && j < kSampCap; ++j) cs.push_back({vals[j], samp_out[2 + j]});
+        return cs;
+    };
     // el token de esta posicion: el greedy, o el muestreo sobre los sesenta mayores logits
     auto pick_token = [&](const float* logits_dev) -> int {
         if (!sampling) {
@@ -6252,13 +6264,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                 if (logits[v] > logits[best]) best = (int) v;
             return best;
         }
-        ik2::qwen4::qwen4_topk_candidates(logits_dev, (int64_t) g.n_vocab, kSampK, kSampCap, samp_scratch, samp_out,
-                                         nullptr);
-        cudaStreamSynchronize(nullptr);
-        std::vector<ik2::qwen4::Cand> cs;
-        const float* vals = reinterpret_cast<const float*>(samp_out + 2 + kSampCap);
-        const int n = samp_out[0];
-        for (int j = 0; j < n && j < kSampCap; ++j) cs.push_back({vals[j], samp_out[2 + j]});
+        std::vector<ik2::qwen4::Cand> cs = top_cands(logits_dev);
         return ik2::qwen4::sample_token(cs, samp, rng);
     };
 
