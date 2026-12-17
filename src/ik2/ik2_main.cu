@@ -6348,7 +6348,10 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                     // GREEDY: su argmax.  MUESTREO: el token que la distribucion de esa fila SACA - que es
                     // la parte correcta de la regla de Leviathan, el token que queda en lugar del rechazado.
                     if (sampling) {
-                        best = ik2::qwen4::sample_token(top_cands(ik2::qwen4::qwen4_batch_logits(M, n)), samp, rng);
+                        // `sample_token` ordena SU vector (es lo que la distribucion necesita), así que el
+                        // temporal no vale: va a una variable con nombre.
+                        std::vector<ik2::qwen4::Cand> cs = top_cands(ik2::qwen4::qwen4_batch_logits(M, n));
+                        best = ik2::qwen4::sample_token(cs, samp, rng);
                     } else {
                         cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, n), (size_t) g.n_vocab * 4,
                                    cudaMemcpyDeviceToHost);
