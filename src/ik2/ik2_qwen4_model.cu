@@ -1035,9 +1035,25 @@ bool qwen4_snapshot(Qwen4Model& m, void* stream) {
                         cs);
     // el estado del indexer de cada capa QSA
     for (Qwen4Layer& Ly : m.layers) snapshot_qsa_layer(m, Ly, stream);
-    // y el del bloque MTP
-    if (m.has_mtp) snapshot_qsa_layer(m, m.mtp, stream);
     return true;
+}
+
+/// EL SNAPSHOT DEL BLOQUE MTP, PROPIO.
+///
+/// El bloque NO comparte estado con el target, asi que su rebobinado va aparte: la cadena se hace dos
+/// veces (la primera propone `depth` tokens, la segunda `n+1` tras el rollback), y entre ambas el bloque
+/// tiene que volver EXACTAMENTE al punto de partida - su posicion y el estado de su indexer.  El snapshot
+/// del target no puede servir para eso (cubrria el estado del bloque DESPUES de la primera cadena).
+void qwen4_mtp_snapshot(Qwen4Model& m, void* stream) {
+    if (!m.has_mtp) return;
+    snapshot_qsa_layer(m, m.mtp, stream);
+    m.mtp_pos_shadow = m.mtp_pos;
+}
+
+void qwen4_mtp_restore(Qwen4Model& m, void* stream) {
+    if (!m.has_mtp) return;
+    restore_qsa_layer(m, m.mtp, stream);
+    m.mtp_pos = m.mtp_pos_shadow;
 }
 
 void qwen4_restore(Qwen4Model& m, void* stream) {
@@ -1048,7 +1064,6 @@ void qwen4_restore(Qwen4Model& m, void* stream) {
         cudaMemcpyAsync(m.R, m.R_shadow, (uint64_t) m.g.hc * (uint64_t) m.g.n_embd * 4, cudaMemcpyDeviceToDevice,
                         cs);
     for (Qwen4Layer& Ly : m.layers) restore_qsa_layer(m, Ly, stream);
-    if (m.has_mtp) restore_qsa_layer(m, m.mtp, stream);
 }
 
 void qwen4_reset(Qwen4Model& m, void* stream) {

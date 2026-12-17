@@ -112,7 +112,7 @@ __global__ void mtp_argmax_kernel(const float* __restrict__ logits, int64_t n, i
 /// previous token's residual stack:
 ///
 ///   e_norm  = rms_norm(embedding[token], enorm)              [n_embd]
-///   h_norm  = rms_norm(stack, hnorm) per stream               [hc][n_embd]
+///   h_norm  = rms_norm(stack, hnorm) over the WHOLE stack     [hc][n_embd]
 ///   concat  = [e_norm ; h_norm_c] per stream                   [hc][2*n_embd]
 ///   res     = eh_proj @ concat                                [hc][n_embd]
 ///

@@ -6300,6 +6300,10 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
             ++mtp_total;
             const int depth = (int) ik2::qwen4::kMtpDepth;
             if (pos + depth <= cap) {
+                // ---- (0) EL ESTADO DEL BLOQUE, ANTES de la cadena.  La cadena se hace dos veces (la
+                // primera propone `depth` tokens, la segunda `n+1` tras el rollback), asi que entre ambas
+                // el bloque vuelve aqui: su posicion y el estado de su indexer.
+                ik2::qwen4::qwen4_mtp_snapshot(M, nullptr);
                 // ---- (A) LA CADENA: el bloque procesa el ancla (el token que el target acaba de decodificar)
                 // con la pila del target en su posicion, y se encadena sobre si mismo.
                 ik2::qwen4::qwen4_mtp_chain(M, best, M.R, depth, M.mtp_tokens, nullptr);
@@ -6336,6 +6340,8 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                 // ---- (C) EL ESTADO DEL MTP.  Su KV es su propia secuencia, y tiene que llevar la cuenta de
                 // los tokens ACEPTADOS (el ancla y los n aceptados): la cadena se vuelve a hacer con
                 // n+1 pasos tras el rollback, y su ultima salida es la propuesta de la ronda siguiente.
+                // El bloque vuelve primero a su punto de partida (el snapshot del paso (0)).
+                ik2::qwen4::qwen4_mtp_restore(M, nullptr);
                 ik2::qwen4::qwen4_mtp_chain(M, best, M.R, n + 1, M.mtp_tokens, nullptr);
                 cudaDeviceSynchronize();
 

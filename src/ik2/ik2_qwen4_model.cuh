@@ -138,6 +138,7 @@ struct Qwen4Model {
     float* mtp_host = nullptr;   ///< (n_embd) el buffer de host FIJADO de la embedding (la fila se lee en host)
     int32_t* mtp_tokens = nullptr;///< (kMtpDepth) los tokens que la cadena propone (en el device)
     int64_t mtp_pos = 0;         ///< la posicion del bloque MTP: su propia secuencia
+    int64_t mtp_pos_shadow = 0;  ///< su posicion en el snapshot: un round rechazado devuelve el bloque atras
     // the device's matrix-product handle: the layers' projections and the head both need one, and it is the
     // model's because the layers run in turn
     cublasHandle_t blas = nullptr;
@@ -228,5 +229,11 @@ bool qwen4_snapshot(Qwen4Model& m, void* stream);
 
 /// Puts the state back where `qwen4_snapshot` found it.
 void qwen4_restore(Qwen4Model& m, void* stream);
+
+/// THE MTP BLOCK'S OWN SNAPSHOT.  The block runs its own sequence, so its rewind is separate from the
+/// target's: the chain runs twice per round (proposing `depth` tokens, then `n+1` after the rollback) and
+/// the block has to be back exactly where it started between the two.
+void qwen4_mtp_snapshot(Qwen4Model& m, void* stream);
+void qwen4_mtp_restore(Qwen4Model& m, void* stream);
 
 }  // namespace ik2::qwen4
