@@ -124,13 +124,14 @@ struct Loader {
             // the bits, verbatim: a BF16 weight is read by a GEMV that takes it as 2 B/elem over an F32
             // activation, and re-rounding it to FP16 would change the arithmetic
             if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
-            // Q8_0 los traen los GGUF de GSQ-RCO (los hc_* de capa salen en Q8_0, no BF16): se
-            // dequantizan en el HOST, una vez, al load.  `decode_f32` (el mismo que usa la ruta F16)
-            // y los 16 bits altos de cada F32 dan los bits BF16 del desquantizador del engine:
-            // d * int8, truncado - no re-redondeado a nearest-even.
-            if (t.type == (uint32_t) k::kQ8_0) {
-                if (n % 32) {
-                    err = "a Q8_0 tensor must have a whole number of 32-value blocks";
+            // UN TENSOR CUANTIZADO: los GGUF de GSQ-RCO traen los hc_* del tronco en Q8_0 y la cabeza del
+            // bloque MTP en Q4_K.  Se dequantizan en el HOST, una vez, al load (el mismo `decode_host` que
+            // usa la ruta F16), y se guardan en bits BF16 - la forma que el mixer lee.
+            if (t.type != kTypeBF16) {
+                const int bv = k::block_values((int) t.type);
+                if (bv <= 0 || n % (uint64_t) bv) {
+                    err = "the tensor's width is not a whole number of blocks (" + std::to_string(n) +
+                          " values)";
                     cudaFree(out);
                     return nullptr;
                 }
@@ -140,6 +141,10 @@ struct Loader {
                 for (uint64_t i = 0; i < n; ++i) {
                     uint32_t u;
                     std::memcpy(&u, f32.data() + i, 4);
+                    // los 16 bits bajos se descartan, y el resto se redondea al mas cercano par (el patron
+                    // de BF16: 0x7FFF + el bit menos significativo del resultado).  Para Q8_0 da lo mismo
+                    // que un truncamiento: su dequantizado tiene 8 bits de mantisa, y BF16 tiene 8.
+                    u += 0x7FFFu + ((u >> 16) & 1u);
                     bits[i] = (uint16_t) (u >> 16);
                 }
                 if (cudaMemcpy(out, bits.data(), (size_t) n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -758,6 +763,40 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         if (!eh || !en || !hn || !hcn || !hcd || !hcu) {
             err = "the MTP block: the file does not carry its nextn.* weights";
             return false;
+        }
+        // las formas: el bloque se lee fuera del bind (lleva prefijo), asi que su check es aqui.  En orden
+        // GGUF (dim 0 = la mas rapida): eh_proj [2*n_embd, n_embd], hc_head_down [hc_dim, hc_lr],
+        // hc_head_up [hc_lr, hc_dim], y las tres normas en 1-D.
+        {
+            auto shape_of = [&](const TensorView* t) {
+                std::string s = "[";
+                for (size_t i = 0; i < t->shape.size(); ++i)
+                    s += (i ? ", " : "") + std::to_string(t->shape[i]);
+                return s + "]";
+            };
+            auto want_2d = [&](const TensorView* t, const char* nm, int64_t d0, int64_t d1) {
+                if (t->shape.size() != 2 || t->shape[0] != d0 || t->shape[1] != d1) {
+                    err = std::string("the MTP block: ") + nm + " has shape " + shape_of(t) + ", it needs [" +
+                          std::to_string(d0) + ", " + std::to_string(d1) + "]";
+                    return false;
+                }
+                return true;
+            };
+            auto want_1d = [&](const TensorView* t, const char* nm, int64_t n) {
+                if (t->shape.size() != 1 || t->shape[0] != n) {
+                    err = std::string("the MTP block: ") + nm + " has shape " + shape_of(t) + ", it needs [" +
+                          std::to_string(n) + "]";
+                    return false;
+                }
+                return true;
+            };
+            if (!want_2d(eh, "nextn.eh_proj.weight", 2 * g.n_embd, g.n_embd) ||
+                !want_1d(en, "nextn.enorm.weight", g.n_embd) ||
+                !want_1d(hn, "nextn.hnorm.weight", g.hc_dim()) ||
+                !want_1d(hcn, "nextn.hc_head_norm.weight", g.hc_dim()) ||
+                !want_2d(hcd, "nextn.hc_head_down.weight", g.hc_dim(), g.hc_lr) ||
+                !want_2d(hcu, "nextn.hc_head_up.weight", g.hc_lr, g.hc_dim()))
+                return false;
         }
         m.mtp_w.eh_proj = (const uint16_t*) ld.read(*eh, Read::kMatF16, 2 * g.n_embd, g.n_embd, err);
         m.mtp_w.enorm = (const float*) ld.read(*en, Read::kVecF32, g.n_embd, 1, err);

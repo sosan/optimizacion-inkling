@@ -144,7 +144,10 @@ bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std:
             }
             break;
         case Read::kMatBF16:
-            if (t->type != kTypeBF16) {
+            // El kernel lee bits BF16.  Un tensor BF16 nativo se copia tal cual; uno CUANTIZADO se
+            // dequantiza en el load y se guarda en bits BF16 (los ficheros de GSQ-RCO traen los hc_* del
+            // tronco en Q8_0 y la cabeza del MTP en Q4_K: ninguno es BF16 en el fichero).
+            if (t->type != kTypeBF16 && !is_readable_type(t->type)) {
                 err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
                 return false;
             }
