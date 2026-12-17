@@ -6244,6 +6244,15 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         // 2 (el recuento y el umbral) + 2*cap (los ids y sus logits) + 2 para el rango de los logits
         cudaMalloc((void**) &samp_out, (size_t) (2 + 2 * kSampCap + 2) * 4);
     }
+    int df2_total = 0, df2_accepted = 0;
+    std::vector<float> logits((size_t) g.n_vocab), row((size_t) g.n_vocab);
+    int emitted = 0;
+    // ---- el bloque MTP como drafter: una CADENA de propuestas (una por paso del bloque), que el target
+    // verifica en un solo lote.  El bloque necesita la pila del target en la posicion del token que
+    // procesa, asi que su ronda va DESPUES del decode del target (el final del bucle).
+    const bool use_mtp = M.has_mtp;
+    int mtp_total = 0, mtp_accepted = 0;
+
     // los sesenta mayores logits de una fila, ya en el host.  Es lo que la distribucion necesita, y lo que
     // el verificador necesita para puntuar el token del drafter.
     auto top_cands = [&](const float* logits_dev) -> std::vector<ik2::qwen4::Cand> {
@@ -6268,17 +6277,9 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         return ik2::qwen4::sample_token(cs, samp, rng);
     };
 
-    int df2_total = 0, df2_accepted = 0;
-    std::vector<float> logits((size_t) g.n_vocab), row((size_t) g.n_vocab);
-    int emitted = 0;
-    // ---- el bloque MTP como drafter: una CADENA de propuestas (una por paso del bloque), que el target
-    // verifica en un solo lote.  El bloque necesita la pila del target en la posicion del token que
-    // procesa, asi que su ronda va DESPUES del decode del target (el final del bucle).
-    const bool use_mtp = M.has_mtp;
-    int mtp_total = 0, mtp_accepted = 0;
     while (emitted < gen && pos < cap) {
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
-        const int best = pick_token(M.logits);
+        int best = pick_token(M.logits);
 
         // el drafter propone sobre los taps de la posicion que se acaba de decodear
         if (want_df2 && pos > 0) {
