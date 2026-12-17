@@ -6142,7 +6142,7 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
 
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
                            const std::string& df2_pack, const std::string& cvec_path, int cvec_mode, int cvec_first,
-                           int cvec_last) {
+                           int cvec_last, int batch_tokens) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6153,6 +6153,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     Q4Src src(S);
     ik2::qwen4::LoadOptions opt;
     opt.max_cells = ctx > 0 ? ctx : 4096;
+    opt.batch_size = batch_tokens;
     ik2::qwen4::Qwen4Model M;
     if (!ik2::qwen4::qwen4_load(src, g, opt, M, err)) die("qwen4exp: " + err);
     std::printf("maya-ik2: %d layers (%d full attention), %d experts (%d a token), width %d, vocab %d, %zu shards\n",
@@ -6188,8 +6189,17 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 
     ik2::qwen4::qwen4_reset(M, nullptr);
     int64_t pos = 0;
-    for (int t = 0; t < (int) prompt.size() && pos < cap; ++t)
-        ik2::qwen4::qwen4_decode(M, prompt[t], pos++, nullptr);
+    // EL PROMPT, EN TROZOS.  El camino de un token era el unico que habia, y un prompt de quinientos tokens
+    // eran quinientos pasos: con cada paso el modelo entero leido por PCIe.  El prefill recorre el mismo
+    // forward en lote, en trozos de `batch_size`, y solo calcula la cabeza de la ultima fila.
+    {
+        const int64_t n = (int64_t) prompt.size();
+        const int64_t done = ik2::qwen4::qwen4_prefill(M, prompt.data(), n, 0, nullptr);
+        pos = done;
+        if (done < n)
+            std::printf("maya-ik2: el prompt (%zu tokens) no cabe en la cache (%lld celdas): %lld procesados\n",
+                        prompt.size(), (long long) cap, (long long) done);
+    }
     // el prompt es contexto del drafter: sus taps van al anillo K/V
     if (want_df2 && pos > 0) {
         drafter.reset();
@@ -6381,6 +6391,9 @@ int main(int argc, char** argv) {
     int cvec_mode = 0;   // 0 = project (el del paquete de projection de llama.cpp), 1 = add
     int cvec_first = 0, cvec_last = 0;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
+    // los tokens de un trozo del prefill (y del lote del verificador).  El scratch se tallar para este
+    // tamano, asi que subirlo sube la memoria del scratch.
+    int qwen4_batch = 32;
     bool serve = false, serve_engine = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
@@ -6412,6 +6425,7 @@ int main(int argc, char** argv) {
                 die("--parallel must be between 1 and " + std::to_string(kMaxParallel));
         }
         else if (a == "--draft") draft_path = next();
+        else if (a == "--batch-tokens") qwen4_batch = std::atoi(next().c_str());  // los tokens de un trozo
         else if (a == "--dflash2") df2_pack = next();   // el pack DF2P del drafter DFlash2
         else if (a == "--cvec") cvec_path = next();     // el GGUF del vector de control
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
@@ -6493,7 +6507,7 @@ int main(int argc, char** argv) {
         const std::string summary = ik2::qwen4::probe(*S.files[0], d, err);
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
-        ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last);
+        ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch);
         return 0;
     }
     const std::string a = "inkling2.";

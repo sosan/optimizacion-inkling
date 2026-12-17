@@ -74,21 +74,12 @@ void qsa_layer_step_batch(cublasHandle_t blas, const Geometry& g, const QsaWeigh
     int32_t* pos_cell = s.pos + pos_k_n + pos_q_n + pos_idx_n;
 
     // ---- 1. the projections.  The dense ones are FP16 over the FP16 image, and cuBLAS takes B rows.
-    //      The indexer's two are BF16 over the F32 activation: the BF16 GEMV is a loop over the rows, and it
-    //      takes at most eight of them.
-    if (nt <= 8) {
-        strata::kernels::bf16_gemv_fp32_mmvf_multi(x, g.n_embd, w.w_idxk, s.idx_raw, idx_dim, g.n_embd, idx_dim,
-                                                   (int) nt, stream);
-        strata::kernels::bf16_gemv_fp32_mmvf_multi(x, g.n_embd, w.w_idxq, s.q_idx, idx_nh * idx_dim, g.n_embd,
-                                                   idx_nh * idx_dim, (int) nt, stream);
-    } else {
-        for (int64_t t = 0; t < nt; ++t) {
-            strata::kernels::bf16_gemv_fp32_mmvf(x + t * g.n_embd, w.w_idxk, s.idx_raw + t * idx_dim, g.n_embd,
-                                                idx_dim, stream);
-            strata::kernels::bf16_gemv_fp32_mmvf(x + t * g.n_embd, w.w_idxq, s.q_idx + t * idx_nh * idx_dim,
-                                                g.n_embd, idx_nh * idx_dim, stream);
-        }
-    }
+    //      The indexer's two are BF16 over the F32 activation: one launch for the whole chunk (the GEMV
+    //      multi recorre los tokens por dentro, asi que el numero de lanzamientos no crece con el trozo).
+    strata::kernels::bf16_gemv_fp32_mmvf_multi(x, g.n_embd, w.w_idxk, s.idx_raw, idx_dim, g.n_embd, idx_dim,
+                                               (int) nt, stream);
+    strata::kernels::bf16_gemv_fp32_mmvf_multi(x, g.n_embd, w.w_idxq, s.q_idx, idx_nh * idx_dim, g.n_embd,
+                                               idx_nh * idx_dim, (int) nt, stream);
     k::gemm16(blas, w.w_k, (int) (nkv * hd), (int) g.n_embd, x16, (int) nt, s.k, (int) (nkv * hd));
     k::gemm16(blas, w.w_v, (int) (nkv * hd), (int) g.n_embd, x16, (int) nt, s.v, (int) (nkv * hd));
     k::gemm16(blas, w.w_q, (int) (nh * 2 * hd), (int) g.n_embd, x16, (int) nt, s.q_full, (int) (nh * 2 * hd));

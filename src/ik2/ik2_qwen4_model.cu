@@ -48,8 +48,8 @@ cudaError_t mapped_alloc(void** out, uint64_t bytes) {
 
 /// Los bytes que el snapshot del indexer de una capa QSA necesita: el paso, la cola cruda y las filas
 /// poolables que un lote puede haber completado.
-static uint64_t qsa_snap_bytes(const Geometry& g) {
-    const int64_t blocks = (kBatchMax + g.idx_block - 1) / g.idx_block + 2;
+static uint64_t qsa_snap_bytes(const Geometry& g, int64_t batch_size) {
+    const int64_t blocks = (batch_size + g.idx_block - 1) / g.idx_block + 2;
     return strata::kernels::qsa_step_bytes() +
            (uint64_t) (g.idx_block - 1) * (uint64_t) g.idx_key_dim * 4 +
            (uint64_t) blocks * (uint64_t) g.idx_key_dim * 4;
@@ -232,7 +232,7 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
     st.host_pos = (int32_t*) hp;
     if (st.host_step) st.host_step[strata::kernels::kStepCount] = 0;
     // el snapshot del indexer de esta capa (para una ronda especulativa que no se acepte entera)
-    Ly.snap_bytes = qsa_snap_bytes(g);
+    Ly.snap_bytes = qsa_snap_bytes(g, m.batch_size);
     ok &= cudaMalloc(&Ly.snap, Ly.snap_bytes) == cudaSuccess;
     if (Ly.snap) m.owned.push_back(Ly.snap);
     if (!ok) {
@@ -532,7 +532,7 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
     // LOS PROYECTOS MIDE PARA UN GRUPO ENTERO.  El camino agrupado procesa un grupo de hasta B tokens con
     // un GEMM de tantas filas, así que gate/up/h/y son B filas; el camino de un token usa sólo la primera
     // fila y no cambia.  `s.experts.acc` es (B, n_embd) en el agrupado y (n_embd) en el de un token.
-    const uint64_t ng = (uint64_t) kBatchMax;
+    const uint64_t ng = (uint64_t) m.batch_size;
     const uint64_t np = ng * (uint64_t) g.n_expert_used;
     if (!put(s.experts.raw, raw * 3) || !put(s.experts.w, elems * 2 * 3) ||
         !put(s.experts.gate, ng * (uint64_t) g.n_ff * 4) || !put(s.experts.up, ng * (uint64_t) g.n_ff * 4) ||
@@ -550,7 +550,7 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
     }
     // ---- el lote: el scratch del forward en lote (el verificador del drafter) y los logits de sus filas
     {
-        const int64_t B = kBatchMax;
+        const int64_t B = m.batch_size;
         BatchScratch& b = m.batch;
         const uint64_t ne = (uint64_t) g.n_embd;
         // el total que este carve reserva, para cruzarlo con la fórmula del header (que es la que un test
@@ -620,6 +620,8 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
             }
         }
         if (!put(m.logits_batch, (uint64_t) B * (uint64_t) g.n_vocab * 4)) return false;
+        // los logits de la ultima fila (el prefill): una fila, no B
+        if (!put(m.last_logits, (uint64_t) g.n_vocab * 4)) return false;
         // el cruce: la fórmula del header y este carve tienen que decir lo mismo
         {
             const uint64_t formula = batch_scratch_bytes(g, B, m.qsa_max_cells, m.qsa_cap);
@@ -685,6 +687,12 @@ void alloc_expert_pool(Qwen4Model& m) {
 bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& opt, Qwen4Model& m, std::string& err) {
     m.g = g;
     m.layers.resize((size_t) g.n_layers);
+
+    // ---- el tamano del lote.  El drafter necesita ocho (sus propuestas y el ancla); el prefill quiere
+    // mas, porque un prompt de quinientos tokens entra en quince trozos en vez de quinientos pasos.
+    // El minimo son ocho (el drafter), y el maximo esta acotado por la memoria del scratch.
+    m.batch_size = opt.batch_size < kBatchMin ? kBatchMin : (opt.batch_size > kBatchMax ? kBatchMax : opt.batch_size);
+    m.batch.resize_pairs(m.batch_size);
 
     // ---- the embedding and the head
     const TensorView* em = src.find("token_embd.weight");
@@ -1066,7 +1074,7 @@ void snapshot_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
                     cudaMemcpyDeviceToDevice, cs);
     p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
     cudaMemcpyAsync(p, st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim,
-                    (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) * (uint64_t) m.g.idx_key_dim * 4,
+                    (uint64_t) ((m.batch_size + m.g.idx_block - 1) / m.g.idx_block + 2) * (uint64_t) m.g.idx_key_dim * 4,
                     cudaMemcpyDeviceToDevice, cs);
 }
 
@@ -1084,7 +1092,7 @@ void restore_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
                     cudaMemcpyDeviceToDevice, cs);
     p += (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4;
     cudaMemcpyAsync(st.indexer.pooled + (size_t) n_bid * (size_t) m.g.idx_key_dim, p,
-                    (uint64_t) ((kBatchMax + m.g.idx_block - 1) / m.g.idx_block + 2) *
+                    (uint64_t) ((m.batch_size + m.g.idx_block - 1) / m.g.idx_block + 2) *
                         (uint64_t) m.g.idx_key_dim * 4,
                     cudaMemcpyDeviceToDevice, cs);
 }
@@ -1211,8 +1219,26 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
     k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) m.g.n_embd, m.h16, 1, m.logits, (int) m.g.n_vocab);
 }
 
+// EL LOTE, Y SI SOLO HACE FALTA LA ULTIMA FILA.
+//
+// `last_only` es el modo del PRE-FILL: el prompt entero se procesa, pero de sus filas solo interesa la
+// ultima (la que predice lo que sigue).  La cabeza se lanza entonces sobre UNA fila - la fila B-1 - y no
+// sobre B: el GEMM de la cabeza es (n_vocab, n_embd), la matriz mas grande del modelo, y multiplicarla
+// por B filas para descartar B-1 es el trabajo mas caro que se puede tirar.
+static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t pos0, bool last_only,
+                               void* stream);
+
 void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, void* stream) {
-    if (!tokens || B <= 0 || B > (int) kBatchMax) return;
+    decode_batch_impl(m, tokens, B, pos0, false, stream);
+}
+
+void qwen4_decode_batch_last(Qwen4Model& m, const int* tokens, int B, int64_t pos0, void* stream) {
+    decode_batch_impl(m, tokens, B, pos0, true, stream);
+}
+
+static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t pos0, bool last_only,
+                               void* stream) {
+    if (!tokens || B <= 0 || B > (int) m.batch_size) return;
     const int64_t ne = m.g.n_embd;
 
     // ---- los embeddings: leídos en el HOST, fila a fila (la tabla entera no cabe al lado de las capas).
@@ -1260,7 +1286,53 @@ void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, v
         strata::kernels::rms_norm_weighted(m.batch.h, m.out_norm, B, (int) ne, (float) m.g.rms_eps, stream);
     }
     strata::kernels::f32_to_f16_bulk(m.batch.h, m.batch.h16, (size_t) B * (size_t) ne, stream);
-    k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) ne, m.batch.h16, B, m.logits_batch, (int) m.g.n_vocab);
+    if (last_only) {
+        // SOLO LA ULTIMA FILA: la del token que predice lo que sigue.  El GEMM de la cabeza es la matriz mas
+        // grande del modelo, asi que multiplicarla por B filas para tirar B-1 es el trabajo mas caro que se
+        // puede descartar.
+        k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) ne, m.batch.h16 + (size_t) (B - 1) * (size_t) ne, 1,
+                  m.last_logits, (int) m.g.n_vocab);
+    } else {
+        k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) ne, m.batch.h16, B, m.logits_batch, (int) m.g.n_vocab);
+    }
+}
+
+// EL PRE-FILL: el prompt entero, en trozos.
+//
+// POR QUE EL PROMPT NO ES UN LOTE MAS.  Un lote especulativo se puede deshacer (el snapshot devuelve el
+// estado); un prompt no, todo lo que se procesa se queda.  Asi que aqui no hay snapshot ni rollback: el
+// trozo se camina y el estado queda como lo dejaria una pasada token a token.
+//
+// LA CABECERA SOLO DE LA ULTIMA FILA.  De las B filas del trozo solo la ultima predice algo (la que
+// sigue al prompt); las otras B-1 se descartan.  Con la cabeza entera (n_vocab, n_embd) - la matriz mas
+// grande del modelo - multiplicarla por B filas para tirar B-1 es el trabajo mas caro que se puede tirar.
+//
+// EL TROZO ES UNA SECUENCIA.  Los tokens ocupan las posiciones pos0, pos0+1, ... y el recurrence del GDN y
+// la cache de la QSA avanzan a lo largo del trozo: el trozo es una secuencia, no un conjunto.
+int64_t qwen4_prefill(Qwen4Model& m, const int* tokens, int64_t n_tokens, int64_t pos0, void* stream) {
+    if (!tokens || n_tokens <= 0) return 0;
+    const int64_t B = m.batch_size;
+    int64_t done = 0;
+    while (done < n_tokens) {
+        // la cache de la QSA tiene celdas: un token en la posicion p ocupa la celda p
+        const int64_t room = m.qsa_max_cells > 0 ? m.qsa_max_cells - (pos0 + done) : n_tokens - done;
+        if (room <= 0) break;
+        int64_t chunk = n_tokens - done;
+        if (chunk > B) chunk = B;
+        if (chunk > room) chunk = room;
+        const bool last = (done + chunk >= n_tokens);
+        if (last)
+            qwen4_decode_batch_last(m, tokens + done, (int) chunk, pos0 + done, stream);
+        else
+            qwen4_decode_batch(m, tokens + done, (int) chunk, pos0 + done, stream);
+        done += chunk;
+    }
+    // LOS LOGITS DEL PROMPT.  La cabeza del prefill deja la ultima fila en `last_logits`; el bucle de
+    // generacion los lee de `logits`, asi que se copian ahi.  (Un DeviceToDevice de 600 KB: nada.)
+    if (done > 0 && m.last_logits && m.logits)
+        cudaMemcpyAsync(m.logits, m.last_logits, (size_t) m.g.n_vocab * 4, cudaMemcpyDeviceToDevice,
+                        (cudaStream_t) stream);
+    return done;
 }
 
 }  // namespace ik2::qwen4

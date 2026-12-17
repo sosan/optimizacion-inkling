@@ -193,7 +193,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
     // (la copia del experto la lanza el host), así que el host necesita los ids; y la copia se pide AQUÍ,
     // antes del experto compartido, para que el compartido la rellene mientras viaja: el sincronismo de
     // abajo sólo espera la copia, no los GEMMs del experto compartido.
-    cudaMemcpyAsync(bs.host_ids, bs.ids, (size_t) B * (size_t) g.n_expert_used * 4, cudaMemcpyDeviceToHost,
+    cudaMemcpyAsync(bs.host_ids.data(), bs.ids, (size_t) B * (size_t) g.n_expert_used * 4, cudaMemcpyDeviceToHost,
                     (cudaStream_t) stream);
 
     // ---- el experto compartido, en lote
@@ -227,8 +227,8 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
     // experto compartido corre MIENTRAS, para que la copia no se note.
     cudaStreamSynchronize((cudaStream_t) stream);
     const int32_t n_groups =
-        moe_group_pairs(bs.host_ids, (int32_t) B, (int32_t) g.n_expert_used, bs.host_pairs, bs.host_groups,
-                        (int32_t) (B * g.n_expert_used));
+        moe_group_pairs(bs.host_ids.data(), (int32_t) B, (int32_t) g.n_expert_used, bs.host_pairs.data(),
+                        bs.host_groups.data(), (int32_t) (B * g.n_expert_used));
     if (n_groups > 0) {
         // la columna del par en el device: el token de cada par y el hueco de su peso en el router.  El
         // origen es el scratch, NO un temporal: la copia es asíncrona.
@@ -237,12 +237,13 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
             bs.host_token[i] = bs.host_pairs[i].token;
             bs.host_slot[i] = bs.host_pairs[i].weight;
         }
-        cudaMemcpyAsync(s.experts.pair_token, bs.host_token, np * 4, cudaMemcpyHostToDevice,
+        cudaMemcpyAsync(s.experts.pair_token, bs.host_token.data(), np * 4, cudaMemcpyHostToDevice,
                         (cudaStream_t) stream);
-        cudaMemcpyAsync(s.experts.pair_slot, bs.host_slot, np * 4, cudaMemcpyHostToDevice,
+        cudaMemcpyAsync(s.experts.pair_slot, bs.host_slot.data(), np * 4, cudaMemcpyHostToDevice,
                         (cudaStream_t) stream);
         cudaMemsetAsync(s.experts.acc, 0, (size_t) B * (size_t) ne * 4, (cudaStream_t) stream);
-        experts_run_grouped(blas, g, w.experts, bs.host_pairs, bs.host_groups, n_groups, s.experts.pair_token,
+        experts_run_grouped(blas, g, w.experts, bs.host_pairs.data(), bs.host_groups.data(), n_groups,
+                            s.experts.pair_token,
                             s.experts.pair_slot, bs.weights, bs.f_norm16, s.experts.xg,
                             (int32_t) (B * g.n_expert_used), s.experts.acc, s.experts, s.pool, s.layer_index,
                             stream);

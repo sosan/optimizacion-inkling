@@ -46,6 +46,15 @@ struct LoadOptions {
     /// The KV cache's capacity, in cells (a cell is one token's K and V).  The QSA layers' caches are sized
     /// by it, and it is the model's context length: a token at position p occupies cell p.
     int64_t max_cells = 4096;
+
+    /// How many tokens one batched forward carries.  The drafter needs eight (its proposals plus the
+    /// anchor); the PREFILL wants more, because a prompt of five hundred tokens goes through in sixty
+    /// chunks instead of five hundred steps.
+    ///
+    /// The scratch is carved for it, and it is the limit of `qwen4_decode_batch`.  The scratch grows with
+    /// it (the QSA's gathered cells are the biggest part), so the default is a compromise: enough chunks
+    /// to matter, little enough to fit next to the weights on a 24 GiB card.
+    int64_t batch_size = 32;
 };
 
 /// One layer's device-side weights and its state.
@@ -105,7 +114,9 @@ struct Qwen4Model {
     BatchScratch batch;          ///< el scratch del lote, tallado una vez
     int64_t qsa_max_cells = 0;  ///< la caché de la QSA, en celdas (el scratch del lote la usa)
     int64_t qsa_cap = 0;         ///< la anchura máxima de la selección de la QSA
-    float* logits_batch = nullptr;  ///< (kBatchMax, n_vocab) los logits de cada fila del lote
+    float* logits_batch = nullptr;  ///< (batch_size, n_vocab) los logits de cada fila del lote
+    int64_t batch_size = 0;      ///< los tokens que un lote lleva (el scratch está tallado para esto)
+    float* last_logits = nullptr;  ///< (n_vocab) los logits de la ÚLTIMA fila del lote: los del prompt
     // the scratch (one layer's worth: the layers run in turn, so one scratch serves them all)
     LayerScratch scratch;
     // the GDN layers' recurrent state, one arena for all of them
@@ -207,6 +218,26 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream);
 /// This is what the speculative decoder needs: the target scores B drafted tokens in ONE pass, so the
 /// dense weights are read once for the whole chunk instead of once per token.
 void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, void* stream);
+
+/// The same, but only the LAST row's logits are computed: they land in `m.last_logits`.
+///
+/// This is the prefill's mode: of a chunk of B tokens only the last one predicts anything, and the head is
+/// the largest matrix in the model.
+void qwen4_decode_batch_last(Qwen4Model& m, const int* tokens, int B, int64_t pos0, void* stream);
+
+/// Runs a PROMPT: a whole sequence of tokens, in chunks of `m.batch_size`.
+///
+/// The prompt is the one place where the tokens are NOT speculative: they all get committed.  So the
+/// batched forward is used, but the chunk is walked to the end and the state is left as a token-by-token
+/// run would leave it.
+///
+/// The LOGITS are computed for the LAST row only (the prompt's last token is the one that predicts what
+/// comes next); they land in `m.last_logits`.  Computing all the rows would cost B x n_vocab floats for
+/// nothing.
+///
+/// Returns the number of tokens actually processed: the prompt can be longer than the KV cache's cells,
+/// and the part that does not fit is dropped (the caller decides whether that is an error).
+int64_t qwen4_prefill(Qwen4Model& m, const int* tokens, int64_t n_tokens, int64_t pos0, void* stream);
 
 /// The logits of a batched forward: (B, n_vocab), row-major.
 inline const float* qwen4_batch_logits(const Qwen4Model& m, int t) {

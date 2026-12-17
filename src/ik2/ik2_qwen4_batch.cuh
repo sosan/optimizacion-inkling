@@ -28,6 +28,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 
 #include "ik2_qwen4_geom.cuh"
 #include "ik2_qwen4_layer.cuh"
@@ -36,9 +37,14 @@
 
 namespace ik2::qwen4 {
 
-/// The most tokens one batched forward carries.  The drafter proposes seven, and the chunk kernels want
-/// the chunk to fit in a warp's worth of blocks.
-inline constexpr int64_t kBatchMax = 8;
+/// The FEWEST tokens one batched forward carries.  The drafter proposes seven and verifies them with the
+/// anchor, so its batch is eight: a batch smaller than that cannot verify a full round.
+inline constexpr int64_t kBatchMin = 8;
+
+/// The MOST tokens one batched forward carries.  The size is a load-time decision (the scratch is carved
+/// for it), and this is the ceiling: the QSA's gathered cells are the biggest part of the scratch and they
+/// scale with the chunk.
+inline constexpr int64_t kBatchMax = 64;
 
 /// The most experts one token routes to.  The router takes at most 64 (router_top10), and every artifact
 /// this engine reads routes to ten.
@@ -87,13 +93,26 @@ struct BatchScratch {
     QsaBatchScratch qsa;
     // los expertos ruteados, AGRUPADOS.  La copia de los bytes de un experto la lanza el host (viven en el
     // fichero mapeado), así que la agrupación tiene que estar en el host: el host sabe qué experto viene.
-    int32_t host_ids[kBatchMax * kExpertUsedMax];   ///< los ids del router, la copia de host
-    MoePair host_pairs[kBatchMax * kExpertUsedMax]; ///< los pares ordenados por (experto, token)
-    MoeGroup host_groups[kBatchMax * kExpertUsedMax];///< los grupos de pares
+    //
+    // SON VECTORES, NO ARRAFIJOS: el tamano del lote es una decision de carga (el prefill lleva mas tokens
+    // que el drafter), y un arreglo fijo de ocho tokens limitaria el prefill a ocho.
+    std::vector<int32_t> host_ids;    ///< los ids del router, la copia de host
+    std::vector<MoePair> host_pairs;  ///< los pares ordenados por (experto, token)
+    std::vector<MoeGroup> host_groups;///< los grupos de pares
     // las dos columnas del par que van al device.  SON PARTE DEL SCRATCH, NO UN TEMPORAL: la copia es
     // asíncrona, y un vector de pila moriría antes de que la copia terminara.
-    int32_t host_token[kBatchMax * kExpertUsedMax]; ///< el token de cada par, en orden de par
-    int32_t host_slot[kBatchMax * kExpertUsedMax];  ///< el hueco del peso del router de cada par
+    std::vector<int32_t> host_token;  ///< el token de cada par, en orden de par
+    std::vector<int32_t> host_slot;   ///< el hueco del peso del router de cada par
+
+    /// The host tables' size: one row per (token, expert) pair of the chunk.
+    void resize_pairs(int64_t B) {
+        const size_t n = (size_t) B * (size_t) kExpertUsedMax;
+        host_ids.resize(n);
+        host_pairs.resize(n);
+        host_groups.resize(n);
+        host_token.resize(n);
+        host_slot.resize(n);
+    }
 };
 
 /// The bytes a batch of B tokens' scratch needs on the device.
