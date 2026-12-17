@@ -73,9 +73,10 @@ def merged_splits(meta: dict, keep_mtp: bool = False) -> dict:
             (b + "hc_ffn_inject.weight", lr, lr + hc),
         ]
     if keep_mtp and n_mtp > 0:
-        # el bloque MTP: sus tensores viven bajo "blk.<trunk>.nextn.", y los fundidos se parten igual que
-        # los del tronco (el bloque es una capa mas, con sus nombres "nextn." delante)
-        b = "blk.%d.nextn." % trunk
+        # el bloque MTP: es una CAPA MAS del tronco, asi que sus tensores llevan el prefijo normal
+        # ("blk.<trunk>."); el prefijo "nextn." es solo de sus seis pesos propios (eh_proj, las dos normas
+        # y el mixer de cabeza), que no se funden.  Los fundidos de la capa si se parten, como los del tronco.
+        b = "blk.%d." % trunk
         out[b + "hc_attn_down_inject.weight"] = [
             (b + "hc_attn_down.weight", 0, lr),
             (b + "hc_attn_inject.weight", lr, lr + hc),

@@ -254,7 +254,7 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
 /// `prefix` is the tensor namespace: "blk.N." for a trunk layer, "blk.N.nextn." for the MTP block (which
 /// is a layer too, with its own names).
 bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Layer& out, Loader& ld, std::string& err,
-                const std::string& prefix = "") {
+                const std::string& prefix = "", bool qsa_override = false) {
     const std::string p = prefix.empty() ? ("blk." + std::to_string(l) + ".") : prefix;
     // 16 fijos + 8 de la residual conectora (hc_attn/ffn × norm/down/up/inject)
     const TensorView* t[24];
@@ -278,8 +278,10 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
     // ---- the two norms
     want("attn_norm.weight");
     want("ffn_norm.weight");
-    // ---- the attention half, whichever it is
-    if (g.is_qsa(l)) {
+    // ---- the attention half, whichever it is.  `qsa_override` es el bloque MTP: es una capa de
+    // atencion completa, pero su indice no cae en el patron del tronco (40 % 4 != 3).
+    const bool qsa_layer = qsa_override || g.is_qsa(l);
+    if (qsa_layer) {
         want("attn_q.weight");
         want("attn_k.weight");
         want("attn_v.weight");
@@ -380,7 +382,7 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         return false;
     }
 
-    if (g.is_qsa(l)) {
+    if (qsa_layer) {
         // the full attention: the query AND its gate, the key, the value, the output projection, the indexer's
         // two BF16 projections and the four norms.
         const TensorView* q = t[i++];
@@ -748,18 +750,21 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     // nextn, con sus propios pesos (bajo "blk.<trunk>.nextn.") y su propio estado.
     if (g.n_mtp_layers > 0) {
         const int64_t ml = g.n_layers;
-        const std::string mp = "blk." + std::to_string(ml) + ".nextn.";
-        if (!bind_layer(src, g, ml, m.mtp, ld, err, mp)) {
+        // La capa del bloque: sus tensores llevan el prefijo NORMAL ("blk.<n>."), como cualquier otra capa.
+        // El prefijo "nextn." es solo de los SEIS pesos propios del bloque (eh_proj, las dos normas y el
+        // mixer de cabeza): el fichero los lista asi, pero la capa es una capa mas.
+        if (!bind_layer(src, g, ml, m.mtp, ld, err, "", true)) {
             err = "the MTP block: " + err;
             return false;
         }
+        const std::string mp = "blk." + std::to_string(ml) + ".nextn.";
         // sus pesos propios: la proyeccion del join, las dos normas y el mixer de cabeza
-        const TensorView* eh = src.find(mp + "nextn.eh_proj.weight");
-        const TensorView* en = src.find(mp + "nextn.enorm.weight");
-        const TensorView* hn = src.find(mp + "nextn.hnorm.weight");
-        const TensorView* hcn = src.find(mp + "nextn.hc_head_norm.weight");
-        const TensorView* hcd = src.find(mp + "nextn.hc_head_down.weight");
-        const TensorView* hcu = src.find(mp + "nextn.hc_head_up.weight");
+        const TensorView* eh = src.find(mp + "eh_proj.weight");
+        const TensorView* en = src.find(mp + "enorm.weight");
+        const TensorView* hn = src.find(mp + "hnorm.weight");
+        const TensorView* hcn = src.find(mp + "hc_head_norm.weight");
+        const TensorView* hcd = src.find(mp + "hc_head_down.weight");
+        const TensorView* hcu = src.find(mp + "hc_head_up.weight");
         if (!eh || !en || !hn || !hcn || !hcd || !hcu) {
             err = "the MTP block: the file does not carry its nextn.* weights";
             return false;
@@ -1130,10 +1135,10 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
     // the recurrent states: every GDN layer's state and conv history, back to zero
     if (m.state_arena && m.state_arena_bytes)
         cudaMemsetAsync(m.state_arena, 0, m.state_arena_bytes, (cudaStream_t) stream);
-    // the QSA layers' caches
-    for (Qwen4Layer& Ly : m.layers) {
+    // the QSA layers' caches (and the MTP block's: its own sequence, its own cache)
+    auto reset_qsa = [&](Qwen4Layer& Ly) {
         QsaLayerState& st = Ly.qsa;
-        if (!st.k_pool) continue;
+        if (!st.k_pool) return;
         const uint64_t kv = (uint64_t) st.max_cells * (size_t) m.g.n_head_kv * (size_t) m.g.head_dim * 2;
         cudaMemsetAsync(st.k_pool, 0, kv, (cudaStream_t) stream);
         cudaMemsetAsync(st.v_pool, 0, kv, (cudaStream_t) stream);
@@ -1146,7 +1151,11 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
         cudaMemsetAsync(st.indexer.pooled, 0,
                         (uint64_t) ((st.max_cells / m.g.idx_block) + 1) * (size_t) m.g.idx_key_dim * 4,
                         (cudaStream_t) stream);
-    }
+    };
+    for (Qwen4Layer& Ly : m.layers) reset_qsa(Ly);
+    if (m.has_mtp) reset_qsa(m.mtp);
+    // y la posicion del bloque: su secuencia empieza de cero
+    m.mtp_pos = 0;
 }
 
 void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
