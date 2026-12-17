@@ -99,6 +99,7 @@ add_executable(inkling-custom-engine
   src/ik2/ik2_qwen4_mtp.cu
   src/ik2/ik2_qwen4_ple_device.cu
   src/ik2/ik2_qwen4_prefill.cu
+  src/ik2/ik2_qwen4_sample.cu
   src/ik2/ik2_qwen4_model.cu
   src/ik2/ik2_qwen4_geom.cpp
   src/ik2/ik2_qwen4_bind.cpp
@@ -287,6 +288,12 @@ add_executable(ik2_qwen4_expert_pool_test tests/ik2_qwen4_expert_pool_test.cpp)
 target_include_directories(ik2_qwen4_expert_pool_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_expert_pool_test COMMAND ik2_qwen4_expert_pool_test)
+
+# el muestreo: la temperatura dentro del exponencial, el top-k, el top-p y que el greedy no dependa del
+# azar (la aritmetica vive en el header, asi que se comprueba sin GPU)
+add_executable(ik2_qwen4_sample_test tests/ik2_qwen4_sample_test.cpp)
+target_include_directories(ik2_qwen4_sample_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_sample_test COMMAND ik2_qwen4_sample_test)
 
 add_executable(ik2_qwen4_mtp_test tests/ik2_qwen4_mtp_test.cpp)
 target_include_directories(ik2_qwen4_mtp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")

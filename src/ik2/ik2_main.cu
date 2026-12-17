@@ -35,6 +35,8 @@
 #include "ik2_qwen4_bind.cuh"
 #include "ik2_qwen4_geom.cuh"
 #include "ik2_qwen4_model.cuh"
+#include "ik2_qwen4_sample.cuh"
+#include "ik2_qwen4_sample.hpp"
 #include "ik2_cvec.cuh"
 
 #include <cublas_v2.h>
@@ -6142,7 +6144,8 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
 
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
                            const std::string& df2_pack, const std::string& cvec_path, int cvec_mode, int cvec_first,
-                           int cvec_last, int batch_tokens) {
+                           int cvec_last, int batch_tokens, double temp, double top_p, int top_k,
+                           unsigned long long seed) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6219,6 +6222,46 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     // EL ESTADO NO SE PUEDE DEJAR COMO ESTÁ: el lote avanza los estados recurrentes y la caché del QSA
     // B+1 celdas, y si sólo se aceptan n, el estado tiene que volver a como estaba y volver a avanzar por
     // best + los n aceptados.  Por eso hay un snapshot (qwen4_snapshot) y por eso el lote se repite.
+    // ---- EL MUESTREO: la temperatura, el top-k y el top-p.  Con temperatura <= 0 el camino es el greedy
+    // de siempre (el argmax, y entre empates el token menor), asi que una corrida sin temperatura saca
+    // los mismos tokens que siempre.
+    //
+    // EL TOP-K SE ELIGE EN EL DEVICE: son n_vocab logits (151936 para este modelo) y los sesenta mayores
+    // cuestan mas elegirlos en el host que el paso del modelo que los produjo.  La distribucion, en
+    // cambio, se hace en el host (ik2_qwen4_sample.hpp) - es aritmetica, no memoria.
+    const int kSampK = 64, kSampCap = 128;
+    ik2::qwen4::SampleCfg samp;
+    samp.temp = temp;
+    samp.top_p = top_p;
+    samp.top_k = top_k;
+    std::mt19937_64 rng(seed);
+    int* samp_scratch = nullptr;
+    int* samp_out = nullptr;
+    const bool sampling = samp.temp > 0.0;
+    if (sampling) {
+        const size_t n_scratch = k::cand_scratch((int) g.n_vocab);
+        cudaMalloc((void**) &samp_scratch, n_scratch * 4);
+        // 2 (el recuento y el umbral) + 2*cap (los ids y sus logits) + 2 para el rango de los logits
+        cudaMalloc((void**) &samp_out, (size_t) (2 + 2 * kSampCap + 2) * 4);
+    }
+    // el token de esta posicion: el greedy, o el muestreo sobre los sesenta mayores logits
+    auto pick_token = [&](const float* logits_dev) -> int {
+        if (!sampling) {
+            int best = 0;
+            for (size_t v = 1; v < logits.size(); ++v)
+                if (logits[v] > logits[best]) best = (int) v;
+            return best;
+        }
+        ik2::qwen4::qwen4_topk_candidates(logits_dev, (int64_t) g.n_vocab, kSampK, kSampCap, samp_scratch, samp_out,
+                                         nullptr);
+        cudaStreamSynchronize(nullptr);
+        std::vector<ik2::qwen4::Cand> cs;
+        const float* vals = reinterpret_cast<const float*>(samp_out + 2 + kSampCap);
+        const int n = samp_out[0];
+        for (int j = 0; j < n && j < kSampCap; ++j) cs.push_back({vals[j], samp_out[2 + j]});
+        return ik2::qwen4::sample_token(cs, samp, rng);
+    };
+
     int df2_total = 0, df2_accepted = 0;
     std::vector<float> logits((size_t) g.n_vocab), row((size_t) g.n_vocab);
     int emitted = 0;
@@ -6229,9 +6272,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     int mtp_total = 0, mtp_accepted = 0;
     while (emitted < gen && pos < cap) {
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
-        int best = 0;
-        for (size_t v = 1; v < logits.size(); ++v)
-            if (logits[v] > logits[best]) best = (int) v;
+        const int best = pick_token(M.logits);
 
         // el drafter propone sobre los taps de la posicion que se acaba de decodear
         if (want_df2 && pos > 0) {
@@ -6379,6 +6420,8 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     if (use_mtp)
         std::printf("\nmaya-ik2: el bloque MTP propuso %d tokens, el target acepto %d\n", mtp_total, mtp_accepted);
     std::printf("\nprompt: %zu tokens; %d generated\n", prompt.size(), gen);
+    if (samp_scratch) cudaFree(samp_scratch);
+    if (samp_out) cudaFree(samp_out);
     ik2::qwen4::qwen4_free(M);
 }
 
@@ -6394,6 +6437,10 @@ int main(int argc, char** argv) {
     // los tokens de un trozo del prefill (y del lote del verificador).  El scratch se tallar para este
     // tamano, asi que subirlo sube la memoria del scratch.
     int qwen4_batch = 32;
+    // el muestreo del camino qwen4.  Con temperatura <= 0 el camino es el greedy de siempre.
+    double q4_temp = 0.0, q4_top_p = 1.0;
+    int q4_top_k = 0;
+    unsigned long long q4_seed = 0x9E3779B97F4A7C15ull;
     bool serve = false, serve_engine = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
@@ -6426,6 +6473,11 @@ int main(int argc, char** argv) {
         }
         else if (a == "--draft") draft_path = next();
         else if (a == "--batch-tokens") qwen4_batch = std::atoi(next().c_str());  // los tokens de un trozo
+        // el muestreo del camino qwen4 (el resto del motor tiene el suyo, en sus propias variables)
+        else if (a == "--temp") q4_temp = std::atof(next().c_str());   // 0 = greedy (el camino de siempre)
+        else if (a == "--top-p") q4_top_p = std::atof(next().c_str());
+        else if (a == "--top-k") q4_top_k = std::atoi(next().c_str());
+        else if (a == "--seed") q4_seed = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == "--dflash2") df2_pack = next();   // el pack DF2P del drafter DFlash2
         else if (a == "--cvec") cvec_path = next();     // el GGUF del vector de control
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
@@ -6507,7 +6559,8 @@ int main(int argc, char** argv) {
         const std::string summary = ik2::qwen4::probe(*S.files[0], d, err);
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
-        ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch);
+        ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,
+                      q4_temp, q4_top_p, q4_top_k, q4_seed);
         return 0;
     }
     const std::string a = "inkling2.";
