@@ -107,6 +107,15 @@ bool is_readable_type(uint32_t type) {
     return true;
 }
 
+/// Whether the type is a BLOCK-QUANTIZED one (Q4_K, Q8_0, IQ3_XXS...).  Those can be read as a matrix of
+/// any float form: the Loader dequantizes them at load time.  A plain F32 or F16 tensor cannot: its bytes
+/// are not a float of the width the kernel reads.
+bool is_block_quantized(uint32_t type) {
+    int elems = 0, bytes = 0;
+    if (!strata::block_geometry(type, elems, bytes)) return false;
+    return elems > 1;
+}
+
 bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std::string& err) {
     const bool qsa = g.is_qsa(layer);
     for (const Want& w : layer_wants_for(g, qsa)) {
@@ -147,7 +156,7 @@ bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std:
             // El kernel lee bits BF16.  Un tensor BF16 nativo se copia tal cual; uno CUANTIZADO se
             // dequantiza en el load y se guarda en bits BF16 (los ficheros de GSQ-RCO traen los hc_* del
             // tronco en Q8_0 y la cabeza del MTP en Q4_K: ninguno es BF16 en el fichero).
-            if (t->type != kTypeBF16 && !is_readable_type(t->type)) {
+            if (t->type != kTypeBF16 && !is_block_quantized(t->type)) {
                 err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
                 return false;
             }

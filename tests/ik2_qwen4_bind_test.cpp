@@ -266,6 +266,9 @@ static void test_geometry_layer_split_is_checked_twice() {
 /// A model file that satisfies the binding: every tensor of every layer, with the right shape and type.
 static void fill_gdn_layer(MapTensors& t, const Geometry& g, int64_t layer) {
     const uint32_t q = 12;   // any block-quantized type: the binding only asks that it is readable
+    // las normas del conector (hc): gamma por stream, en F32 - no es un peso cuantizado
+    t.put(tensor_name(layer, "hc_attn_norm.weight"), {g.hc_dim()}, kTypeF32);
+    t.put(tensor_name(layer, "hc_ffn_norm.weight"), {g.hc_dim()}, kTypeF32);
     t.put(tensor_name(layer, "hc_attn_down.weight"), {g.hc_dim(), g.hc_lr}, q);
     t.put(tensor_name(layer, "hc_attn_up.weight"), {g.hc_lr, g.hc_dim()}, q);
     t.put(tensor_name(layer, "hc_attn_inject.weight"), {g.hc_dim(), g.hc}, q);
@@ -291,6 +294,9 @@ static void fill_gdn_layer(MapTensors& t, const Geometry& g, int64_t layer) {
 
 static void fill_qsa_layer(MapTensors& t, const Geometry& g, int64_t layer) {
     const uint32_t q = 12;
+    // las normas del conector (hc): gamma por stream, en F32 - no es un peso cuantizado
+    t.put(tensor_name(layer, "hc_attn_norm.weight"), {g.hc_dim()}, kTypeF32);
+    t.put(tensor_name(layer, "hc_ffn_norm.weight"), {g.hc_dim()}, kTypeF32);
     t.put(tensor_name(layer, "hc_attn_down.weight"), {g.hc_dim(), g.hc_lr}, q);
     t.put(tensor_name(layer, "hc_attn_up.weight"), {g.hc_lr, g.hc_dim()}, q);
     t.put(tensor_name(layer, "hc_attn_inject.weight"), {g.hc_dim(), g.hc}, q);

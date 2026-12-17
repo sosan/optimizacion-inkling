@@ -91,4 +91,8 @@ bool check_all(const TensorSource& src, const Geometry& g, std::string& err);
 /// never assumed.
 bool is_readable_type(uint32_t type);
 
+/// Whether the type is a BLOCK-QUANTIZED one (Q4_K, Q8_0, IQ3_XXS...): those can be read as a matrix of
+/// any float form, because the Loader dequantizes them at load time.  A plain F32 or F16 cannot.
+bool is_block_quantized(uint32_t type);
+
 }  // namespace ik2::qwen4

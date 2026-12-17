@@ -797,6 +797,27 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
                 !want_2d(hcd, "nextn.hc_head_down.weight", g.hc_dim(), g.hc_lr) ||
                 !want_2d(hcu, "nextn.hc_head_up.weight", g.hc_lr, g.hc_dim()))
                 return false;
+            // los tipos: las tres normas son F32 (un gamma), eh_proj se lee como FP16 (el GEMM) y las dos
+            // matrices del mixer como BF16.  Un tensor cuantizado vale para las matrices (el Loader lo
+            // dequantiza); para una norma, no: su ancho tiene que ser el que el kernel lee.
+            auto want_type = [&](const TensorView* t, const char* nm, bool f32, bool bf16_or_quant, bool fp16_or_quant) {
+                const bool ok = f32 ? (t->type == 0)
+                                    : (bf16_or_quant ? (t->type == 30 || is_block_quantized(t->type))
+                                                     : (t->type == 1 || is_block_quantized(t->type)));
+                if (!ok) {
+                    err = std::string("the MTP block: ") + nm + " has type " + std::to_string(t->type) +
+                          ", which its reader does not take";
+                    return false;
+                }
+                return true;
+            };
+            if (!want_type(en, "nextn.enorm.weight", true, false, false) ||
+                !want_type(hn, "nextn.hnorm.weight", true, false, false) ||
+                !want_type(hcn, "nextn.hc_head_norm.weight", true, false, false) ||
+                !want_type(eh, "nextn.eh_proj.weight", false, false, true) ||
+                !want_type(hcd, "nextn.hc_head_down.weight", false, true, false) ||
+                !want_type(hcu, "nextn.hc_head_up.weight", false, true, false))
+                return false;
         }
         m.mtp_w.eh_proj = (const uint16_t*) ld.read(*eh, Read::kMatF16, 2 * g.n_embd, g.n_embd, err);
         m.mtp_w.enorm = (const float*) ld.read(*en, Read::kVecF32, g.n_embd, 1, err);
