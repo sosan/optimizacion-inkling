@@ -38,6 +38,7 @@
 #include "ik2_qwen4_sample.cuh"
 #include "ik2_qwen4_sample.hpp"
 #include "ik2_cvec.cuh"
+#include "ik2_bpe.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -6479,6 +6480,9 @@ int main(int argc, char** argv) {
     double q4_temp = 0.0, q4_top_p = 1.0;
     int q4_top_k = 0;
     unsigned long long q4_seed = 0x9E3779B97F4A7C15ull;
+    // (--prompt: the model's own tokenizer turns the text into ids; --user may repeat for a conversation)
+    std::string q4_prompt, q4_system;
+    std::vector<std::string> q4_user;
     bool serve = false, serve_engine = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
@@ -6498,6 +6502,11 @@ int main(int argc, char** argv) {
                 while (!toks.empty() && std::isspace((unsigned char) toks.back())) toks.pop_back();
             }
         }
+        // (the text, through the GGUF's own tokenizer: the chat template of the file - system, then the turns,
+        // the generation prompt with the reasoning opened.  The effort is this template's default, high.)
+        else if (a == "--prompt") q4_prompt = next();
+        else if (a == "--user") q4_user.push_back(next());
+        else if (a == "--system") q4_system = next();
         else if (a == "--gen") gen = std::atoi(next().c_str());
         else if (a == "--chunk") chunk = std::atoi(next().c_str());
         else if (a == "--ctx" || a == "--max-context") ctx = std::atoi(next().c_str());   // (--max-context: serve/server.py's name)
@@ -6577,9 +6586,36 @@ int main(int argc, char** argv) {
         if (!g_trace) die(std::string("cannot write ") + getenv("IK2_TRACE"));
     }
     g_serve_note = serve && serve_engine;
-    if (model.empty() || (toks.empty() && !serve))
-        die("usage: maya-ik2 --model FIRST.gguf (--tokens 1,2,3 [--gen N] | --serve) [--chunk 2048] [--ctx N] ...");
+    // (--prompt: the GGUF's own vocabulary and merges.  The ids of --tokens need none of that.)
+    std::unique_ptr<strata::BpeTokenizer> bpe;
+    std::string err;
+    if (!q4_prompt.empty()) {
+        bpe = strata::BpeTokenizer::from_gguf(model, &err);
+        if (!bpe) die("tokenizer: " + err);
+    }
+    if (model.empty() || (toks.empty() && q4_prompt.empty() && !serve))
+        die("usage: maya-ik2 --model FIRST.gguf (--prompt TEXT [--user TEXT]... | --tokens 1,2,3 [--gen N] "
+            "| --serve) [--chunk 2048] [--ctx N] ...");
+    // the chat template of the GGUF, in its simple form: system (optional, one), the turns in order, and the
+    // generation prompt with the reasoning opened.  Tools and media are not part of it.
+    std::string chat;
+    if (!q4_prompt.empty()) {
+        const std::string& sys = q4_system;
+        chat = "<|im_start|>system\n" + (sys.empty() ? std::string("Reasoning effort is set to high.") : sys) +
+               "<|im_end|>\n";
+        if (!q4_user.empty()) {
+            for (const std::string& u : q4_user)
+                chat += "<|im_start|>user\n" + u + "<|im_end|>\n";
+        } else {
+            chat += "<|im_start|>user\n" + q4_prompt + "<|im_end|>\n";
+        }
+        chat += "<|im_start|>assistant\n<think>";
+    }
     std::vector<int> prompt;
+    if (bpe) {
+        if (!bpe->encode(chat, prompt, &err)) die("prompt: " + err);
+        std::printf("maya-ik2: el prompt son %zu tokens (%s)\n", prompt.size(), chat.c_str());
+    }
     for (const char* p = toks.c_str(); *p;) {
         prompt.push_back(std::atoi(p));
         while (*p && *p != ',') ++p;

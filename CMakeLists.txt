@@ -105,6 +105,7 @@ add_executable(inkling-custom-engine
   src/ik2/ik2_qwen4_bind.cpp
   src/ik2/ik2_qwen4_ngram.cpp
   src/ik2/ik2_df2_pack.cpp
+  src/ik2/ik2_bpe.cpp
   src/ik2/ik2_cpu.cpp
 )
 target_include_directories(inkling-custom-engine PRIVATE
@@ -258,6 +259,19 @@ add_executable(ik2_qwen4_ple_test
 target_include_directories(ik2_qwen4_ple_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_ple_test COMMAND ik2_qwen4_ple_test)
+
+# The GPT-2 byte-level BPE over a GGUF's own vocabulary: the golden vectors of tools/qwen4/bpe_golden.py (the
+# `regex` module's Unicode properties and the merge loop), and the fixture the test expands into a GGUF.  Host-only.
+add_executable(ik2_bpe_test
+  tests/ik2_bpe_test.cpp
+  src/ik2/ik2_bpe.cpp)
+target_include_directories(ik2_bpe_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+# The golden vectors are committed (tests/data/) and the test runs against them: no model, no `regex` module and
+# no network at build time.  To refresh them: tools/qwen4/bpe_golden.py --gguf <shard1> --out ... --fixture ...
+set(IK2_BPE_GOLDEN "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ik2_bpe_golden.txt")
+add_test(NAME ik2_bpe_test COMMAND ik2_bpe_test
+  "${CMAKE_CURRENT_SOURCE_DIR}/tests/data/ik2_bpe_fixture.txt" "${IK2_BPE_GOLDEN}")
 
 add_executable(ik2_qwen4_prefill_test tests/ik2_qwen4_prefill_test.cpp)
 target_include_directories(ik2_qwen4_prefill_test PRIVATE
