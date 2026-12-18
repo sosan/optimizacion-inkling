@@ -606,6 +606,27 @@ probabilidad `min(1, p/q)` (`p` la del target, `q` la del drafter), y el token q
 rechazado se SAKEA de la distribucion del propio target. El bloque MTP no da probabilidades, así que su
 ronda sigue aceptando en greedy.
 
+## Cómo se escribe el prompt
+
+El GGUF del tronco lleva su tokenizador completo (248320 tokens, 247587 merges, 33 literales de control), y el
+binario lo lee: `--prompt` codifica el texto y lo pone en el anillo del modelo. La plantilla es la del fichero en
+su forma simple: system (una línea, la del template: "Reasoning effort is set to high."), cada `--user` (repetible)
+y el prompt de generación con el razonamiento abierto (`<think>`).
+
+```
+maya-ik2 --model Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --prompt "Escribe un poema corto sobre la lluvia." --gen 256 --ctx 16384 --batch-tokens 32
+```
+
+- `--system TEXT` cambia la línea del system; sin ella va la del template.
+- `--user A --user B`: la conversación, en orden (cada turno es un par `user` / `assistant` que el modelo genera).
+- `--tokens 1,2,3` sigue existiendo y no toca el tokenizador: los ids se pasan tal cual.
+- Tools y media no están en la plantilla; para eso, `--tokens`.
+
+La aritmética está fijada por `tests/ik2_bpe_test.cpp`: 41 casos golden (los que produce `tools/qwen4/bpe_golden.py`
+sobre el vocabulario y los merges reales, con el módulo `regex` y su bucle de mezcla) contra un GGUF sintético de
+6 KB. El pre-tokenizador y las tablas Unicode son los del engine (`engine/src/image/te/qwen2_tok.cpp`).
+
 ## Compilar y probar
 
 ```bash
