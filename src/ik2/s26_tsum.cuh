@@ -11,7 +11,17 @@
 
 namespace strata::kernels::s26ts {
 
-#if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)   // (permlanex16 / DPP row_xmask: gfx10+ only)
+// (permlanex16 / DPP row_xmask need the gfx10-insts feature: gfx9 has no such instruction and hipcc compiles for
+// whatever --offload-arch says, which is not always the chip the build names.)
+#if defined(__HIP_PLATFORM_AMD__) && (defined(__gfx101__) || defined(__gfx1030__) || defined(__gfx1100__) || \
+    defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || \
+    defined(__gfx1151__) || defined(__gfx1200__) || defined(__gfx1201__))
+#define STRATA_S26_XMOV_AMD_FAST 1
+#else
+#define STRATA_S26_XMOV_AMD_FAST 0
+#endif
+
+#if STRATA_S26_XMOV_AMD_FAST
 __device__ __forceinline__ float xmov16(float v) {
     return __int_as_float(__builtin_amdgcn_permlanex16(__float_as_int(v), __float_as_int(v), 0x76543210u, 0xfedcba98u,
                                                        false, false));
