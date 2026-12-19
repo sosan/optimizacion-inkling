@@ -145,8 +145,9 @@ static void test_expert_types() {
     check(expert_type_supported(39), "MXFP4");
     check(expert_type_supported(40), "NVFP4");
     check(expert_type_supported(42), "Q2_0");
+    check(expert_type_supported(10), "Q2_K");
+    check(expert_type_supported(11), "Q3_K");
     // the ones the dequantizer does NOT know
-    check(!expert_type_supported(11), "Q3_K is not readable here");
     check(!expert_type_supported(24), "I8 is not readable here");
     check(!expert_type_supported(20), "IQ4_NL is not readable here");
     check(!expert_type_supported(2), "Q4_0 is not readable here");
