@@ -10,6 +10,8 @@
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 
+// nvcc pre-includes cuda_runtime.h in every TU; hipcc does not.
+#include <cuda_runtime.h>
 #include <cstdint>
 
 namespace strata::kernels {

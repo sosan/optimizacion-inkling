@@ -10,7 +10,9 @@
 
 #include <cstdint>
 
-#if defined(STRATA_HIP_GFX906)
+// nvcc pre-includes cuda_runtime.h in every TU; hipcc does not.  The compat layer is what provides __dp4a and
+// __nanosleep on AMD, so every device build has to pull it in here (STRATA_HIP_GFX906 needed it too).
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #include <cuda_runtime.h>   // the HIP compat layer: __dp4a, __nanosleep
 #endif
 
