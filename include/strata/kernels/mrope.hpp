@@ -14,6 +14,11 @@
 // change between requests.
 #pragma once
 
+// the kernels below use the runtime's __forceinline__ and __ldg: nvcc pre-includes cuda_runtime.h, hipcc does not.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_runtime.h>
+#endif
+
 #include <cstdint>
 #if defined(__HIPCC__) && defined(STRATA_HIP_GFX906)   // PR #638: the gfx906 compat build only
 #include <hip/hip_runtime.h>

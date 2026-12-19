@@ -13,6 +13,13 @@
 // format): kv_fp8_enabled() is what `QsaAttnPools::fp8` takes at construction and what the INT8 append / gather launchers read.
 #pragma once
 
+// nvcc pre-includes cuda_runtime.h in every TU; hipcc does not. The kernels below use the runtime's
+// __forceinline__, so under HIP the runtime has to be pulled in here (hip_compat/cuda_runtime.h is the
+// bridge to hip/hip_runtime.h) or the header does not even parse.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_runtime.h>
+#endif
+
 #include <cstdint>
 #include <cstring>
 

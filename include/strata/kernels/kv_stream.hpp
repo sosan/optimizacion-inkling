@@ -20,6 +20,11 @@
 // table `block -> block % n_slots` and no resolve: the ring is refilled from the host copy on a resume.
 #pragma once
 
+// the runtime's __forceinline__ comes with cuda_runtime.h: nvcc pre-includes it, hipcc does not.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_runtime.h>
+#endif
+
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 

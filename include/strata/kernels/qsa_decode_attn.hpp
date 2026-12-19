@@ -14,6 +14,11 @@
 // the real count comes from `step[kStepWidth]` as for every other capturable QSA kernel.
 #pragma once
 
+// the kernels below use the runtime's __forceinline__: nvcc pre-includes cuda_runtime.h, hipcc does not.
+#if defined(__CUDACC__) || defined(__HIPCC__)
+#include <cuda_runtime.h>
+#endif
+
 #include "strata/kernels/kv_fp8.hpp"
 #include "strata/kernels/qsa.hpp"
 
