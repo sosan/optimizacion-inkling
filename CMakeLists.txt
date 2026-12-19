@@ -247,6 +247,14 @@ target_include_directories(ik2_iq_types_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR
                                                     "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
 add_test(NAME ik2_iq_types_test COMMAND ik2_iq_types_test)
 
+# The Q2_K / Q3_K decodes (the GSQ-RCO Q4_K_S file stores ten of its 911 tensors in them) against ggml's own
+# dequantizers AND the engine's: host-only C++, no CUDA / no GPU.
+add_executable(ik2_kq_types_test tests/ik2_kq_types_test.cpp engine/src/quant/dequant.cpp)
+target_include_directories(ik2_kq_types_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2"
+                                                    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml"
+                                                    "${CMAKE_CURRENT_SOURCE_DIR}/engine/include")
+add_test(NAME ik2_kq_types_test COMMAND ik2_kq_types_test)
+
 # The qwen4exp GDN layer's projections (the five matrix products that read the residual): the layout of the
 # weights and the f16 / bf16 conversions the two GEMV paths depend on.  Host-only C++, no CUDA / no GPU.
 # the complete layer's host-testable half: the scratch's size against the buffers the layer touches, and the

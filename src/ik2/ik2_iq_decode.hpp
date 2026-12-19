@@ -146,4 +146,50 @@ IK2_HD inline float iq1m_decode(const uint8_t* b, int i) {
     return dl * ((float) nib + delta);
 }
 
+/// Q2_K: value `i` of the block `b` (i in 0..255).  ggml type 10, 84 B / 256 values.
+///
+/// The block is two halves of 128; each half is four groups of 32 (a 4-bit scale and a 4-bit min packed in
+/// one byte) and each group of 32 is two runs of 16 (the low two bits of one quants byte each).
+IK2_HD inline float q2k_decode(const uint8_t* b, int i) {
+    const int n = i / 128;          // the half (0 or 1)
+    const int j = (i % 128) / 32;   // the group of 32 inside the half
+    const int t = i % 32;           // the value inside the group
+    const uint8_t sc = b[8 * n + 2 * j + t / 16];
+    const float d = half_bits_to_float((uint16_t) (b[80] | (b[81] << 8)));
+    const float dmin = half_bits_to_float((uint16_t) (b[82] | (b[83] << 8)));
+    const float dl = d * (float) (sc & 0xF);
+    const float ml = dmin * (float) (sc >> 4);
+    const uint8_t q = b[16 + 32 * n + t];
+    return dl * (float) (int8_t) ((q >> (2 * j)) & 3) - ml;
+}
+
+/// Q3_K: value `i` of the block `b` (i in 0..255).  ggml type 11, 110 B / 256 values.
+///
+/// The block is two halves of 128; each half is four groups of 32 (a 6-bit scale) and each group of 32 is
+/// two runs of 16 (two bits of quant plus one bit of sign in the hmask).  The scales are twelve bytes
+/// holding sixteen 6-bit values: four of them split across two bytes, so they are unpacked here.
+IK2_HD inline float q3k_decode(const uint8_t* b, int i) {
+    const int n = i / 128;
+    const int j = (i % 128) / 32;
+    const int t = i % 32;
+    const int is = 8 * n + 2 * j + t / 16;
+    const uint8_t* s = b + 96;
+    int us;
+    if (is < 4) {
+        us = (s[is] & 0xF) | (((s[is + 8] >> 0) & 3) << 4);
+    } else if (is < 8) {
+        us = (s[is] & 0xF) | (((s[is + 4] >> 2) & 3) << 4);
+    } else if (is < 12) {
+        us = (s[is - 8] >> 4) | (((s[is] >> 4) & 3) << 4);
+    } else {
+        us = (s[is - 8] >> 4) | (((s[is - 4] >> 6) & 3) << 4);
+    }
+    const float d = half_bits_to_float((uint16_t) (b[108] | (b[109] << 8)));
+    const float dl = d * (float) ((int8_t) us - 32);
+    const uint8_t m = (uint8_t) (1 << (4 * n + j));
+    const uint8_t q = b[32 + 32 * n + t];
+    const uint8_t hm = b[t];
+    return dl * ((float) (int8_t) ((q >> (2 * j)) & 3) - ((hm & m) ? 0.0f : 4.0f));
+}
+
 }   // namespace ik2::k

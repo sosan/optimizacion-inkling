@@ -2262,6 +2262,12 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         const uint8_t signs = qs[32 + 4 * ib + il];   // qs[QK_K/4]: 32 codes then 32 sign bytes
         return d * (float) (uint8_t) (grid >> (8 * j)) * ((signs & kmask_at(j)) ? -1.0f : 1.0f);
     }
+    if (type == kQ2_K) {   // 256 values / 84 B: scales[16], qs[64], d + dmin
+        return q2k_decode(blocks + (v / 256) * 84, (int) (v % 256));
+    }
+    if (type == kQ3_K) {   // 256 values / 110 B: hmask[32], qs[64], scales[12], d
+        return q3k_decode(blocks + (v / 256) * 110, (int) (v % 256));
+    }
     if (type == kIQ1_S) {   // 256 values / 50 B: d, qs[32], qh[16] u16 (grid high bits + scale + delta sign)
         return iq1s_decode(blocks + (v / 256) * 50, (int) (v % 256));
     }
@@ -6404,15 +6410,15 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 
 int block_values(int type) {
     return type == kNVFP4 ? 64 : type == kQ8_0 ? 32 : type == kMXFP4 ? 32 : type == kQ2_0 ? 64
-         : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
-           type == kIQ3_XXS || type == kIQ1_S || type == kIQ2_S || type == kIQ4_XS ||
-           type == kIQ3_S || type == kIQ1_M ? 256 : 0;
+         : type == kQ2_K || type == kQ3_K || type == kQ4_K || type == kQ5_K || type == kQ6_K ||
+           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ1_S || type == kIQ2_S ||
+           type == kIQ4_XS || type == kIQ3_S || type == kIQ1_M ? 256 : 0;
 }
 size_t block_bytes(int type) {
-    return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kMXFP4 ? 17 : type == kQ2_0 ? 18 : type == kQ4_K ? 144
-         : type == kQ5_K ? 176 : type == kQ6_K ? 210 : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
-         : type == kIQ3_XXS ? 98 : type == kIQ1_S ? 50 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
-         : type == kIQ3_S ? 110 : type == kIQ1_M ? 56 : 0;
+    return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kMXFP4 ? 17 : type == kQ2_0 ? 18 : type == kQ2_K ? 84
+         : type == kQ3_K ? 110 : type == kQ4_K ? 144 : type == kQ5_K ? 176 : type == kQ6_K ? 210
+         : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74 : type == kIQ3_XXS ? 98 : type == kIQ1_S ? 50
+         : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136 : type == kIQ3_S ? 110 : type == kIQ1_M ? 56 : 0;
 }
 
 template <int WARPS, int ROWS>
