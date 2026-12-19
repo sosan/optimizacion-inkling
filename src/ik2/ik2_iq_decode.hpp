@@ -23,7 +23,9 @@
 
 #include "ik2_iq2_tables.h"
 
-#if defined(__CUDACC__)
+// hipcc does NOT define __CUDACC__ (it defines __HIPCC__): the guard has to name both, or the
+// device copy of the decodes compiles as host-only and the HIP build rejects every call.
+#if defined(__CUDACC__) || defined(__HIPCC__)
 #define IK2_HD __host__ __device__
 #else
 #define IK2_HD
@@ -61,7 +63,7 @@ IK2_HD inline float half_bits_to_float(uint16_t h) {
 // ---- the codebooks.  HIP rejects a __host__ variable referenced from a __host__ __device__ function,
 // so each table has a __device__ copy (read with __ldg: lanes index them divergently) and a host copy,
 // and the accessor picks by __CUDA_ARCH__ (hipcc defines it for AMD targets too).
-#if defined(__CUDACC__)
+#if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ const uint32_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
 __device__ const uint32_t d_iq3s_grid[512] = {IK2_IQ3S_GRID};
 #endif
