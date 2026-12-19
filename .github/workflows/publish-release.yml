@@ -62,7 +62,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ steps.resolve.outputs.run_id }}
-          pattern: inkling-custom-engine-*-ubuntu
+          pattern: inkling-custom-engine-*-ubuntu*
           path: artifacts/inkling-linux
           merge-multiple: true
           # (acciones/download-artifact#295): sin el token explícito, run-id de otra
@@ -118,7 +118,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           run-id: ${{ steps.resolve.outputs.run_id }}
-          pattern: inkling-custom-engine-*-windows
+          pattern: inkling-custom-engine-*-windows*
           path: artifacts/inkling-windows
           merge-multiple: true
           # (acciones/download-artifact#295): necesario al usar run-id externo
