@@ -19,6 +19,34 @@ option(STRATA_HIP_IK2_SPIKE "Also build the RDNA4 expert GEMM benchmark" OFF)
 find_package(Threads REQUIRED)
 
 set(IK2_GPU_SOURCES src/ik2/ik2_kernels.cu src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_qwen4.cu)
+# The engine's own sources, as one list: under HIP every .cu here has to be declared CXX below or CMake has
+# no rule for it and simply never builds it - the link then fails on the symbols those files own, which is
+# what happened when the qwen4 half of the engine was added and only IK2_GPU_SOURCES was declared.
+set(IK2_ENGINE_SOURCES
+  src/ik2/ik2_main.cu
+  src/ik2/ik2_df2.cu
+  src/ik2/ik2_cvec.cu
+  src/ik2/ik2_draft.cu
+  src/ik2/ik2_qwen4.cu
+  src/ik2/ik2_qwen4_gdn.cu
+  src/ik2/ik2_qwen4_proj.cu
+  src/ik2/ik2_qwen4_state.cu
+  src/ik2/ik2_qwen4_qsa.cu
+  src/ik2/ik2_qwen4_moe.cu
+  src/ik2/ik2_qwen4_experts.cu
+  src/ik2/ik2_qwen4_layer.cu
+  src/ik2/ik2_qwen4_batch.cu
+  src/ik2/ik2_qwen4_mtp.cu
+  src/ik2/ik2_qwen4_ple_device.cu
+  src/ik2/ik2_qwen4_prefill.cu
+  src/ik2/ik2_qwen4_sample.cu
+  src/ik2/ik2_qwen4_model.cu
+  src/ik2/ik2_qwen4_geom.cpp
+  src/ik2/ik2_qwen4_bind.cpp
+  src/ik2/ik2_qwen4_ngram.cpp
+  src/ik2/ik2_df2_pack.cpp
+  src/ik2/ik2_bpe.cpp
+  src/ik2/ik2_cpu.cpp)
 # llama.cpp's IQ / native GGUF dot kernels (issue #19: the fused path for small quants).
 set(IQ_GPU_SOURCES src/kernels/cuda/iq_kernels.cu src/kernels/cuda/native_mmvq.cu)
 # The Strata kernel set the qwen4exp path needs, brought in from the engine tree (engine/src/kernels/cuda):
@@ -54,7 +82,7 @@ if(STRATA_ENABLE_HIP)
   set(IK2_GPU_INCLUDE "${CMAKE_CURRENT_SOURCE_DIR}/include/strata/hip_compat")
   # No CUDA/HIP CMake language is enabled, so .cu must be declared as CXX explicitly; hipcc
   # compiles them as device code thanks to -x hip. The .cpp files stay plain host C++.
-  set_source_files_properties(${IK2_GPU_SOURCES} ${IQ_GPU_SOURCES} ${STRATA_KERNEL_SOURCES}
+  set_source_files_properties(${IK2_GPU_SOURCES} ${IQ_GPU_SOURCES} ${STRATA_KERNEL_SOURCES} ${IK2_ENGINE_SOURCES}
     PROPERTIES LANGUAGE CXX COMPILE_OPTIONS "-x;hip")
   set(IK2_GPU_TESTS)
   # ik2_fuse_test / ik2_experts_test / ik2_dsc_test exercise AMD-only paths (PR #25/#26).
@@ -82,32 +110,7 @@ target_include_directories(inkling_custom_kernels PUBLIC
   ${IK2_GPU_INCLUDE}
 )
 
-add_executable(inkling-custom-engine
-  src/ik2/ik2_main.cu
-  src/ik2/ik2_df2.cu
-  src/ik2/ik2_cvec.cu
-  src/ik2/ik2_draft.cu
-  src/ik2/ik2_qwen4.cu
-  src/ik2/ik2_qwen4_gdn.cu
-  src/ik2/ik2_qwen4_proj.cu
-  src/ik2/ik2_qwen4_state.cu
-  src/ik2/ik2_qwen4_qsa.cu
-  src/ik2/ik2_qwen4_moe.cu
-  src/ik2/ik2_qwen4_experts.cu
-  src/ik2/ik2_qwen4_layer.cu
-  src/ik2/ik2_qwen4_batch.cu
-  src/ik2/ik2_qwen4_mtp.cu
-  src/ik2/ik2_qwen4_ple_device.cu
-  src/ik2/ik2_qwen4_prefill.cu
-  src/ik2/ik2_qwen4_sample.cu
-  src/ik2/ik2_qwen4_model.cu
-  src/ik2/ik2_qwen4_geom.cpp
-  src/ik2/ik2_qwen4_bind.cpp
-  src/ik2/ik2_qwen4_ngram.cpp
-  src/ik2/ik2_df2_pack.cpp
-  src/ik2/ik2_bpe.cpp
-  src/ik2/ik2_cpu.cpp
-)
+add_executable(inkling-custom-engine ${IK2_ENGINE_SOURCES})
 target_include_directories(inkling-custom-engine PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2"
