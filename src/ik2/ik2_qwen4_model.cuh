@@ -24,7 +24,10 @@
 
 #include <cstdint>
 
+#if !defined(__HIP_PLATFORM_AMD__)
 typedef struct cublasContext* cublasHandle_t;
+#endif
+
 #include <string>
 #include <vector>
 

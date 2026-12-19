@@ -30,7 +30,12 @@
 // The matrix-product handle, DECLARED and not included: a host-only test includes this header, and it has
 // no CUDA toolkit.  A repeated typedef of the same type is legal in C++, so the real cublas_v2.h can still be
 // included afterwards.
+// The handle's type, without pulling cublas_v2.h in.  Under HIP cublasHandle_t is already a macro for
+// hipblasHandle_t (a void*), so re-typedefing it there is a redefinition.
+#if !defined(__HIP_PLATFORM_AMD__)
 typedef struct cublasContext* cublasHandle_t;
+#endif
+
 
 #include "strata/core/layout.hpp"
 
