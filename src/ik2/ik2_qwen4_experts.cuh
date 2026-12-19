@@ -134,6 +134,8 @@ inline uint64_t expert_scratch_bytes_grouped(const Geometry& g, uint32_t type, i
 inline bool expert_type_supported(uint32_t gguf_type) {
     switch (gguf_type) {
         case 8:    // Q8_0
+        case 10:   // Q2_K
+        case 11:   // Q3_K
         case 12:   // Q4_K
         case 13:   // Q5_K
         case 14:   // Q6_K

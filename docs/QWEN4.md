@@ -256,6 +256,26 @@ incluye **IQ3_S (21)** e **IQ1_M (29)**, con lo que el pack hermano `Qwen4-35B-A
 se puede cargar. Ojo: el MoE de ik2 usa la ruta genérica (un valor por vez) para estos dos, no un kernel
 fused como el de IQ2_XXS: la corrección está, la velocidad no.
 
+## Los quants K: Q2_K y Q3_K
+
+Los tipos 10 y 11 de ggml. Aparecen en el pack **Q4_K_S** (10 de sus 911 tensores: los `ffn_gate_exps` y
+`ffn_up_exps` de las capas 0, 1, 2, 12 y 13) y en toda la familia Q3_K (42..87 tensores).
+
+- **Los decodes** viven junto a los IQ, en `src/ik2/ik2_iq_decode.hpp` (`q2k_decode`, `q3k_decode`), con
+  la geometria de bloque (256 valores / 84 B y 110 B) en `ik2_kernels.cu`.
+- **El oráculo** son dos: la transcripcion de ggml (`dequantize_row_q2_K` / `_q3_K`) y el `dequant_row`
+  del engine (`engine/src/quant/dequant.cpp`), que desempaqueta las escalas de 6 bits del Q3_K con el
+  truco `aux[]` de ggml mientras el port las desempaqueta en directo: son dos implementaciones
+  independientes, y el test (`tests/ik2_kq_types_test.cpp`) compara **bit a bit** 400 bloques aleatorios
+  por tipo, los extremos (todo 0x00 y todo 0xff) y cada bit movido de uno en uno.
+- **El bug que cerraban**: `block_values()` no tenia caso para 10 y 11 y devolvia 0, pero
+  `strata::block_geometry` (el bind) si los conoce: el modelo cargaba y esas cinco capas salian con
+  basura. Un fallo silencioso, de los que no se ven hasta que la salida es mala.
+
+El MoE los toma por la ruta genérica (un valor por vez), no por el kernel fused: la correccion esta, la
+velocidad no. Los dots `q8_1` de ggml para estos dos tipos (`vec_dot_q2_K_q8_1`, `vec_dot_q3_K_q8_1`) son
+el siguiente paso si el Q4_K_S va a usarse en serio.
+
 ## El drafter DFlash2
 
 El drafter del README (`dflash2-q4_0-sel4.pack`, 213 MiB) entra por tres piezas:
