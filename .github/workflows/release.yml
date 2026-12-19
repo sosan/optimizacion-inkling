@@ -259,6 +259,10 @@ jobs:
           echo "Releasing as ${TAG}"
           mv dist/linux/build/inkling-custom-engine "dist/linux/inkling-custom-engine-${TAG}-linux"
           mv dist/windows/build/inkling-custom-engine.exe "dist/windows/inkling-custom-engine-${TAG}-windows.exe"
+          # the two build-info.txt share a basename: one would overwrite the other, and the
+          # overwrite makes the release action delete an asset that is not there yet (404).
+          mv dist/linux/build-info.txt "dist/linux/build-info-${TAG}-linux.txt"
+          mv dist/windows/build-info.txt "dist/windows/build-info-${TAG}-windows.txt"
           find dist -type f -exec ls -lh {} \;
 
       - name: Create release
@@ -272,6 +276,6 @@ jobs:
           files: |
             dist/linux/inkling-custom-engine-*-linux
             dist/windows/inkling-custom-engine-*-windows.exe
-            dist/linux/build-info.txt
-            dist/windows/build-info.txt
+            dist/linux/build-info-*-linux.txt
+            dist/windows/build-info-*-windows.txt
           fail_on_unmatched_files: true
