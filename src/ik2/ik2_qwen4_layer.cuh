@@ -25,9 +25,12 @@
 // at the gated attention (n_head * head_dim wide) and its `attn_output.weight` brings it to n_embd.  The
 // projection is the caller's, in both cases, and it is what this file does.
 
-#if !defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cublas_v2.h>
+#else
 typedef struct cublasContext* cublasHandle_t;
 #endif
+
 
 
 #include "ik2_qwen4_experts.cuh"

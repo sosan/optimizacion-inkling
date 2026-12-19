@@ -32,9 +32,12 @@
 // included afterwards.
 // The handle's type, without pulling cublas_v2.h in.  Under HIP cublasHandle_t is already a macro for
 // hipblasHandle_t (a void*), so re-typedefing it there is a redefinition.
-#if !defined(__HIP_PLATFORM_AMD__)
+#if defined(__HIP_PLATFORM_AMD__)
+#include <cublas_v2.h>   // el shim de hip_compat: ahi cublasHandle_t es un macro de hipblasHandle_t
+#else
 typedef struct cublasContext* cublasHandle_t;
 #endif
+
 
 
 #include "strata/core/layout.hpp"
