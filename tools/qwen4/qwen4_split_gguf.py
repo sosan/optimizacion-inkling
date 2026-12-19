@@ -35,57 +35,8 @@ import numpy as np
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from _paths import gguf_lib  # noqa: E402
+from qwen4_merged import merged_splits  # noqa: E402  (the same rules the dependency-free splitter uses)
 gguf = gguf_lib()
-
-
-def merged_splits(meta: dict, keep_mtp: bool = False) -> dict:
-    """source name -> [(target name, first row, end row)], the output-dimension ranges llama.cpp fuses."""
-    p = "qwen4exp."
-    block_count = int(meta[p + "block_count"])
-    n_mtp = int(meta.get(p + "nextn_predict_layers", 0) or 0)
-    trunk = block_count - n_mtp
-    n_embd = int(meta[p + "embedding_length"])
-    state = int(meta[p + "ssm.state_size"])
-    group = int(meta[p + "ssm.group_count"])
-    inner = int(meta[p + "ssm.inner_size"])
-    hc = int(meta[p + "hyper_connection.count"])
-    lr = int(meta[p + "hyper_connection.low_rank"])
-    qkv_w = 2 * state * group + inner
-    gate_w = inner
-    beta_w = inner // state
-    out = {}
-    for l in range(trunk):
-        b = "blk.%d." % l
-        out[b + "attn_qkv_gate.weight"] = [
-            (b + "attn_qkv.weight", 0, qkv_w),
-            (b + "attn_gate.weight", qkv_w, qkv_w + gate_w),
-        ]
-        out[b + "ssm_beta_alpha.weight"] = [
-            (b + "ssm_beta.weight", 0, beta_w),
-            (b + "ssm_alpha.weight", beta_w, 2 * beta_w),
-        ]
-        out[b + "hc_attn_down_inject.weight"] = [
-            (b + "hc_attn_down.weight", 0, lr),
-            (b + "hc_attn_inject.weight", lr, lr + hc),
-        ]
-        out[b + "hc_ffn_down_inject.weight"] = [
-            (b + "hc_ffn_down.weight", 0, lr),
-            (b + "hc_ffn_inject.weight", lr, lr + hc),
-        ]
-    if keep_mtp and n_mtp > 0:
-        # el bloque MTP: es una CAPA MAS del tronco, asi que sus tensores llevan el prefijo normal
-        # ("blk.<trunk>."); el prefijo "nextn." es solo de sus seis pesos propios (eh_proj, las dos normas
-        # y el mixer de cabeza), que no se funden.  Los fundidos de la capa si se parten, como los del tronco.
-        b = "blk.%d." % trunk
-        out[b + "hc_attn_down_inject.weight"] = [
-            (b + "hc_attn_down.weight", 0, lr),
-            (b + "hc_attn_inject.weight", lr, lr + hc),
-        ]
-        out[b + "hc_ffn_down_inject.weight"] = [
-            (b + "hc_ffn_down.weight", 0, lr),
-            (b + "hc_ffn_inject.weight", lr, lr + hc),
-        ]
-    return out
 
 
 def main() -> int:
