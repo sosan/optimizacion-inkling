@@ -11,6 +11,8 @@ on:
       - 'src/ik2/**'
       - 'tests/ik2_expert_bench.cu'
       - 'include/strata/hip_compat/**'
+      # el port qwen4 compila estas cabeceras bajo HIP: si cambian, el build HIP puede romperse
+      - 'include/strata/kernels/**'
       - '.github/workflows/build-ik2-hip.yml'
   workflow_dispatch:
   # Called from release.yml so a version tag gates the release on the HIP matrix too.
