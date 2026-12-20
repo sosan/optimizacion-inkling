@@ -1,0 +1,115 @@
+# Cómo probar el motor en una máquina con GPU
+
+Esto es el camino completo, desde cero, con lo que hay en este repositorio.
+
+## 1. El motor
+
+El binario está en un *release* (los *assets* de un release se descargan sin token; los de un run de
+Actions, no).
+
+```bash
+mkdir -p ~/ik2 && cd ~/ik2
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/inkling-custom-engine-linux-50573342447
+
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine
+wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
+wget -O qwen4_merged.py         $BASE/qwen4_merged.py
+chmod +x inkling-custom-engine
+```
+
+`inkling-custom-engine` viene compilado con `cuda_arch=all` (sm_80, 86, 89, 90a, 100, 120), así que la
+tarjeta que tengas sirve, mientras sea una NVIDIA de las últimas.
+
+## 2. El modelo
+
+```bash
+pip install -U "huggingface_hub[cli]"
+hf download hf://ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --local-dir models
+```
+
+**Un solo shard.** El nombre dice `-of-00002` pero el shard 2 no está publicado: el shard 1 lleva los 911
+tensores, los 123 `ffn_*_exps` (los expertos ruteados) y los 30 de la cabeza del bloque MTP.
+
+Elige el quant que quieras: `IQ3_XXS` (3,25 bpw, 15,54 GB, el que recomienda el README), `IQ3_S`,
+`IQ2_S` o `Q2_K_XL`. **El `Q4_K_S` y la familia `Q3_K` también cargan** (hace falta el decodificador de
+Q2_K/Q3_K, que ya está).
+
+## 3. La tabla n-gram (opcional, pero es el PLE)
+
+```bash
+hf download hf://ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --local-dir models
+```
+
+21,76 GB. Es la tabla del PLE: el bloque que mezcla las filas n-gram en la pila residual, en la capa 1.
+**Sin ella el modelo corre igual**, pero el PLE no aporta nada (es lo que hace llama.cpp cuando la tabla no
+está: el bloque contributes ceros), y los PPL publicados (8,369) se midieron **con** ella.
+
+La tabla va mapeada: 0 VRAM, pero ~20 GB de RAM del host cuando se toca. Con 32 GB de RAM vas justo.
+
+## 4. El split
+
+El GGUF viene con los tensores **fundidos** (`hc_attn_down_inject`, `attn_qkv`...) y el motor los quiere
+separados (`hc_attn_down` + `hc_attn_inject`, `attn_q` + `attn_k` + `attn_v`...). El troceador los separa
+por bytes, sin recuantizar:
+
+```bash
+python3 qwen4_split_gguf_min.py --gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+                                 --out trunk40.gguf --keep-mtp
+```
+
+`--keep-mtp` conserva el bloque MTP (sus 30 tensores). Sin él, el bloque se descarta y el drafter del
+MTP no puede funcionar (el drafter DFlash2, sí: usa otra cosa).
+
+## 5. Correr
+
+```bash
+./inkling-custom-engine --model trunk40.gguf \
+  --prompt "Escribe una funcion en Python que devuelva los primos hasta 50." \
+  --gen 128 --temp 0
+```
+
+Con el PLE:
+
+```bash
+./inkling-custom-engine --model trunk40.gguf \
+  --ple-gguf models/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --prompt "Escribe una funcion en Python que devuelva los primos hasta 50." \
+  --gen 128 --temp 0
+```
+
+### Las banderas que importan
+
+| Bandera | Qué hace |
+|---|---|
+| `--model` | el GGUF troceado (obligatoria) |
+| `--prompt` | el texto (lo tokeniza con el BPE del propio GGUF) |
+| `--gen` | cuántos tokens genera |
+| `--temp 0` | greedy (sin muestreo). `--temp 0.7` muestrea |
+| `--top-p`, `--top-k` | los del muestreo (por defecto 0,95 y 40) |
+| `--seed` | la semilla del muestreo |
+| `--ctx` | las celdas de la caché KV (por defecto 4096) |
+| `--batch-tokens` | los tokens de un trozo del prefill (por defecto 32) |
+| `--ple-gguf` | la tabla n-gram del PLE |
+| `--cvec` | el vector de control (el seam 5.6 del README) |
+| `--dflash2` | el pack del drafter DFlash2 (`dflash2-q4_0-sel4.pack`) |
+| `--user`, `--system` | el chat (aplica la plantilla del GGUF) |
+
+## 6. Qué mirar
+
+El motor imprime su geometría al arrancar:
+
+```
+maya-ik2: qwen4exp: 41 capas (10 de atención completa), 256 expertos (8 por token), ancho 2048, vocab 248320
+maya-ik2: PLE: tabla models/...ngram-Q8_0.gguf (160003584 filas de 128), capa 1
+```
+
+**Pega el log entero** si algo va mal: la línea que nombra el kernel que falla es lo que hace falta para
+saber dónde está. Y si la salida sale rara pero no falla, dilo también: hay fallos silenciosos (un peso
+leído con el ancho equivocado, por ejemplo) que dan números plausibles y equivocados.
+
+## Lo que aún no está probado en una GPU
+
+Todo lo de arriba compila y enlaza, y la aritmética de cada pieza está fijada contra la referencia o
+con un test de host. Pero **ningún kernel se ha ejecutado todavía**: no hay GPU en la máquina donde se
+desarrolló esto. El primer run es el que dirá si el camino completo (el forward en lote, la residual
+conectora, el PLE, el bloque MTP, el muestreo) da lo que debe.
