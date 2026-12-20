@@ -235,15 +235,18 @@ bool Drafter::bind(EmbedFn embed, const head::Head& h, void* blas, std::string& 
     head_ = h;
     // La franja del drafter es SUYA: la del modelo la usa la proyección del target, y las dos se
     // pisan en el mismo hilo si compartieran el buffer.
-    if (h.chunked() && head_strip_ == nullptr) {
-        const int64_t rows = head::strip_rows_for(h.width);
-        if (cudaMalloc((void**) &head_strip_, (size_t) rows * (size_t) h.width * 2) != cudaSuccess) {
-            err = "dflash2: the head's strip does not fit in VRAM";
-            return false;
+    if (h.chunked()) {
+        if (head_strip_ == nullptr) {
+            const int64_t rows = head::strip_rows_for(h.width);
+            if (cudaMalloc((void**) &head_strip_, (size_t) rows * (size_t) h.width * 2) != cudaSuccess) {
+                err = "dflash2: the head's strip does not fit in VRAM";
+                return false;
+            }
+            vram_ += (size_t) rows * (size_t) h.width * 2;
         }
-        vram_ += (size_t) rows * (size_t) h.width * 2;
+        // la franja es SIEMPRE la del drafter, aunque el modelo le pase la suya
         head_.strip = head_strip_;
-        head_.strip_rows = rows;
+        head_.strip_rows = head::strip_rows_for(h.width);
     }
     blas_ = blas;
     bound_ = true;

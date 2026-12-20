@@ -6164,6 +6164,19 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     std::printf("maya-ik2: %d layers (%d full attention), %d experts (%d a token), width %d, vocab %d, %zu shards\n",
                 (int) g.n_layers, (int) g.n_qsa_layers(), (int) g.n_expert, (int) g.n_expert_used, (int) g.n_embd,
                 (int) g.n_vocab, S.files.size());
+    // la cabeza: entera en FP16 (n_vocab * n_embd * 2 bytes) o por franjas (su tamano en el fichero + una
+    // franja).  La diferencia son casi mil megas de VRAM, asi que se dice cual de las dos esta en uso.
+    {
+        const int64_t whole = (int64_t) g.n_vocab * (int64_t) g.n_embd * 2;
+        if (M.head_q) {
+            std::printf("maya-ik2: la cabeza va por franjas (%.0f MiB en el fichero + una de %.0f MiB; entera "
+                        "serian %.0f MiB)\n",
+                        (double) ((int64_t) g.n_vocab * M.head_row_bytes) / 1048576.0,
+                        (double) (M.head_strip_rows * g.n_embd * 2) / 1048576.0, (double) whole / 1048576.0);
+        } else {
+            std::printf("maya-ik2: la cabeza va entera en FP16 (%.0f MiB)\n", (double) whole / 1048576.0);
+        }
+    }
 
     const int64_t cap = opt.max_cells;
 

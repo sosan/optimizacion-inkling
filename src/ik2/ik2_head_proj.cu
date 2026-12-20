@@ -13,8 +13,8 @@
 
 namespace ik2::head {
 
-void project(const Head& h, cublasHandle_t blas, const uint16_t* X, int T, float* Y, int64_t ldy,
-             cudaStream_t stream) {
+void project(const Head& h, cublasHandle_t blas, const uint16_t* X, int T, float* Y, int64_t ldy, void* stream) {
+    cudaStream_t st = (cudaStream_t) stream;
     if (!h.valid()) return;
     if (!h.chunked()) {
         k::gemm16(blas, h.fp16, (int) h.rows, (int) h.width, X, T, Y, (int) ldy);
@@ -23,8 +23,8 @@ void project(const Head& h, cublasHandle_t blas, const uint16_t* X, int T, float
     for (int64_t r = 0; r < h.rows; r += h.strip_rows) {
         const int64_t n = std::min(h.strip_rows, h.rows - r);
         // la franja arranca en un BLOQUE (la fila es un numero entero de bloques), asi que el puntero
-        // fuente se puede desplazar sin desalinear la dequantizacion
-        k::decode_f16(h.type, h.quant + r * h.row_bytes, (size_t) (n * h.width), h.strip, stream);
+        // fuente se puede desplazar sin desalignar la dequantizacion
+        k::decode_f16(h.type, h.quant + r * h.row_bytes, (size_t) (n * h.width), h.strip, st);
         k::gemm16(blas, h.strip, (int) n, (int) h.width, X, T, Y + r, (int) ldy);
     }
 }
