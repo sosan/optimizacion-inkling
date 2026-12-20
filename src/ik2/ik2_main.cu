@@ -6146,7 +6146,7 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
                            const std::string& df2_pack, const std::string& cvec_path, int cvec_mode, int cvec_first,
                            int cvec_last, int batch_tokens, double temp, double top_p, int top_k,
-                           unsigned long long seed, const std::string& ple_gguf) {
+                           unsigned long long seed, const std::string& ple_gguf, bool head_fp16) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6158,6 +6158,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     ik2::qwen4::LoadOptions opt;
     opt.max_cells = ctx > 0 ? ctx : 4096;
     opt.batch_size = batch_tokens;
+    opt.head_fp16 = head_fp16;
     ik2::qwen4::Qwen4Model M;
     if (!ik2::qwen4::qwen4_load(src, g, opt, M, err)) die("qwen4exp: " + err);
     std::printf("maya-ik2: %d layers (%d full attention), %d experts (%d a token), width %d, vocab %d, %zu shards\n",
@@ -6191,7 +6192,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     if (want_df2) {
         if (!drafter.load(df2_pack, err)) die("dflash2: " + err);
         g_df2_model = &M;
-        if (!drafter.bind(df2_embed, M.head, (int) g.n_vocab, (int) g.n_embd, (void*) M.blas, err))
+        if (!drafter.bind(df2_embed, M.head_view(), (void*) M.blas, err))
             die("dflash2: " + err);
         if (!ik2::qwen4::qwen4_set_taps(M, drafter.geometry().taps, cap, err)) die("dflash2: " + err);
         std::printf("maya-ik2: dflash2 %s: %d capas, ancho %d, taps en %zu capas, %d propuestas\n",
@@ -6496,6 +6497,7 @@ int main(int argc, char** argv) {
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
+    bool q4_head_fp16 = false;  // --head-fp16: la cabeza entera en FP16 (970 MiB) en vez de por franjas (414 MiB)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -6537,6 +6539,7 @@ int main(int argc, char** argv) {
         else if (a == "--dflash2") df2_pack = next();   // el pack DF2P del drafter DFlash2
         else if (a == "--cvec") cvec_path = next();     // el GGUF del vector de control
         else if (a == "--ple-gguf") ple_gguf = next();  // la tabla n-gram del PLE (un GGUF con un tensor)
+        else if (a == "--head-fp16") q4_head_fp16 = true;   // la cabeza entera dequantizada, no por franjas
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
         else if (a == "--cvec-layers") {                 // el rango de capas que sigue
             cvec_first = std::atoi(next().c_str());
@@ -6644,7 +6647,7 @@ int main(int argc, char** argv) {
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
         ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,
-                      q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf);
+                      q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf, q4_head_fp16);
         return 0;
     }
     const std::string a = "inkling2.";

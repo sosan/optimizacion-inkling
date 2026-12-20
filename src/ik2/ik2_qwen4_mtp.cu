@@ -6,6 +6,7 @@
 // weights, both of which the host reference pins down.
 #include "ik2_qwen4_mtp.cuh"
 
+#include "ik2_head_proj.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_qwen4_layer.cuh"
 #include "ik2_qwen4_model.cuh"
@@ -166,7 +167,7 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* strea
         strata::kernels::gr_read(m.mtp_R, m.mtp_w.hc_head_norm, m.mtp_w.hc_head_down, m.mtp_w.hc_head_up, nullptr,
                                  (float) g.rms_eps, gs, m.scratch.gr, m.mtp_h, nullptr, st);
         strata::kernels::f32_to_f16_bulk(m.mtp_h, m.mtp_h16, ne, st);
-        k::gemm16(m.blas, m.head, (int) g.n_vocab, (int) ne, m.mtp_h16, 1, m.mtp_logits, (int) g.n_vocab);
+        head::project(m.head_view(), m.blas, m.mtp_h16, 1, m.mtp_logits, (int64_t) g.n_vocab, st);
     }
     // el bloque ha procesado un token: su propia secuencia avanza
     ++m.mtp_pos;

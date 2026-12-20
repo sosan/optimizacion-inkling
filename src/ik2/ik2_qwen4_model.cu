@@ -9,6 +9,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
+#include "ik2_head_proj.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_qwen4_ple.cuh"
 #include "strata/core/layout.hpp"
@@ -754,13 +755,52 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
 
     Loader ld;
     m.out_norm = (float*) ld.read(*on, Read::kVecF32, g.n_embd, 1, err);
-    m.head = (uint16_t*) ld.read(*ow, Read::kMatF16, g.n_vocab, g.n_embd, err);
-    if (!m.out_norm || !m.head) {
-        if (err.empty()) err = "the head could not be loaded";
+    // ---- LA CABEZA, TROCEADA O ENTERA.
+    //
+    // La cabeza son 248320 filas de 2048.  Dequantizada a FP16 son 970 MiB que se quedan en la VRAM
+    // toda la vida del proceso; el fichero la trae en Q6_K, que son 398 MiB.  Si la anchura de la fila es
+    // un numero entero de bloques, la proyección puede ir por FRANJAS: una franja de filas se dequantiza
+    // a un buffer de FP16 de 16 MiB y se proyecta sola, y la cabeza no necesita su forma dequantizada en
+    // la VRAM.  La franja arranca en un bloque (una fila es un numero entero de bloques), asi que el
+    // puntero fuente se desplaza sin desalinear la dequantización.
+    const int head_type = (int) ow->type;
+    const int head_bv = k::block_values(head_type);
+    uint64_t head_bytes = 0;
+    if (!tensor_bytes_of(*ow, head_bytes)) {
+        err = "the head's type has no block geometry";
+        return false;
+    }
+    const bool head_chunked = head_bv > 0 && (g.n_embd % (int64_t) head_bv == 0) && !opt.head_fp16;
+    if (head_chunked) {
+        const uint64_t row_blocks = (uint64_t) g.n_embd / (uint64_t) head_bv;
+        m.head_row_bytes = (int64_t) (row_blocks * (uint64_t) k::block_bytes(head_type));
+        m.head_type = head_type;
+        m.head_strip_rows = head::strip_rows_for(g.n_embd);
+        if (cudaMalloc((void**) &m.head_q, head_bytes) != cudaSuccess ||
+            cudaMemcpy((void*) m.head_q, ow->data, head_bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "the head's bytes could not be copied to the device";
+            return false;
+        }
+        if (cudaMalloc((void**) &m.head_strip,
+                        (size_t) m.head_strip_rows * (size_t) g.n_embd * 2) != cudaSuccess) {
+            err = "the head's strip could not be allocated";
+            return false;
+        }
+        m.owned.push_back((void*) m.head_q);
+        m.owned.push_back((void*) m.head_strip);
+    } else {
+        m.head = (uint16_t*) ld.read(*ow, Read::kMatF16, g.n_vocab, g.n_embd, err);
+        if (!m.head) {
+            if (err.empty()) err = "the head could not be loaded";
+            return false;
+        }
+        m.owned.push_back(m.head);
+    }
+    if (!m.out_norm) {
+        if (err.empty()) err = "the final norm could not be loaded";
         return false;
     }
     m.owned.push_back(m.out_norm);
-    m.owned.push_back(m.head);
 
     // ---- la residual conectora del mixer FINAL (output_hc_*), si la geometría la pide
     if (g.hc > 0) {
@@ -1403,7 +1443,7 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
         strata::kernels::rms_norm_weighted(m.h, m.out_norm, 1, m.g.n_embd, (float) m.g.rms_eps, stream);
     }
     strata::kernels::f32_to_f16_bulk(m.h, m.h16, m.g.n_embd, stream);
-    k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) m.g.n_embd, m.h16, 1, m.logits, (int) m.g.n_vocab);
+    head::project(m.head_view(), m.blas, m.h16, 1, m.logits, (int64_t) m.g.n_vocab, stream);
 }
 
 // EL LOTE, Y SI SOLO HACE FALTA LA ULTIMA FILA.
@@ -1532,10 +1572,10 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
         // SOLO LA ULTIMA FILA: la del token que predice lo que sigue.  El GEMM de la cabeza es la matriz mas
         // grande del modelo, asi que multiplicarla por B filas para tirar B-1 es el trabajo mas caro que se
         // puede descartar.
-        k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) ne, m.batch.h16 + (size_t) (B - 1) * (size_t) ne, 1,
-                  m.last_logits, (int) m.g.n_vocab);
+        head::project(m.head_view(), m.blas, m.batch.h16 + (size_t) (B - 1) * (size_t) ne, 1, m.last_logits,
+                      (int64_t) m.g.n_vocab, stream);
     } else {
-        k::gemm16(m.blas, m.head, (int) m.g.n_vocab, (int) ne, m.batch.h16, B, m.logits_batch, (int) m.g.n_vocab);
+        head::project(m.head_view(), m.blas, m.batch.h16, B, m.logits_batch, (int64_t) m.g.n_vocab, stream);
     }
 }
 

@@ -25,6 +25,7 @@ set(IK2_GPU_SOURCES src/ik2/ik2_kernels.cu src/ik2/ik2_main.cu src/ik2/ik2_draft
 set(IK2_ENGINE_SOURCES
   src/ik2/ik2_main.cu
   src/ik2/ik2_df2.cu
+  src/ik2/ik2_head_proj.cu
   src/ik2/ik2_cvec.cu
   src/ik2/ik2_draft.cu
   src/ik2/ik2_qwen4.cu
@@ -311,6 +312,12 @@ add_executable(ik2_qwen4_moe_group_test tests/ik2_qwen4_moe_group_test.cpp)
 target_include_directories(ik2_qwen4_moe_group_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_moe_group_test COMMAND ik2_qwen4_moe_group_test)
+
+# la geometria de la cabeza troceada: la franja (16 MiB) y las dos formas de la cabeza
+add_executable(ik2_qwen4_head_test tests/ik2_qwen4_head_test.cpp)
+target_include_directories(ik2_qwen4_head_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_head_test COMMAND ik2_qwen4_head_test)
 
 # la semantica del lote del QSA: cada token de un trozo se puntua como lo puntuaria el camino de un token
 add_executable(ik2_qwen4_qsa_batch_test tests/ik2_qwen4_qsa_batch_test.cpp)

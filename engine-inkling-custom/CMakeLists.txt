@@ -55,6 +55,7 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2_pack.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_bpe.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_head_proj.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_cvec.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_geom.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_bind.cpp"

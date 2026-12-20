@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "ik2_df2_pack.hpp"
+#include "ik2_head_proj.hpp"
 
 namespace ik2::df2 {
 
@@ -40,9 +41,10 @@ public:
     /// drafter's GEMM).  `err` says why on failure.
     bool load(const std::string& pack_path, std::string& err);
 
-    /// Binds the target's embedding and head.  `head_fp16` is the target's output matrix (FP16,
-    /// `head_rows` rows of `head_width` values); it must live on the same device as the drafter.
-    bool bind(EmbedFn embed, const void* head_fp16, int head_rows, int head_width, void* blas, std::string& err);
+    /// Binds the target's embedding and head.  `h` is the target's output matrix in whichever form it is
+    /// in (whole in FP16, or quantized with its strip): the drafter projects the same head the target
+    /// does, so it inherits the head's form and its VRAM cost.
+    bool bind(EmbedFn embed, const head::Head& h, void* blas, std::string& err);
 
     /// The context update: the taps of the `n` committed positions go into the K/V rings.  Only the
     /// last `kRing` positions are written (the window's reach).
@@ -107,8 +109,8 @@ private:
     int32_t epoch_ = 0;
 
     EmbedFn embed_ = nullptr;
-    const uint16_t* head_ = nullptr;
-    int head_rows_ = 0, head_width_ = 0;
+    head::Head head_;            ///< the target's head, in the form it is in
+    uint16_t* head_strip_ = nullptr;  ///< the drafter's own strip of the head's rows
     void* blas_ = nullptr;
     bool bound_ = false;
 };

@@ -7,6 +7,8 @@
 // lineage (the deferred rows), the tree mode and the profiler.
 #include "ik2_df2.hpp"
 
+#include "ik2_head_proj.hpp"
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -208,28 +210,41 @@ bool Drafter::alloc(std::string& err) {
     return true;
 }
 
-bool Drafter::bind(EmbedFn embed, const void* head_fp16, int head_rows, int head_width, void* blas,
-                   std::string& err) {
-    if (head_rows <= 0 || head_width <= 0) {
+bool Drafter::bind(EmbedFn embed, const head::Head& h, void* blas, std::string& err) {
+    if (h.rows <= 0 || h.width <= 0) {
         err = "dflash2: the head has no shape";
         return false;
     }
-    if (head_width != pack_.geo.hidden) {
-        err = "dflash2: the head's width (" + std::to_string(head_width) + ") is not the draft model's (" +
+    if (h.width != pack_.geo.hidden) {
+        err = "dflash2: the head's width (" + std::to_string(h.width) + ") is not the draft model's (" +
               std::to_string(pack_.geo.hidden) + ")";
         return false;
     }
+    if (!h.valid()) {
+        err = "dflash2: the head is neither whole nor quantized with a strip";
+        return false;
+    }
     if (logits_ == nullptr) {
-        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) head_rows * 4) != cudaSuccess) {
+        if (cudaMalloc((void**) &logits_, (size_t) kDrafts * (size_t) h.rows * 4) != cudaSuccess) {
             err = "dflash2: the head's logits do not fit in VRAM";
             return false;
         }
-        vram_ += (size_t) kDrafts * (size_t) head_rows * 4;
+        vram_ += (size_t) kDrafts * (size_t) h.rows * 4;
     }
     embed_ = embed;
-    head_ = static_cast<const uint16_t*>(head_fp16);
-    head_rows_ = head_rows;
-    head_width_ = head_width;
+    head_ = h;
+    // La franja del drafter es SUYA: la del modelo la usa la proyección del target, y las dos se
+    // pisan en el mismo hilo si compartieran el buffer.
+    if (h.chunked() && head_strip_ == nullptr) {
+        const int64_t rows = head::strip_rows_for(h.width);
+        if (cudaMalloc((void**) &head_strip_, (size_t) rows * (size_t) h.width * 2) != cudaSuccess) {
+            err = "dflash2: the head's strip does not fit in VRAM";
+            return false;
+        }
+        vram_ += (size_t) rows * (size_t) h.width * 2;
+        head_.strip = head_strip_;
+        head_.strip_rows = rows;
+    }
     blas_ = blas;
     bound_ = true;
     return true;
@@ -360,11 +375,11 @@ bool Drafter::draft(const float* taps, int n_new, int64_t pos0, int32_t anchor, 
 
     // ---- the head: the seven drafts' hidden states through the target's output matrix
     strata::kernels::f32_to_f16_bulk(fn_ + g.hidden, head16_, kDrafts * g.hidden, stream);
-    k::gemm16(static_cast<cublasHandle_t>(blas_), head_, head_rows_, head_width_, head16_, kDrafts, logits_,
-              head_rows_);
+    head::project(head_, static_cast<cublasHandle_t>(blas_), head16_, kDrafts, logits_, (int64_t) head_.rows,
+                  stream);
 
     // ---- the top-16 per row, then the selector's walk
-    df2_topk(logits_, head_rows_, nullptr, kDrafts, topscratch_, topval_, toptok_, stream);
+    df2_topk(logits_, (int) head_.rows, nullptr, kDrafts, topscratch_, topval_, toptok_, stream);
     df2_quant_rows(fn_ + g.hidden, g.hidden, kDrafts, xqp_, xdp_, stream);
     gemm({"candidate_selector.hidden_projection.weight"}, {hsel_}, kDrafts, xqp_, xdp_, stream);
     const Tensor* pred = pack_.find("candidate_selector.predecessor_codebook");

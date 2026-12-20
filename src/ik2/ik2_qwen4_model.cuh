@@ -34,6 +34,7 @@ typedef struct cublasContext* cublasHandle_t;
 #include <string>
 #include <vector>
 
+#include "ik2_head_proj.hpp"
 #include "ik2_qwen4_batch.cuh"
 #include "ik2_qwen4_bind.cuh"
 #include "ik2_qwen4_layer.cuh"
@@ -62,6 +63,11 @@ struct LoadOptions {
     /// it (the QSA's gathered cells are the biggest part), so the default is a compromise: enough chunks
     /// to matter, little enough to fit next to the weights on a 24 GiB card.
     int64_t batch_size = 32;
+
+    /// Whether the head is DEQUANTIZED WHOLE (FP16, 970 MiB resident for Qwen4-35B-A3B) instead of kept
+    /// quantized and projected in strips (398 MiB resident + a 16 MiB strip).  The strip path needs the
+    /// head's row width to be a whole number of blocks; when it is not, this is the only way.
+    bool head_fp16 = false;
 };
 
 /// One layer's device-side weights and its state.
@@ -132,7 +138,29 @@ struct Qwen4Model {
     std::vector<Qwen4Layer> layers;
     // the head
     float* out_norm = nullptr;   ///< [n_embd] the final RMS norm's weight
-    uint16_t* head = nullptr;    ///< [n_vocab, n_embd] the output matrix, FP16
+    uint16_t* head = nullptr;    ///< [n_vocab, n_embd] the output matrix, FP16 (null in the chunked path)
+    // The head in its QUANTIZED form: the file carries it in Q6_K (398 MiB for Qwen4-35B-A3B) and the
+    // chunked projection dequantizes a strip of rows at a time, so the head costs its file size instead of
+    // its dequantized size (970 MiB).  `head_row_bytes` is the size of one row of blocks, which is what
+    // makes a strip's offset land on a block boundary.
+    const uint8_t* head_q = nullptr;
+    int head_type = 0;
+    int64_t head_row_bytes = 0;
+    uint16_t* head_strip = nullptr;
+    int64_t head_strip_rows = 0;
+    /// The head, in the form it is in: whole in FP16, or quantized with its strip.
+    head::Head head_view() const {
+        head::Head h;
+        h.fp16 = head;
+        h.quant = head_q;
+        h.type = head_type;
+        h.rows = g.n_vocab;
+        h.width = g.n_embd;
+        h.row_bytes = head_row_bytes;
+        h.strip = head_strip;
+        h.strip_rows = head_strip_rows;
+        return h;
+    }
     // ---- la residual conectora (hyper-connections), sólo cuando g.hc > 0 y el archivo las trae
     float* R = nullptr;          ///< (hc, n_embd) la pila residual: stream c empieza en c*n_embd
     float* out_hc_norm = nullptr;   ///< [hc_dim] el gamma del mixer final, F32 como (1 + w)
