@@ -97,6 +97,11 @@ struct PleConsts {
     uint64_t mult[NGRAM_SIZE];
     uint64_t vocab[PLE_N_HEADS];
     uint64_t offset[PLE_N_HEADS];
+    /// `ple.eos_token_id`.  The window is cut AT this token, so it is per-model metadata and not a constant.
+    int32_t eos = PLE_EOS_TOKEN_ID;
+    /// `ple.image_token_id`, the position a DRAFT slot with no token stands for.  Zero when the file has
+    /// none, and then the EOS cuts instead - which is what the artifact itself does.
+    int32_t image_tok = 0;
 };
 PleConsts ple_artifact_consts();
 

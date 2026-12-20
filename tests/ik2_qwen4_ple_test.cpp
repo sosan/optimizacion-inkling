@@ -12,6 +12,8 @@
 namespace {
 
 constexpr float kEps = 1e-6f;
+/// The artifact's own window: eight heads per n-gram width, sixteen columns in all.
+constexpr int kHeadsPerNgram = 8;
 
 }  // namespace
 
@@ -311,6 +313,78 @@ int main() {
         CHECK(h2[0] == 2.0f);
         CHECK(h2[nhist - 1] == 99.0f);
         CHECK(h2[static_cast<size_t>(1) * nhist + nhist - 1] == 99.0f);
+    }
+
+    // ---- the rows come from the FILE's table, not the artifact's pinned one.  These are the real
+    // `qwen4exp.ple.head_vocab_sizes` / `head_offsets` of the GSQ-RCO files, and they are a DIFFERENT table
+    // from `ple_artifact_consts()`: the artifact starts at 20000003 with offsets 0, 20000003, 40000026, while
+    // the files start at 10000019 with offsets 0, 10000019, 20000098.  A hash that read the pinned table
+    // would address rows that do not exist in the table the file points at.
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        const uint64_t file_vocab[16] = {10000019, 10000079, 10000103, 10000121, 10000139, 10000141,
+                                         10000169, 10000189, 10000223, 10000229, 10000247, 10000253,
+                                         10000261, 10000271, 10000303, 10000339};
+        const uint64_t file_offset[16] = {0, 10000019, 20000098, 30000201, 40000322, 50000461,
+                                          60000602, 70000771, 80000960, 90001183, 100001412,
+                                          110001659, 120001912, 130002173, 140002444, 150002747};
+        for (int i = 0; i < 16; ++i) {
+            c.vocab[i] = file_vocab[i];
+            c.offset[i] = file_offset[i];
+        }
+        c.eos = 248044;
+        const int32_t tokens[3] = {1000, 2000, 3000};
+        // OLDEST FIRST, so token 3000's newest predecessor is prev[1] = 2000.
+        const int32_t prev[3 * 2] = {-1, -1, 1000, 2000, -1, 3000};
+        uint32_t out[3 * kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev, 3, c, out);
+
+        // Every one of the sixteen heads, on all three tokens: the row is inside ITS OWN head's range.
+        for (int i = 0; i < 3; ++i)
+            for (int h = 0; h < kPleNHeads; ++h) {
+                CHECK(out[i * kPleNHeads + h] >= file_offset[h]);
+                CHECK(out[i * kPleNHeads + h] < file_offset[h] + file_vocab[h]);
+                // and it is exactly the modulo, recomputed from the window.  `prev` is OLDEST FIRST, so the
+                // newest predecessor is prev[2i] and the older one prev[2i+1], and the window is filled
+                // position by position with the EOS cut.
+                int64_t ctx[3];
+                ctx[0] = tokens[i];
+                for (int s = 1; s < 3; ++s) {
+                    const int32_t p = prev[i * 2 + (2 - s)];  // s=1 newest, s=2 older
+                    ctx[s] = p < 0 ? (int64_t) c.eos : (int64_t) p;
+                }
+                // Every prefix width contributes a head group, so each head is checked at its own width.
+                const int base = h / kHeadsPerNgram;
+                const uint64_t m = ref::ngram_mixed(ctx, c.mult, base + 2);
+                CHECK(out[i * kPleNHeads + h] == static_cast<uint32_t>(file_offset[h] + m % file_vocab[h]));
+            }
+
+        // The artifact's pinned table is a DIFFERENT function, so this is not a tautology: at least one head
+        // would land outside its range under the pinned offsets.
+        strata::kernels::PleConsts a = ref::ple_artifact_consts();
+        const int64_t ctx[2] = {1000, (int64_t) c.eos};
+        const uint64_t m = ref::ngram_mixed(ctx, a.mult, 2);
+        CHECK(a.offset[1] + m % a.vocab[1] >= file_offset[1] + file_vocab[1]);
+    }
+
+    // ---- the cut token is the FILE's.  A file whose `ple.eos_token_id` differs cuts at its own token, so
+    // the window behind it is empty rather than the artifact's.
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        c.eos = 77;
+        const int32_t tokens[1] = {500};
+        // 77 sits at the newest predecessor: the trigram window's predecessor is EOS, and the bigram's is
+        // the token itself.
+        const int32_t prev[2] = {123, 77};
+        uint32_t out[kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev, 1, c, out);
+        // With the artifact's EOS (248044) the 123 would NOT have cut, so the two answers differ.
+        strata::kernels::PleConsts a = ref::ple_artifact_consts();
+        uint32_t out2[kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev, 1, a, out2);
+        bool differs = false;
+        for (int h = 0; h < kPleNHeads; ++h) differs = differs || out[h] != out2[h];
+        CHECK(differs);
     }
 
     std::printf("ik2_qwen4_ple_test: all OK\n");

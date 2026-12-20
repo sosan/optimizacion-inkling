@@ -82,7 +82,8 @@ struct Geometry {
     int64_t ple_heads_per_ngram = 8; ///< ple.heads_per_ngram: the heads per n-gram prefix
     int64_t ple_conv_kernel = 4;     ///< ple.conv_kernel: the conv's taps
     int64_t ple_layer = 1;           ///< ple.layers[0]: the layer that carries the PLE
-    int64_t ple_eos_token_id = 248044;  ///< ple.eos_token_id: the token that cuts the n-gram window
+    int64_t ple_eos_token_id = 248044;     ///< ple.eos_token_id: the token that cuts the n-gram window
+    int64_t ple_image_token_id = 0;        ///< ple.image_token_id: what a token-less draft slot stands for
     /// ple.layer_multipliers: the XOR constants of the hash, one per n-gram position.
     uint64_t ple_mult[4] = {0, 0, 0, 0};
     /// ple.head_offsets / ple.head_vocab_sizes: where each head's rows live in the table.

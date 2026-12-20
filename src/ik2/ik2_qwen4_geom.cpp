@@ -101,6 +101,9 @@ bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
             g.ple_layer = (int64_t) v->items[0].u;
     }
     if (!read_int(src, (p + "ple.eos_token_id").c_str(), g.ple_eos_token_id, false, err)) return false;
+    // Optional: a file without it means a token-less slot cuts at the EOS, which is the artifact's own
+    // behaviour, so a missing key is not an error.
+    if (!read_int(src, (p + "ple.image_token_id").c_str(), g.ple_image_token_id, false, err)) return false;
 
     // ---- the MTP tail: a block in the file, not a trunk layer.
     {

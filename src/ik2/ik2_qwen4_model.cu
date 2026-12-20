@@ -1309,6 +1309,10 @@ static void ple_step(Qwen4Model& m, int token, void* stream) {
     // que el motor trae, y es un error que hay que decir, no un desbordamiento.
     for (int i = 0; i < 3 && i < g.ple_ngram_size; ++i) c.mult[i] = g.ple_mult[i];
     for (int i = 0; i < 16; ++i) {
+        // The cut token and the draft's stand-in are the FILE's, and they are part of the hash: reading the
+        // artifact's constants instead would cut at a token this file does not use.
+        c.eos = (int32_t) g.ple_eos_token_id;
+        c.image_tok = (int32_t) g.ple_image_token_id;
         c.vocab[i] = g.ple_head_vocab[i];
         c.offset[i] = g.ple_head_offset[i];
     }
@@ -1436,6 +1440,10 @@ static void ple_step_batch(Qwen4Model& m, const int* tokens, int B, void* stream
     strata::kernels::PleConsts c{};
     for (int i = 0; i < 3 && i < g.ple_ngram_size; ++i) c.mult[i] = g.ple_mult[i];
     for (int i = 0; i < 16; ++i) {
+        // The cut token and the draft's stand-in are the FILE's, and they are part of the hash: reading the
+        // artifact's constants instead would cut at a token this file does not use.
+        c.eos = (int32_t) g.ple_eos_token_id;
+        c.image_tok = (int32_t) g.ple_image_token_id;
         c.vocab[i] = g.ple_head_vocab[i];
         c.offset[i] = g.ple_head_offset[i];
     }

@@ -60,23 +60,35 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
     const int n_prev = NGRAM_SIZE - 1;
     for (int i = 0; i < n_tokens; ++i) {
         int64_t ctx[NGRAM_SIZE];
-        ctx[0] = tokens[i];
+        // A slot with no token stands for the image token when the file names one, and the EOS when it does
+        // not.  The greedy path never passes a negative token, but a draft's unverified slots can.
+        ctx[0] = tokens[i] >= 0 ? tokens[i] : (c.image_tok != 0 ? (int64_t) c.image_tok : (int64_t) c.eos);
         bool cut = false;
         for (int s = 1; s < NGRAM_SIZE; ++s) {
             // `prev` is OLDEST FIRST, so predecessor `s` positions back is entry (n_prev - s): s=1 reads the
             // NEWEST.
             const int32_t t = cut ? TOKEN_NULL : prev[i * n_prev + (n_prev - s)];
             // The cut is evaluated BEFORE the value is stored, so the position whose predecessor was EOS is
-            // itself EOS.
-            cut = cut || t < 0 || t == PLE_EOS_TOKEN_ID;
-            ctx[s] = cut ? PLE_EOS_TOKEN_ID : t;
+            // itself EOS.  The EOS is the file's (`ple.eos_token_id`), which happens to equal the artifact's.
+            cut = cut || t < 0 || t == c.eos;
+            ctx[s] = cut ? c.eos : t;
         }
+        // The heads are (n-2)*HEADS_PER_NGRAM.., so the last window's last head is the column
+        // (NGRAM_SIZE-2)*HEADS_PER_NGRAM + HEADS_PER_NGRAM - 1 = PLE_N_HEADS - 1.  The bound is still
+        // written because a file whose `heads_per_ngram` disagrees with the window would otherwise walk
+        // off the end of `out`, and the artifact's own guard is exactly this.
         for (int n = 2; n <= NGRAM_SIZE; ++n) {
             const uint64_t mixed = ngram_mixed(ctx, c.mult, n);
             const int base = (n - 2) * HEADS_PER_NGRAM;
             for (int g = 0; g < HEADS_PER_NGRAM; ++g) {
                 const int h = base + g;
-                out[i * PLE_N_HEADS + h] = static_cast<uint32_t>(mixed % c.vocab[h] + c.offset[h]);
+                if (h >= PLE_N_HEADS) break;
+                // c.vocab and c.offset are the FILE's, not the artifact's: the GSQ-RCO files declare
+                // head_vocab_sizes starting at 10000019 and head_offsets at 0, 10000019, 20000098, which is
+                // a different table from the one pinned below, and reading the pinned one would address rows
+                // that do not exist in the table the file points at.
+                out[static_cast<size_t>(i) * PLE_N_HEADS + h] =
+                    static_cast<uint32_t>(mixed % c.vocab[h] + c.offset[h]);
             }
         }
     }
