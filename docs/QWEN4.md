@@ -562,7 +562,8 @@ El device está completo (`src/ik2/ik2_qwen4_ple_device.cu`, copia de `engine/sr
 `ple_block`, `ple_block_projected`, `ple_history_advance`, la dequant de IQ4_NL y el hash canónico en
 `src/ik2/ik2_qwen4_ngram.cpp` (`ngram_rows` / `ngram_mixed` / `iq4nl_dequant_row`: la ventana es
 `[token, predicción más reciente, predicción anterior]`, `prev` va del más viejo al más nuevo, el corte
-guarda EOS 248044, y las ventanas son PREFIJOS - bigram heads 0..7, trigram 8..15). La conv es dilación 3,
+guarda el `ple.eos_token_id` del fichero (248044 en los de GSQ-RCO), y las ventanas son PREFIJOS - bigram
+heads 0..7, trigram 8..15). La conv es dilación 3,
 layout `hist[row + NG_HIST*canal]`, y ya aplica SiLU. Test: `tests/ik2_qwen4_ple_test.cpp`.
 
 **La geometría ya es de ejecución.** Antes las constantes del artifact (`NG_N_EMBD = 2560`,
@@ -593,8 +594,18 @@ La tabla n-gram es un fichero aparte (no va dentro del shard del modelo): `ngram
   páginas que se leen) y recoge las dieciséis filas de un token: 136 B cada una (Q8_0, 128 de ancho).
   Una fila pasada el final lee ceros, como en llama.cpp (una clave ausente deja el campo a cero).
 - **La geometría** lee del fichero lo que el hash necesita: `ple.layer_multipliers` (3 u64),
-  `ple.head_offsets` y `ple.head_vocab_sizes` (16 cada uno), `ple.layers` (la capa que lleva el bloque) y
-  `ple.eos_token_id`. Antes eran constantes del artifact.
+  `ple.head_offsets` y `ple.head_vocab_sizes` (16 cada uno), `ple.layers` (la capa que lleva el bloque),
+  `ple.eos_token_id` y `ple.image_token_id` (opcional). Antes eran constantes del artifact.
+
+> **El hash lee la tabla del FICHERO, y eso es load-bearing.** `ngram_rows` indexaba `vocab`/`offset` con
+> las tablas fijadas en `ple_artifact_consts()` e ignoraba las que el llamador pasaba. Los dos juegos son
+> DISTINTOS: el artifact empieza en `20000003` con offsets `0, 20000003, 40000026`; los ficheros GSQ-RCO
+> declaran `head_vocab_sizes = [10000019, 10000079, 10000103, ...]` y
+> `head_offsets = [0, 10000019, 20000098, 30000201, ...]`. Con la tabla del artifact el hash apuntaba a
+> filas que no existen en la tabla a la que el fichero senala, y no fallaba en nada hasta una GPU, porque
+> los tests usan las dos tablas del artifact y por los dos lados la equivocada se cancela. El test ahora
+> usa los 16 valores reales de los dos arrays y comprueba las 16 cabezas; con la version anterior falla.
+
 - **El bind** comprueba los seis tensores del bloque (`ple_key`, `ple_value`, las tres normas y
   `ple_conv1d`) con sus formas. `ple_conv1d` está en **BF16** en los ficheros de GSQ-RCO y en F16 en el
   pack del engine: el nuevo modo de lectura (`Read::kMatHalf`) los copia tal cual y el consumidor pregunta
