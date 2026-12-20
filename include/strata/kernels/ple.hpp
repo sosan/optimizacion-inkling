@@ -61,6 +61,9 @@ struct PleWeights {
     const float* norm_query = nullptr;     // hc_dim
     const float* norm_conv = nullptr;      // hc_dim
     const uint16_t* conv1d_f16 = nullptr;  // PLE_CONV_KERNEL * hc_dim, flat index k + 4*c
+    /// The GSQ-RCO files keep `ple_conv1d` in BF16, not F16: the same bits, read as BF16.  The engine's pack
+    /// has F16, so the reader tells the block which one it is holding.
+    bool conv1d_is_bf16 = false;
 
     /// Optional unchanged GGUF Q2_0 [2560,10240] key projection. Nonnull data
     /// requires type 42 and caller-owned native_q8_1_bytes(2560) device scratch,

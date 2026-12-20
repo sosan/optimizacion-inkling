@@ -26,6 +26,27 @@ bool read_int(const MetaSource& src, const char* key, int64_t& out, bool require
     out = (int64_t) v->u;
     return true;
 }
+
+/// An array of unsigned integers: `out` gets its first `n` elements.  Absent and not required keeps `out`.
+bool read_u64_array(const MetaSource& src, const char* key, uint64_t* out, int n, bool required,
+                    std::string& err) {
+    const strata::MetaValue* v = src.get(key);
+    if (!v) {
+        if (required) err = std::string("missing ") + key;
+        return !required;
+    }
+    if (v->type != strata::MetaType::ARRAY) {
+        err = std::string(key) + " is not an array";
+        return false;
+    }
+    if ((int) v->items.size() < n) {
+        err = std::string(key) + " has " + std::to_string(v->items.size()) + " elements, " +
+              std::to_string(n) + " are needed";
+        return false;
+    }
+    for (int i = 0; i < n; ++i) out[i] = v->items[i].u;
+    return true;
+}
 }  // namespace
 
 bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
@@ -68,6 +89,18 @@ bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
     };
     for (const Key& k : keys)
         if (!read_int(src, (p + k.key).c_str(), *k.out, false, err)) return false;
+
+    // ---- the PLE's hash constants: the XOR multipliers, where each head's rows live, and which layer
+    // carries the block.  Absent keys keep the defaults (the block then contributes nothing).
+    if (!read_u64_array(src, (p + "ple.layer_multipliers").c_str(), g.ple_mult, 4, false, err)) return false;
+    if (!read_u64_array(src, (p + "ple.head_offsets").c_str(), g.ple_head_offset, 16, false, err)) return false;
+    if (!read_u64_array(src, (p + "ple.head_vocab_sizes").c_str(), g.ple_head_vocab, 16, false, err)) return false;
+    {
+        const strata::MetaValue* v = src.get((p + "ple.layers").c_str());
+        if (v && v->type == strata::MetaType::ARRAY && !v->items.empty())
+            g.ple_layer = (int64_t) v->items[0].u;
+    }
+    if (!read_int(src, (p + "ple.eos_token_id").c_str(), g.ple_eos_token_id, false, err)) return false;
 
     // ---- the MTP tail: a block in the file, not a trunk layer.
     {

@@ -48,7 +48,7 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_batch.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_model.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_mtp.cu"
-  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ple_device.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/ple.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_prefill.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_sample.cu"
   # el drafter DFlash2: el lector del pack DF2P y el core (la ronda que propone).
@@ -57,7 +57,8 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_cvec.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_geom.cpp"
-  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_bind.cpp"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_bind.cpp
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ple_table.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_ngram.cpp"
 )
 

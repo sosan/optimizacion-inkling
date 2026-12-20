@@ -95,6 +95,72 @@ std::string shape_text(int64_t a, int64_t b) { return "[" + std::to_string(a) + 
 
 std::vector<Want> layer_wants_for(const Geometry& g, bool qsa) { return wants_for(qsa, g); }
 
+std::vector<Want> ple_wants_for(const Geometry& g) {
+    // The shapes are in GGUF ORDER, and the file's shape is [n_in, n_out] (dim 0 varies fastest):
+    //   ple_key    [n_embd, hc_dim]   the key's projection of the gathered rows
+    //   ple_value  [n_embd, n_embd]   the value's projection of the gathered rows
+    //   ple_conv1d [kern, hc_dim]     the conv's kernel, GGML-NATIVE (kW[k + kern*c])
+    // The three norms are F32 [hc_dim], one gamma per stream.
+    std::vector<Want> w;
+    w.push_back(Want{"ple_key.weight", Read::kMatBF16, g.n_embd, g.hc_dim(), false, false});
+    w.push_back(Want{"ple_value.weight", Read::kMatBF16, g.n_embd, g.n_embd, false, false});
+    w.push_back(Want{"ple_norm_key.weight", Read::kVecF32, 0, g.hc_dim(), false, false});
+    w.push_back(Want{"ple_norm_query.weight", Read::kVecF32, 0, g.hc_dim(), false, false});
+    w.push_back(Want{"ple_norm_conv.weight", Read::kVecF32, 0, g.hc_dim(), false, false});
+    w.push_back(Want{"ple_conv1d.weight", Read::kMatHalf, g.ple_conv_kernel, g.hc_dim(), false, false});
+    return w;
+}
+
+bool check_ple(const TensorSource& src, const Geometry& g, std::string& err) {
+    for (const Want& w : ple_wants_for(g)) {
+        const std::string name = tensor_name(g.ple_layer, w.suffix);
+        const TensorView* t = src.find(name);
+        if (!t) {
+            err = "the PLE: missing " + name;
+            return false;
+        }
+        if (w.read == Read::kVecF32) {
+            if (t->shape.size() != 1 || (int64_t) t->shape[0] != w.n_out) {
+                err = name + " has shape " + shape_text(t->shape) + ", the kernels require [" +
+                      std::to_string(w.n_out) + "]";
+                return false;
+            }
+        } else {
+            if (t->shape.size() != 2 || (int64_t) t->shape[0] != w.n_in ||
+                (int64_t) t->shape[1] != w.n_out) {
+                err = name + " has shape " + shape_text(t->shape) + ", the kernels require " +
+                      shape_text(w.n_in, w.n_out);
+                return false;
+            }
+        }
+        switch (w.read) {
+        case Read::kMatBF16:
+            if (t->type != kTypeBF16 && !is_block_quantized(t->type)) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
+                return false;
+            }
+            break;
+        case Read::kMatHalf:
+            // F16 or BF16 bits, verbatim: the conv's kernel is read as half bits and the CONSUMER asks
+            // which half it is.
+            if (t->type != 1 && t->type != kTypeBF16 && !is_block_quantized(t->type)) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F16 or BF16";
+                return false;
+            }
+            break;
+        case Read::kVecF32:
+            if (t->type != kTypeF32) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F32";
+                return false;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return true;
+}
+
 std::string tensor_name(int64_t layer, const char* suffix) {
     return "blk." + std::to_string(layer) + "." + suffix;
 }
@@ -176,6 +242,14 @@ bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std:
         case Read::kVecBF16:
             if (t->type != kTypeBF16) {
                 err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
+                return false;
+            }
+            break;
+        case Read::kMatHalf:
+            // F16 o BF16 bits, tal cual: el consumidor pregunta cual.  (El PLE es el unico que lo usa, y
+            // el suyo lo comprueba en check_ple.)
+            if (t->type != 1 && t->type != kTypeBF16 && !is_block_quantized(t->type)) {
+                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F16 or BF16";
                 return false;
             }
             break;

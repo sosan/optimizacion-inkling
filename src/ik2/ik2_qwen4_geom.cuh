@@ -81,6 +81,17 @@ struct Geometry {
     int64_t ple_ngram_size = 3;      ///< ple.ngram_size: the hash's window
     int64_t ple_heads_per_ngram = 8; ///< ple.heads_per_ngram: the heads per n-gram prefix
     int64_t ple_conv_kernel = 4;     ///< ple.conv_kernel: the conv's taps
+    int64_t ple_layer = 1;           ///< ple.layers[0]: the layer that carries the PLE
+    int64_t ple_eos_token_id = 248044;  ///< ple.eos_token_id: the token that cuts the n-gram window
+    /// ple.layer_multipliers: the XOR constants of the hash, one per n-gram position.
+    uint64_t ple_mult[4] = {0, 0, 0, 0};
+    /// ple.head_offsets / ple.head_vocab_sizes: where each head's rows live in the table.
+    uint64_t ple_head_offset[16] = {0};
+    uint64_t ple_head_vocab[16] = {0};
+    /// The number of heads the hash gathers: (ngram_size - 1) * heads_per_ngram.
+    int64_t ple_n_heads() const { return (ple_ngram_size - 1) * ple_heads_per_ngram; }
+    /// The conv's history rows: (kern - 1) * dilation, and the dilation is the n-gram size.
+    int64_t ple_n_hist() const { return (ple_conv_kernel - 1) * ple_ngram_size; }
 
     // the MoE, on every layer
     int64_t n_expert = 512;         ///< expert_count

@@ -57,6 +57,10 @@ enum class Read {
     kMatF32,    ///< a 2-D weight copied verbatim as F32 (ssm_conv1d)
     kVecF32,    ///< a 1-D F32 tensor
     kVecBF16,   ///< a 1-D BF16 tensor (the shared expert's scalar gate)
+    /// A 2-D weight kept as half bits, verbatim: F16 or BF16, and the CONSUMER ASKS WHICH.  The PLE's conv
+    /// kernel is the one that needs it (the GSQ-RCO files have it in BF16, the engine's pack in F16), and
+    /// converting between the two would be a rounding the reference does not do.
+    kMatHalf,
 };
 
 /// One tensor a layer needs.
@@ -71,6 +75,14 @@ struct Want {
 
 /// Every tensor a layer of the given kind needs, in a stable order.
 std::vector<Want> layer_wants_for(const Geometry& g, bool qsa);
+
+/// The PLE block's own tensors.  They live in the layer `ple.layers` names (the artifact says 1) but they are
+/// NOT part of that layer's GDN or QSA set: the block is an EXTRA read of the residual, not one of its two
+/// halves.
+std::vector<Want> ple_wants_for(const Geometry& g);
+
+/// Checks the PLE's tensors: every one present, with the right shape and a type its reader can accept.
+bool check_ple(const TensorSource& src, const Geometry& g, std::string& err);
 
 /// The full name of a layer's tensor: "blk." + layer + "." + suffix.
 std::string tensor_name(int64_t layer, const char* suffix);

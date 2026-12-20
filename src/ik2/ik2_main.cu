@@ -6146,7 +6146,7 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
                            const std::string& df2_pack, const std::string& cvec_path, int cvec_mode, int cvec_first,
                            int cvec_last, int batch_tokens, double temp, double top_p, int top_k,
-                           unsigned long long seed) {
+                           unsigned long long seed, const std::string& ple_gguf) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6165,6 +6165,14 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                 (int) g.n_vocab, S.files.size());
 
     const int64_t cap = opt.max_cells;
+
+    // ---- el bloque PLE: la tabla n-gram.  Sin ella el bloque no hace nada (y el modelo corre igual), pero
+    // CON ella la lectura de la capa 1 mezcla las filas n-gram en la pila residual.
+    if (!ple_gguf.empty()) {
+        if (!ik2::qwen4::qwen4_ple_open(M, ple_gguf, err)) die("PLE: " + err);
+        std::printf("maya-ik2: PLE: tabla %s (%llu filas de %d), capa %d\n", ple_gguf.c_str(),
+                    (unsigned long long) M.ple.table.rows(), M.ple.table.head_dim(), (int) g.ple_layer);
+    }
 
     // ---- el vector de control (seam 5.6): el GGUF de direcciones, proyectadas fuera de la pila
     // residual.  Sin el, el modelo corre igual: `covers` es falso y la pila no se toca.
@@ -6470,6 +6478,7 @@ int main(int argc, char** argv) {
     std::string model, toks, dump, draft_path, df2_pack;
     // el vector de control (el seam 5.6): el GGUF, el modo y el rango de capas
     std::string cvec_path;
+    std::string ple_gguf;   // la tabla n-gram del PLE (--ple-gguf)
     int cvec_mode = 0;   // 0 = project (el del paquete de projection de llama.cpp), 1 = add
     int cvec_first = 0, cvec_last = 0;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
@@ -6527,6 +6536,7 @@ int main(int argc, char** argv) {
         else if (a == "--seed") q4_seed = std::strtoull(next().c_str(), nullptr, 10);
         else if (a == "--dflash2") df2_pack = next();   // el pack DF2P del drafter DFlash2
         else if (a == "--cvec") cvec_path = next();     // el GGUF del vector de control
+        else if (a == "--ple-gguf") ple_gguf = next();  // la tabla n-gram del PLE (un GGUF con un tensor)
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
         else if (a == "--cvec-layers") {                 // el rango de capas que sigue
             cvec_first = std::atoi(next().c_str());
@@ -6634,7 +6644,7 @@ int main(int argc, char** argv) {
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
         ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,
-                      q4_temp, q4_top_p, q4_top_k, q4_seed);
+                      q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf);
         return 0;
     }
     const std::string a = "inkling2.";

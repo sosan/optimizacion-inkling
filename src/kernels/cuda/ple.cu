@@ -1,9 +1,12 @@
-// src/kernels/cuda/ple.cu - P2.S4: the PLE block's GPU half.
+// src/kernels/cuda/ple.cu - the PLE block's device half.
+//
+// Ported from the engine's engine/src/kernels/cuda/ple.cu, but PARAMETERIZED: the engine's version is
+// written against the artifact's constants (n_embd 2560, hc_dim 10240, a 160-wide gathered row) and this one
+// takes the geometry the model file declares (the GSQ-RCO files say 2048 and 128).
 //
 // See include/strata/kernels/ple.hpp for the structure and for the `normalized`-is-the-conv-input finding.
 //
-// The legacy arithmetic below follows the captured CPU ggml graph
-// (`bench/micro/ple_in.bin` / `ple_out.bin`, produced by `ple_layer_xcheck.cpp`):
+// The arithmetic follows the captured CPU ggml graph:
 //
 //   * `rms_norm` accumulates `(double)(x*x)` with the PRODUCT rounded in f32 first - that is literally what
 //     `ggml_compute_forward_rms_norm_f32` does (`sum += (ggml_float)(x[i00]*x[i00])` with `ggml_float` =
@@ -11,23 +14,24 @@
 //   * `silu` is `x / (1 + expf(-x))` in f32, which is `ggml_silu_f32`.
 //   * the gate's `sqrt` and `sigmoid` are f32.
 //
-// The opt-in native BF16 path replaces only ple_value with the pinned CUDA single-token BF16/F32 MMVF.
-// A separate opt-in native postops path follows the pinned CUDA arithmetic after both projections.
+// The engine's opt-in native paths (the pinned CUDA Q8_1 MMVQ for the key projection, and the fused post-ops)
+// are NOT here: they are tied to kernels this port does not have.  The canonical paths below are the ones the
+// engine's own parity test compares against ggml.
 #include "strata/kernels/ple.hpp"
+
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
-#include "strata/kernels/native_mmvq.hpp"
-#include "strata/kernels/native_ple_postops.hpp"
 
-#include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 
@@ -35,31 +39,20 @@ namespace strata::kernels {
 namespace {
 
 constexpr int THREADS = 256;
-bool native_bf16 = false;
-bool native_postops = false;
 
 bool overlap(const void* a, size_t a_bytes, const void* b, size_t b_bytes) {
-    if (a == nullptr || b == nullptr || a_bytes == 0 || b_bytes == 0) return false;
+    if (a == nullptr || a_bytes == 0 || b == nullptr || b_bytes == 0) return false;
     const uintptr_t aa = reinterpret_cast<uintptr_t>(a), bb = reinterpret_cast<uintptr_t>(b);
-    return aa < bb ? bb - aa < a_bytes : aa - bb < b_bytes;
+    return aa < bb ? bb - aa < a_bytes : aa - bb < a_bytes;
 }
 
 __global__ void history_advance_kernel(float* __restrict__ history, const float* __restrict__ normalized,
-                                       int nhist, int hc_dim) {
+                                       int hc_dim, int n_hist) {
     const int channel = blockIdx.x * blockDim.x + threadIdx.x;
     if (channel >= hc_dim) return;
-    float* column = history + (size_t) channel * nhist;
-    for (int row = 0; row + 1 < nhist; ++row) column[row] = column[row + 1];
-    column[nhist - 1] = normalized[channel];
-}
-
-__device__ __forceinline__ uint16_t bf16_bits(float f) {
-    uint32_t i;
-    memcpy(&i, &f, 4);
-    // a NaN stays a quiet NaN, as in bf16_bits.hpp: the rounding add would carry it into -0 or inf
-    if ((i & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((i >> 16) | 64u);
-    i = (i + ((i >> 16) & 1u) + 0x7FFFu) & 0xFFFF0000u;
-    return (uint16_t) (i >> 16);
+    float* column = history + (size_t) channel * n_hist;
+    for (int row = 0; row + 1 < n_hist; ++row) column[row] = column[row + 1];
+    column[n_hist - 1] = normalized[channel];
 }
 
 __device__ __forceinline__ float bf16_float(uint16_t h) {
@@ -73,8 +66,7 @@ __device__ __forceinline__ float silu_f(float x) { return x / (1.0f + expf(-x));
 
 /// Block-wide sum in double, broadcast to all threads.  The leading `__syncthreads` matters: the result is
 /// read out of `scratch[0]` and a later call reuses the array, so without a barrier a fast thread can
-/// overwrite it before a slow one has read it - invisible in most runs and a slightly different norm when it
-/// fires.
+/// overwrite it before a slow one has read it.
 __device__ double block_sum(double v, double* scratch) {
     __syncthreads();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
@@ -145,12 +137,10 @@ __global__ void bcast_kernel(const float* __restrict__ value, const float* __res
 /// four taps read rows 0, 3, 6 and 9 - and row 9 is the NEW row, which is the only one beyond the history.
 /// That is why no `terms` buffer is built: three taps come from the caller's history and one from `norm`.
 ///
-/// `kW` IS GGML-NATIVE: `kW[k + kern*c]`.  The manifest's shape is [4, 10240] with ne0 = 4 fast, and
-/// `ref/ngram.py`'s (4, 10240) numpy `kernel[k][c]` is the TRANSPOSE of that.  The source's own view
-/// (`ggml_view_2d(model.layers[il].ple_conv1d, 1, hc_dim, nb[1], k*nb[0])`) settles which one is meant.
+/// `kW` IS GGML-NATIVE: `kW[k + kern*c]`.  The manifest's shape is [kern, hc_dim] with ne0 = kern fast.
 __global__ void conv_kernel(const float* __restrict__ hist, const float* __restrict__ norm,
                             const uint16_t* __restrict__ kW, float* __restrict__ out, int hc_dim, int kern,
-                            int dil, int nhist) {
+                            int dil, int nhist, bool bf16) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= hc_dim) return;
     float acc = 0.0f;
@@ -158,10 +148,10 @@ __global__ void conv_kernel(const float* __restrict__ hist, const float* __restr
         const int row = nhist - (kern - 1 - k) * dil;      // tap 0 reads the FURTHEST back
         // ROW-FASTEST: `hist[row + nhist*c]`.  The conv state is `ggml_reshape_3d(state, d_conv-1,
         // conv_channels, n_seqs)`, so ne0 = hist varies fastest and the flat index is row + hist*channel.
-        // Channel-slowest (`row*hc_dim + c`) is the natural thing to write and would read a transposed state -
-        // `ple_layer_xcheck.cpp` L79-83 records getting this wrong once already.
         const float v = (row == nhist) ? norm[c] : hist[(size_t) row + (size_t) nhist * c];
-        acc += f32_from_f16(kW[k + kern * c]) * v;
+        const uint16_t raw = kW[k + kern * c];
+        const float w = bf16 ? bf16_float(raw) : f32_from_f16(raw);
+        acc += w * v;
     }
     out[c] = silu_f(acc);
 }
@@ -174,8 +164,8 @@ __global__ void add3_kernel(const float* __restrict__ hidden, const float* __res
 }
 
 /// `y[o] = sum_i bf16(x[i]) * bf16(w[o*n_in + i])`.  The weight is BF16 and so is the ACTIVATION, which is
-/// the contract for a BF16 tensor (`docs/activation-contract.md`); with both sides bf16 the products are
-/// exact in f32 and only the summation order differs from ggml's.
+/// the contract for a BF16 tensor; with both sides bf16 the products are exact in f32 and only the summation
+/// order differs from ggml's.
 __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t* __restrict__ w,
                                  float* __restrict__ y, int n_in, int n_out) {
     const int o = blockIdx.x * blockDim.x + threadIdx.x;
@@ -188,7 +178,17 @@ __global__ void bf16_gemv_kernel(const uint16_t* __restrict__ x, const uint16_t*
 
 __global__ void to_bf16_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = bf16_bits(x[i]);
+    if (i < n) {
+        uint32_t v;
+        memcpy(&v, &x[i], 4);
+        // a NaN stays a quiet NaN: the rounding add would carry it into -0 or inf
+        if ((v & 0x7FFFFFFFu) > 0x7F800000u) {
+            y[i] = (uint16_t) ((v >> 16) | 64u);
+        } else {
+            v = (v + ((v >> 16) & 1u) + 0x7FFFu) & 0xFFFF0000u;
+            y[i] = (uint16_t) (v >> 16);
+        }
+    }
 }
 
 void ck(cudaError_t e, const char* what) {
@@ -198,23 +198,36 @@ void ck(cudaError_t e, const char* what) {
     }
 }
 
-}  // namespace
+// El dequant de una fila IQ4_NL (la tabla del pack del engine: 90 B por fila de 160 valores).  El GSQ-RCO
+// trae la tabla en Q8_0, asi que esto no lo usa nadie aqui; esta para que la declaracion de ple.hpp
+// (que es el contrato del motor) no quede colgada.
+namespace {
+__constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+// one thread a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: low nibble
+// of qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
+__global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out,
+                                          int head_dim, int64_t row_bytes) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const int64_t r = i / head_dim;
+    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
+    const uint8_t* blk = raw + r * row_bytes + b * 18;
+    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const uint8_t q = blk[2 + (j & 15)];
+    out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
+}
+}   // namespace
 
-void ple_set_native_bf16(bool enabled) { native_bf16 = enabled; }
-bool ple_native_bf16_enabled() { return native_bf16; }
-void ple_set_native_postops(bool enabled) { native_postops = enabled; }
-bool ple_native_postops_enabled() { return native_postops; }
+}   // namespace
 
 void ple_history_advance(float* hist, const float* normalized, void* stream, const PleGeom& g) {
     if (hist == nullptr || normalized == nullptr)
         throw std::invalid_argument("ple_history_advance: null history or normalized input");
-    if (!g.valid()) throw std::invalid_argument("ple_history_advance: invalid geometry");
-    const int hc_dim = g.hc_dim(), nhist = g.hist();
-    if (overlap(hist, (size_t) nhist * hc_dim * sizeof(float),
-                normalized, (size_t) hc_dim * sizeof(float)))
+    const int hc_dim = g.hc_dim(), n_hist = g.hist();
+    if (overlap(hist, (size_t) n_hist * hc_dim * sizeof(float), normalized, (size_t) hc_dim * sizeof(float)))
         throw std::invalid_argument("ple_history_advance: history and normalized input overlap");
     history_advance_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, (cudaStream_t) stream>>>(
-        hist, normalized, nhist, hc_dim);
+        hist, normalized, hc_dim, n_hist);
     ck(cudaGetLastError(), "history advance launch");
 }
 
@@ -224,7 +237,6 @@ bool ple_block_available() {
 }
 
 uint64_t ple_block_scratch_bytes(const PleGeom& g) {
-    if (!g.valid()) throw std::invalid_argument("ple_block_scratch_bytes: invalid geometry");
     // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
     // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
     const size_t f = (size_t) (5 * g.hc_dim() + g.n_embd + g.hc) * sizeof(float);
@@ -233,36 +245,16 @@ uint64_t ple_block_scratch_bytes(const PleGeom& g) {
     return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + e + 256;
 }
 
-void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w,
-               PleOut& out, void* scratch, void* stream, const PleGeom& g) {
-    const bool native_key = w.key_native_data != nullptr && w.key_bf16 == nullptr;
-    if (native_key && (!emb || !hidden || !hist_rows || !out.result || !scratch || !stream ||
-                       !w.key_native_q8_1 ||
-                       (w.key_native_type != 42 && w.key_native_type != 18 && w.key_native_type != 23 &&
-                        w.key_native_type != 8)))
-        throw std::invalid_argument("ple_block: native key requires Q2_0, IQ3_XXS, IQ4_XS or Q8_0 weights, input/output, private scratch and explicit stream");
+void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w, PleOut& out,
+               void* scratch, void* stream, const PleGeom& g) {
+    if (!g.valid()) throw std::invalid_argument("ple_block: the geometry is not valid");
     if (emb == nullptr || hidden == nullptr || hist_rows == nullptr || out.result == nullptr) return;
-    if (!g.valid()) throw std::invalid_argument("ple_block: invalid geometry");
-    const int n_embd = g.n_embd, hc = g.hc, hc_dim = g.hc_dim();
+    const int n_embd = g.n_embd, hc = g.hc, hc_dim = g.hc_dim(), n_hist = g.hist();
     const size_t float_bytes = (size_t) (5 * hc_dim + n_embd + hc) * sizeof(float);
     cudaStream_t st = (cudaStream_t) stream;
 
-    // One allocation for every intermediate.
-    //
-    // THE ENGINE WILL NOT DO THIS.  P2.T10 requires zero token-path allocations, and the fix is the same one
-    // `gr_read` already uses: a caller-owned workspace carved once at startup.  It is done this way here
-    // because this function's job in P2.S4 is to be CORRECT and comparable against the oracle, and matching
-    // `shared_expert.cu`'s existing shape keeps the diff small.  Recorded rather than hidden.
-    //
-    // FIVE SEPARATE hc_dim BUFFERS, deliberately.  `key` and `normalized` are both needed at the end for the
-    // oracle comparison, so aliasing one onto the other - which the first version did - silently returns the
-    // WRONG `key`.  Two buffers of the same size look like an obvious saving and the only thing it saves is
-    // 40 KB.
-    // **THE WORKSPACE IS CARVED FROM THE CALLER'S, NOT ALLOCATED.**  Three `cudaMalloc`s and a
-    // `cudaStreamSynchronize` used to live here, and inside a stream capture both are errors: the engine
-    // reported `ple_block: scratch: operation not permitted when stream is capturing`, and a token-path
-    // allocation is a P2.T10 violation besides.  The comment this replaces already said the right shape was
-    // "a caller-owned workspace carved once at startup"; this is that.
+    // THE WORKSPACE IS CARVED FROM THE CALLER'S, NOT ALLOCATED: a token-path cudaMalloc is an error inside a
+    // stream capture, and the engine reported exactly that.
     const size_t q8_bytes = (size_t) (n_embd / 32) * 34;
     if (scratch == nullptr) {
         std::fprintf(stderr, "ple_block: scratch is null; the caller owns it (see ple_block_scratch_bytes)\n");
@@ -274,31 +266,11 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
         {out.normalized, (size_t) hc_dim, "normalized"}, {out.conv, (size_t) hc_dim, "conv"},
         {out.result, (size_t) hc_dim, "result"}
     };
-    const size_t scratch_bytes = (size_t) ple_block_scratch_bytes(g);
     for (const auto& item : exports) {
-        if (overlap(item.pointer, item.count * sizeof(float), scratch, scratch_bytes))
+        if (overlap(item.pointer, item.count * sizeof(float), scratch, (size_t) ple_block_scratch_bytes(g)))
             throw std::invalid_argument(std::string("ple_block: output ") + item.name + " overlaps scratch");
     }
-    if (native_key) {
-        const size_t native_bytes = native_q8_1_bytes(n_embd);
-        const size_t weight_bytes = native_mmvq_weight_bytes(w.key_native_type, n_embd, hc_dim);
-        if ((reinterpret_cast<uintptr_t>(w.key_native_data) & 3u) ||
-            (reinterpret_cast<uintptr_t>(w.key_native_q8_1) & 3u))
-            throw std::invalid_argument("ple_block: native key buffers require four-byte alignment");
-        const struct Region { const void* pointer; size_t bytes; } regions[] = {
-            {scratch, scratch_bytes}, {emb, (size_t) n_embd * 4},
-            {hidden, (size_t) hc_dim * 4}, {hist_rows, (size_t) g.hist() * hc_dim * 4},
-            {w.key_native_data, weight_bytes}, {w.value_bf16, (size_t) n_embd * n_embd * 2},
-            {w.norm_key, (size_t) hc_dim * 4}, {w.norm_query, (size_t) hc_dim * 4},
-            {w.norm_conv, (size_t) hc_dim * 4}, {w.conv1d_f16, (size_t) g.conv_kernel * hc_dim * 2}
-        };
-        for (const auto& region : regions)
-            if (overlap(w.key_native_q8_1, native_bytes, region.pointer, region.bytes))
-                throw std::invalid_argument("ple_block: native key scratch overlaps workspace, input or weight");
-        for (const auto& item : exports)
-            if (overlap(w.key_native_q8_1, native_bytes, item.pointer, item.count * sizeof(float)))
-                throw std::invalid_argument(std::string("ple_block: native key scratch overlaps output ") + item.name);
-    }
+
     uint8_t* base = (uint8_t*) scratch;
     float* d_scratch = (float*) base;
     uint8_t* d_act = base + ((float_bytes + 15) & ~(size_t) 15);
@@ -311,62 +283,39 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     float* d_value = d_conv + hc_dim;
     float* d_gate = d_value + n_embd;
 
-    // ---- key = grouped_norm(ple_key @ emb). The optional native projection
-    // follows pinned CUDA Q8_1 MMVQ; the default retains its canonical Q8_0 path.
+    // ---- key = grouped_norm(ple_key @ emb).  The GSQ-RCO files keep ple_key in BF16 ([n_embd, hc_dim]).
     if (w.pre_key != nullptr) {
         cudaMemcpyAsync(d_key, w.pre_key, (size_t) hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
     } else if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, stream);
-    } else if (native_key) {
-        native_quantize_q8_1(emb, w.key_native_q8_1, n_embd, 1, stream);
-        native_mmvq(w.key_native_type, w.key_native_data, w.key_native_q8_1,
-                    d_key, n_embd, hc_dim, 1, stream);
     } else {
+        // the S2 path of the pack: the key's codes and scales (the IQ model files' form)
         quantize_q8_0(emb, d_act, n_embd, st);
         s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
     }
-    if (!native_postops) {
-        gnorm_kernel<<<hc, THREADS, 0, st>>>(d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
-        gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
-    }
+    gnorm_kernel<<<hc, THREADS, 0, st>>>(d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
+    gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
 
-    // The value projection's independent option leaves the nonlinear PLE operations unchanged.
+    // ---- value = ple_value @ emb.  BF16 in the GSQ-RCO files.
     if (w.pre_value != nullptr) {
         cudaMemcpyAsync(d_value, w.pre_value, (size_t) n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st);
-    } else if (native_bf16) {
-        bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
     } else {
         to_bf16_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(emb, d_emb16, n_embd);
         bf16_gemv_kernel<<<(n_embd + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_emb16, w.value_bf16, d_value,
                                                                               n_embd, n_embd);
     }
 
-    const float* normalized_key = d_key;
-    if (native_postops) {
-        // The pinned native path is hard-wired to the ARTIFACT's dimensions; any other geometry takes the
-        // canonical path above rather than run the wrong constants over the model's weights.
-        if (!ple_is_artifact(g))
-            throw std::invalid_argument("ple_block: native post-ops are pinned to the artifact geometry");
-        // The key norm has a distinct destination; temporary query storage can
-        // be reused for normalized gated values after the gate consumes it.
-        NativePlePostopsBuffers buffers{d_query,d_norm,d_gate,d_gated,d_norm,d_conv,out.result};
-        native_ple_postops(d_key,hidden,d_value,hist_rows,w,buffers,stream);
-        normalized_key = d_query;
-    } else {
-        gate_kernel<<<hc, THREADS, 0, st>>>(d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
-        bcast_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_value, d_gate, d_gated, n_embd, hc);
-        gnorm_kernel<<<hc, THREADS, 0, st>>>(d_gated, w.norm_conv, d_norm, n_embd, NG_RMS_EPS);
-        conv_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hist_rows, d_norm, w.conv1d_f16, d_conv,
-                                                                         hc_dim, g.conv_kernel, g.dil(),
-                                                                         g.hist());
-        add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result,
-                                                                         hc_dim);
-    }
+    gate_kernel<<<hc, THREADS, 0, st>>>(d_key, d_query, d_gate, n_embd, 1.0f / sqrtf((float) n_embd));
+    bcast_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(d_value, d_gate, d_gated, n_embd, hc);
+    gnorm_kernel<<<hc, THREADS, 0, st>>>(d_gated, w.norm_conv, d_norm, n_embd, NG_RMS_EPS);
+    conv_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hist_rows, d_norm, w.conv1d_f16, d_conv,
+                                                                     hc_dim, g.conv_kernel, g.dil(), n_hist,
+                                                                     w.conv1d_is_bf16);
+    add3_kernel<<<(hc_dim + THREADS - 1) / THREADS, THREADS, 0, st>>>(hidden, d_gated, d_conv, out.result, hc_dim);
 
     // ---- the intermediates the oracle comparison needs.  `key` is the NORMALISED key, because the source's
-    //      `cb(key, ...)` capture is after `gnorm`; `value` is the projection before the gate.  Each stage the
-    //      oracle records is reproduced here so a mismatch can be attributed instead of guessed at.
-    if (out.key) ck(cudaMemcpyAsync(out.key, normalized_key, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "key");
+    //      `cb(key, ...)` capture is after `gnorm`; `value` is the projection before the gate.
+    if (out.key) ck(cudaMemcpyAsync(out.key, d_key, hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st), "key");
     if (out.value)
         ck(cudaMemcpyAsync(out.value, d_value, n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st), "value");
     if (out.gate) ck(cudaMemcpyAsync(out.gate, d_gate, hc * sizeof(float), cudaMemcpyDeviceToDevice, st), "gate");
@@ -379,56 +328,17 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 
     ck(cudaGetLastError(), "launch");
     // **NO `cudaStreamSynchronize` HERE.**  It was there to make the function self-contained for the parity
-    // test, and inside a capture it is an error - a caller that wants the result immediately synchronises
-    // itself, and the engine's caller does not want that at all.
+    // test, and inside a capture it is an error.
 }
-
-void ple_block_projected(const float* projected_key, const float* projected_value, const float* hidden,
-                         const float* hist_rows, const PleWeights& w, PleOut& out, void* scratch, void* stream,
-                        const PleGeom& g) {
-    if (!projected_key || !projected_value || !hidden || !hist_rows || !out.result || !scratch) return;
-    if (!g.valid()) throw std::invalid_argument("ple_block_projected: invalid geometry");
-    // the pinned native path only accepts the artifact's dimensions; anything else is refused here rather
-    // than run the wrong constants over the model's weights.
-    if (!ple_is_artifact(g))
-        throw std::invalid_argument("ple_block_projected: native post-ops are pinned to the artifact geometry");
-    const int n_embd = g.n_embd, hc = g.hc, hc_dim = g.hc_dim();
-    float* d_scratch = (float*) scratch;
-    float* d_key = d_scratch;
-    float* d_query = d_key + hc_dim;
-    float* d_norm = d_query + hc_dim;
-    float* d_gated = d_norm + hc_dim;
-    float* d_conv = d_gated + hc_dim;
-    float* d_value = d_conv + hc_dim;
-    float* d_gate = d_value + n_embd;
-    float* norm_dst = out.normalized ? out.normalized : d_norm;
-    NativePlePostopsBuffers buffers{d_query, norm_dst, d_gate, d_gated, norm_dst, d_conv, out.result};
-    native_ple_postops(projected_key, hidden, projected_value, hist_rows, w, buffers, stream);
-}
-
-namespace {
-__constant__ int8_t kPleIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-// one thread a value: row r, block b (18 bytes: fp16 d, 16 bytes of codes), element j of 32 (j < 16: low nibble of
-// qs[j], else the high nibble of qs[j - 16] - the split halves of iq4nl_dequant_row)
-__global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_t n, float* __restrict__ out,
-                                         int head_dim, uint64_t row_bytes) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int64_t r = i / head_dim;
-    const int e = (int) (i - r * head_dim), b = e >> 5, j = e & 31;
-    const uint8_t* blk = raw + r * row_bytes + b * 18;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
-    const uint8_t q = blk[2 + (j & 15)];
-    out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
-}
-}  // namespace
 
 void ple_iq4nl_dequant(const uint8_t* raw, int64_t rows, float* out, void* stream, const PleGeom& g) {
     if (!g.valid()) throw std::invalid_argument("ple_iq4nl_dequant: invalid geometry");
     const int64_t n = rows * g.head_dim;
     if (n <= 0) return;
-    ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
-        raw, n, out, g.head_dim, g.row_bytes());
+    const int64_t row_bytes = (int64_t) (g.head_dim / 32) * 18;
+    ple_iq4nl_dequant_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>(raw, n, out,
+                                                                                    g.head_dim, row_bytes);
+    ck(cudaGetLastError(), "iq4nl dequant launch");
 }
 
-}  // namespace strata::kernels
+}   // namespace strata::kernels

@@ -37,6 +37,7 @@ typedef struct cublasContext* cublasHandle_t;
 #include "ik2_qwen4_batch.cuh"
 #include "ik2_qwen4_bind.cuh"
 #include "ik2_qwen4_layer.cuh"
+#include "ik2_qwen4_ple_table.hpp"
 #include "ik2_qwen4_state.cuh"
 
 #pragma once
@@ -97,6 +98,35 @@ struct MtpBlockWeights {
     bool valid() const { return eh_proj && enorm && hnorm && hc_head_norm && hc_head_down && hc_head_up; }
 };
 
+/// El bloque PLE: la capa que mezcla las filas de la tabla n-gram en la pila residual.
+///
+/// El bloque es una LECTURA EXTRA de la pila, no una mitad mas de la capa: al principio de la capa que la
+/// metadata declara (`ple.layers`), la pila se actualiza con `hidden + gated + silu(conv)`.  La conv tiene
+/// su propia historia (las filas normalizadas de los tokens anteriores), y el hash tiene su propia ventana
+/// (los dos predecesores del token).
+struct PleState {
+    bool enabled = false;         ///< el fichero trae el bloque Y hay una tabla que leer
+    // los pesos (en el device)
+    const uint16_t* key_bf16 = nullptr;    ///< [n_embd, hc_dim] BF16 bits
+    const uint16_t* value_bf16 = nullptr;  ///< [n_embd, n_embd] BF16 bits
+    const float* norm_key = nullptr;       ///< [hc_dim] F32
+    const float* norm_query = nullptr;     ///< [hc_dim] F32
+    const float* norm_conv = nullptr;      ///< [hc_dim] F32
+    const uint16_t* conv1d = nullptr;      ///< [kern, hc_dim] bits F16 o BF16
+    bool conv1d_is_bf16 = false;           ///< cuales de los dos es
+    // el estado
+    float* history = nullptr;    ///< (n_hist, hc_dim) la historia de la conv, ROW-FASTEST: hist[row + n_hist*c]
+    float* rows = nullptr;       ///< (n_embd) las filas recogidas de la tabla (16 cabezas x head_dim)
+    float* rows_host = nullptr;  ///< (n_embd) su copia de host (la tabla se lee en host)
+    float* normalized = nullptr; ///< (hc_dim) la fila normalizada de este token: la conv la consume
+    void* scratch = nullptr;     ///< el workspace del bloque
+    uint64_t scratch_bytes = 0;
+    // la tabla (en el host: el fichero mapeado, 0 VRAM)
+    PleTable table;
+    // la ventana del hash: los dos predecesores, el mas antiguo primero
+    int32_t prev[2] = {-1, -1};
+};
+
 struct Qwen4Model {
     Geometry g;
     std::vector<Qwen4Layer> layers;
@@ -142,6 +172,9 @@ struct Qwen4Model {
     // ---- el bloque MTP: la cola del fichero (nextn_predict_layers).  Es una CAPA MAS (de atencion
     // completa) con sus propios pesos y su propio estado: la KV y el indexer son suyos, no los del
     // tronco, porque el drafter corre su propia secuencia.
+    // ---- el bloque PLE: la lectura extra de la pila residual (ple.layers).  Vacio si el fichero no lo trae
+    // o si no hay tabla: sin tabla el PLE no puede gathered nada y no hace falta.
+    PleState ple;
     Qwen4Layer mtp;             ///< la capa del bloque MTP
     MtpBlockWeights mtp_w;      ///< sus pesos propios (los nextn.*)
     bool has_mtp = false;       ///< el fichero trae el bloque
@@ -172,6 +205,13 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
 
 /// Releases every allocation the model owns.
 void qwen4_free(Qwen4Model& m);
+
+/// Opens the PLE's n-gram table and turns the block on.  The table is a GGUF with one tensor
+/// (`per_layer_token_embd.weight`), it is mmapped (so it costs 0 VRAM and only the touched pages of RAM),
+/// and WITHOUT IT the block contributes nothing: the model runs exactly as it did before.
+///
+/// False and a message if the file is not a table.
+bool qwen4_ple_open(Qwen4Model& m, const std::string& path, std::string& err);
 
 /// The MTP BLOCK's proposal: the token it predicts for the position AFTER the target's last one.
 ///

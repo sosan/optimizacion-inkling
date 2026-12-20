@@ -37,12 +37,13 @@ set(IK2_ENGINE_SOURCES
   src/ik2/ik2_qwen4_layer.cu
   src/ik2/ik2_qwen4_batch.cu
   src/ik2/ik2_qwen4_mtp.cu
-  src/ik2/ik2_qwen4_ple_device.cu
+  src/kernels/cuda/ple.cu
   src/ik2/ik2_qwen4_prefill.cu
   src/ik2/ik2_qwen4_sample.cu
   src/ik2/ik2_qwen4_model.cu
   src/ik2/ik2_qwen4_geom.cpp
   src/ik2/ik2_qwen4_bind.cpp
+  src/ik2/ik2_qwen4_ple_table.cpp
   src/ik2/ik2_qwen4_ngram.cpp
   src/ik2/ik2_df2_pack.cpp
   src/ik2/ik2_bpe.cpp
@@ -263,6 +264,16 @@ add_executable(ik2_qwen4_layer_test tests/ik2_qwen4_layer_test.cpp)
 target_include_directories(ik2_qwen4_layer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 target_sources(ik2_qwen4_layer_test PRIVATE src/ik2/ik2_qwen4_geom.cpp)
 add_test(NAME ik2_qwen4_layer_test COMMAND ik2_qwen4_layer_test)
+
+# El lector de la tabla n-gram del PLE y la geometria que su hash necesita (los multiplicadores, los
+# offsets por cabeza y los tamanos de vocabulario): host-only C++, no CUDA / no GPU.
+add_executable(ik2_qwen4_ple_table_test
+  tests/ik2_qwen4_ple_table_test.cpp
+  src/ik2/ik2_qwen4_ple_table.cpp
+  src/ik2/ik2_qwen4_geom.cpp)
+target_include_directories(ik2_qwen4_ple_table_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_ple_table_test COMMAND ik2_qwen4_ple_table_test)
 
 add_executable(ik2_qwen4_ple_test
   tests/ik2_qwen4_ple_test.cpp

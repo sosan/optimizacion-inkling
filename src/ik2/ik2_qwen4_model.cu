@@ -10,10 +10,13 @@
 #include <cublas_v2.h>
 
 #include "ik2_kernels.cuh"
+#include "ik2_qwen4_ple.cuh"
 #include "strata/core/layout.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/ngram.hpp"
+#include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
 
 namespace ik2::qwen4 {
@@ -156,6 +159,39 @@ struct Loader {
             const uint8_t* p = upload(t, bytes, err);
             if (!p || cudaMemcpy(out, p, n * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
                 if (out) cudaFree(out);
+                return nullptr;
+            }
+            return out;
+        }
+        if (how == Read::kMatHalf) {
+            // Bits de media, TAL CUAL: F16 o BF16.  El consumidor pregunta cual (el conv del PLE lee los dos
+            // distinto), y convertir entre ellos seria un redondeo que la referencia no hace.
+            if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
+            if (t.type == 1 || t.type == kTypeBF16) {
+                if (cudaMemcpy(out, t.data, n * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                    cudaFree(out);
+                    return nullptr;
+                }
+                return out;
+            }
+            // un tensor CUANTIZADO: se dequantiza en el host y se guardan bits BF16 (como hace kMatBF16)
+            const int bv = k::block_values((int) t.type);
+            if (bv <= 0 || n % (uint64_t) bv) {
+                err = "the tensor's width is not a whole number of blocks (" + std::to_string(n) + " values)";
+                cudaFree(out);
+                return nullptr;
+            }
+            std::vector<float> f32((size_t) n);
+            k::decode_host((int) t.type, t.data, (size_t) n, f32.data());
+            std::vector<uint16_t> bits((size_t) n);
+            for (uint64_t i = 0; i < n; ++i) {
+                uint32_t u;
+                std::memcpy(&u, f32.data() + i, 4);
+                u += 0x7FFFu + ((u >> 16) & 1u);
+                bits[i] = (uint16_t) (u >> 16);
+            }
+            if (cudaMemcpy(out, bits.data(), (size_t) n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(out);
                 return nullptr;
             }
             return out;
@@ -845,6 +881,62 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         m.has_mtp = true;
     }
 
+    // ---- el bloque PLE: la lectura extra de la pila residual (ple.layers)
+    //
+    // El bloque se carga SIEMPRE que el fichero traiga sus tensores, pero solo CONTRIBUYE si hay una tabla:
+    // sin tabla el hash no tiene filas que recoger y el bloque haria ruido sobre ceros.  La tabla la abre
+    // el main (--ple-gguf) y la pasa despues; aqui solo se leen los pesos y se reservan los buffers.
+    {
+        const TensorView* pk = src.find(tensor_name(g.ple_layer, "ple_key.weight"));
+        if (pk) {
+            if (!check_ple(src, g, err)) return false;
+            const TensorView* pv = src.find(tensor_name(g.ple_layer, "ple_value.weight"));
+            const TensorView* nk = src.find(tensor_name(g.ple_layer, "ple_norm_key.weight"));
+            const TensorView* nq = src.find(tensor_name(g.ple_layer, "ple_norm_query.weight"));
+            const TensorView* nc = src.find(tensor_name(g.ple_layer, "ple_norm_conv.weight"));
+            const TensorView* cv = src.find(tensor_name(g.ple_layer, "ple_conv1d.weight"));
+            m.ple.key_bf16 = (const uint16_t*) ld.read(*pk, Read::kMatBF16, g.hc_dim(), g.n_embd, err);
+            m.ple.value_bf16 = (const uint16_t*) ld.read(*pv, Read::kMatBF16, g.n_embd, g.n_embd, err);
+            m.ple.norm_key = (const float*) ld.read(*nk, Read::kVecF32, g.hc_dim(), 1, err);
+            m.ple.norm_query = (const float*) ld.read(*nq, Read::kVecF32, g.hc_dim(), 1, err);
+            m.ple.norm_conv = (const float*) ld.read(*nc, Read::kVecF32, g.hc_dim(), 1, err);
+            m.ple.conv1d = (const uint16_t*) ld.read(*cv, Read::kMatHalf, g.hc_dim(), g.ple_conv_kernel, err);
+            m.ple.conv1d_is_bf16 = (cv->type == kTypeBF16);
+            if (!m.ple.key_bf16 || !m.ple.value_bf16 || !m.ple.norm_key || !m.ple.norm_query ||
+                !m.ple.norm_conv || !m.ple.conv1d) {
+                if (err.empty()) err = "the PLE block: its weights could not be read";
+                return false;
+            }
+            m.owned.push_back((void*) m.ple.key_bf16);
+            m.owned.push_back((void*) m.ple.value_bf16);
+            m.owned.push_back((void*) m.ple.norm_key);
+            m.owned.push_back((void*) m.ple.norm_query);
+            m.owned.push_back((void*) m.ple.norm_conv);
+            m.owned.push_back((void*) m.ple.conv1d);
+            // los buffers del bloque: la historia de la conv, las filas recogidas y el workspace
+            const int64_t n_hist = g.ple_n_hist(), hc_dim = g.hc_dim();
+            m.ple.scratch_bytes = strata::kernels::ple_block_scratch_bytes(ple_geom(g));
+            if (cudaMalloc(&m.ple.history, (uint64_t) n_hist * (uint64_t) hc_dim * 4) != cudaSuccess ||
+                cudaMalloc(&m.ple.rows, (uint64_t) g.n_embd * 4) != cudaSuccess ||
+                cudaMalloc(&m.ple.normalized, (uint64_t) hc_dim * 4) != cudaSuccess ||
+                cudaMalloc(&m.ple.scratch, m.ple.scratch_bytes) != cudaSuccess) {
+                err = "the PLE block's buffers could not be allocated";
+                return false;
+            }
+            m.owned.push_back(m.ple.history);
+            m.owned.push_back(m.ple.rows);
+            m.owned.push_back(m.ple.normalized);
+            m.owned.push_back(m.ple.scratch);
+            cudaMemsetAsync(m.ple.history, 0, (uint64_t) n_hist * (uint64_t) hc_dim * 4, nullptr);
+            // la copia de host de las filas recogidas: la tabla se lee en host (el fichero esta mapeado)
+            m.ple.rows_host = (float*) std::malloc((size_t) g.n_embd * sizeof(float));
+            if (!m.ple.rows_host) {
+                err = "the PLE block's host buffer could not be allocated";
+                return false;
+            }
+        }
+    }
+
     // ---- the recurrent states: one arena for every GDN layer
     {
         const int64_t floats = gdn_state_floats(g);
@@ -987,10 +1079,36 @@ bool qwen4_set_taps(Qwen4Model& m, const std::vector<int>& layers, int64_t cap, 
     return true;
 }
 
+/// Abre la tabla del PLE.  La tabla es un GGUF con un solo tensor, y el fichero queda mapeado: la VRAM no
+/// paga nada y solo se tocan las paginas que se leen (16 filas por token).
+bool qwen4_ple_open(Qwen4Model& m, const std::string& path, std::string& err) {
+    if (!m.ple.key_bf16) {
+        err = "the PLE: the model does not carry the block's weights";
+        return false;
+    }
+    if (!m.ple.table.open(path, err)) return false;
+    // la tabla y la metadata tienen que hablar el mismo idioma: las filas que el hash pide son
+    // [head_vocab_sizes[h]] y el bloque lee [head_dim] valores por fila.
+    if ((int64_t) m.ple.table.head_dim() != m.g.ple_head_dim) {
+        err = "the PLE: the table's rows are " + std::to_string(m.ple.table.head_dim()) + " wide, the model says " +
+              std::to_string(m.g.ple_head_dim);
+        m.ple.table.close();
+        return false;
+    }
+    m.ple.enabled = true;
+    return true;
+}
+
 void qwen4_free(Qwen4Model& m) {
     if (m.blas) {
         cublasDestroy(m.blas);
         m.blas = nullptr;
+    }
+    // el bloque PLE: la tabla (el fichero mapeado) y su copia de host
+    m.ple.table.close();
+    if (m.ple.rows_host) {
+        std::free(m.ple.rows_host);
+        m.ple.rows_host = nullptr;
     }
     // el pool de expertos: su reserva es suya
     m.pool.release();
@@ -1164,6 +1282,65 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
     if (m.has_mtp) reset_qsa(m.mtp);
     // y la posicion del bloque: su secuencia empieza de cero
     m.mtp_pos = 0;
+    // el bloque PLE: su historia de la conv y su ventana de hash son de la SECUENCIA, asi que una
+    // secuencia nueva empieza con la historia a cero y sin predecesores
+    if (m.ple.history)
+        cudaMemsetAsync(m.ple.history, 0, (uint64_t) m.g.ple_n_hist() * (uint64_t) m.g.hc_dim() * 4,
+                        (cudaStream_t) stream);
+    m.ple.prev[0] = -1;
+    m.ple.prev[1] = -1;
+}
+
+/// EL BLOQUE PLE, PARA UN TOKEN.
+///
+/// La cadena es: el hash (en host, porque ggml no tiene int64 ni xor) -> los indices de fila -> la lectura
+/// de la tabla (el fichero mapeado, en host) -> las filas al device -> el bloque -> la historia de la conv.
+///
+/// La ventana del hash son el token y sus dos predecesores, y el corte por EOS lo aplica `ngram_rows` (que
+/// ya esta portado): el predecesor que falta se lee como EOS, y el EOS de en medio corta lo que hay detras.
+static void ple_step(Qwen4Model& m, int token, void* stream) {
+    PleState& p = m.ple;
+    const Geometry& g = m.g;
+    const int n_heads = (int) g.ple_n_heads();
+
+    // 1. el hash: los indices de las filas que este token lee
+    strata::kernels::PleConsts c{};
+    // PleConsts::mult tiene NGRAM_SIZE (3) entradas: un fichero con una ventana mayor no cabe en el hash
+    // que el motor trae, y es un error que hay que decir, no un desbordamiento.
+    for (int i = 0; i < 3 && i < g.ple_ngram_size; ++i) c.mult[i] = g.ple_mult[i];
+    for (int i = 0; i < 16; ++i) {
+        c.vocab[i] = g.ple_head_vocab[i];
+        c.offset[i] = g.ple_head_offset[i];
+    }
+    int32_t tok = (int32_t) token;
+    int32_t prev[2] = {p.prev[0], p.prev[1]};   // el mas antiguo primero
+    uint32_t ids[16] = {0};
+    strata::kernels::ngram_rows(&tok, prev, 1, c, ids);
+
+    // 2. la lectura de la tabla (host): las dieciseis filas, como un vector de n_embd
+    p.table.gather(ids, n_heads, p.rows_host);
+
+    // 3. al device, y el bloque
+    cudaMemcpyAsync(p.rows, p.rows_host, (uint64_t) g.n_embd * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    strata::kernels::PleWeights w;
+    w.key_bf16 = p.key_bf16;
+    w.value_bf16 = p.value_bf16;
+    w.norm_key = p.norm_key;
+    w.norm_query = p.norm_query;
+    w.norm_conv = p.norm_conv;
+    w.conv1d_f16 = p.conv1d;
+    w.conv1d_is_bf16 = p.conv1d_is_bf16;
+    strata::kernels::PleOut out;
+    // `normalized` NO puede vivir dentro del workspace: el bloque rechaza un output que lo solape.
+    out.normalized = p.normalized;
+    strata::kernels::ple_block(p.rows, m.R, p.history, w, out, p.scratch, stream, ple_geom(g));
+
+    // 4. la historia de la conv avanza con la fila normalizada de este token
+    strata::kernels::ple_history_advance(p.history, p.normalized, stream, ple_geom(g));
+
+    // 5. la ventana del hash: este token pasa a ser el predecesor mas reciente
+    p.prev[1] = p.prev[0];
+    p.prev[0] = token;
 }
 
 void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
@@ -1187,6 +1364,10 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
         // el pool de expertos: la capa necesita saber cuál es (la clave del pool es (capa, experto))
         m.scratch.pool = &m.pool;
         m.scratch.layer_index = (int) l;
+        // el bloque PLE: al PRINCIPIO de la capa que lo declara, la pila residual se actualiza con la
+        // lectura de las filas n-gram.  Es lo que hace la referencia (llama.cpp: `res_hc = build_ple(...)`
+        // dentro del bucle de capas, antes de la capa).
+        if (hc && m.ple.enabled && l == m.g.ple_layer) ple_step(m, token, stream);
         if (hc) {
             layer_step_hc(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.R, pos, 0,
                           (float) m.g.rms_eps, stream);
