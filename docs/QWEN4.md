@@ -583,12 +583,34 @@ lo confirma: `token_embd.weight` 248,320 x **2048**; la tabla n-gram 160,003,584
 - La ruta nativa de post-ops (`native_ple_postops`) sigue clavada a la geometría del artifact: cualquier
   otra geometría lanza en vez de correr constantes equivocadas sobre los pesos del modelo.
 
-**Queda UN bloqueo, y no es de cableado:** la tabla n-gram es un fichero aparte. No va dentro del shard del
-modelo: es `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf` (21.76 GB) o `…-BF16.gguf` (40.96 GB), y el README lo pasa
-con `--ple`. `ik2_main.cu` no tiene ningún `--ple-gguf`, así que la tabla no se puede cargar. Además el
-hash (`PleConsts`: multipliers, vocab/offset por cabeza) son constantes del artifact: si la tabla del
-modelo trae los suyos en metadata (`ple.layer_multipliers`, `ple.head_vocab_sizes`, `ple.head_offsets`),
-hay que leerlos antes de usar el hash con ese fichero.
+### Y el bloqueo que quedaba, cerrado
+
+La tabla n-gram es un fichero aparte (no va dentro del shard del modelo): `ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf`
+(21,76 GB), que es lo que trae el repo de GSQ-RCO. El README lo pasa con `--ple`; aquí el flag es
+**`--ple-gguf`**, y el bloque se activa solo si el fichero trae sus pesos Y hay tabla.
+
+- **El lector** (`src/ik2/ik2_qwen4_ple_table.{hpp,cpp}`) mapea el fichero (0 VRAM; solo se tocan las
+  páginas que se leen) y recoge las dieciséis filas de un token: 136 B cada una (Q8_0, 128 de ancho).
+  Una fila pasada el final lee ceros, como en llama.cpp (una clave ausente deja el campo a cero).
+- **La geometría** lee del fichero lo que el hash necesita: `ple.layer_multipliers` (3 u64),
+  `ple.head_offsets` y `ple.head_vocab_sizes` (16 cada uno), `ple.layers` (la capa que lleva el bloque) y
+  `ple.eos_token_id`. Antes eran constantes del artifact.
+- **El bind** comprueba los seis tensores del bloque (`ple_key`, `ple_value`, las tres normas y
+  `ple_conv1d`) con sus formas. `ple_conv1d` está en **BF16** en los ficheros de GSQ-RCO y en F16 en el
+  pack del engine: el nuevo modo de lectura (`Read::kMatHalf`) los copia tal cual y el consumidor pregunta
+  cuál es (convertir entre medias sería un redondeo que la referencia no hace).
+- **El paso** (`ple_step`): hash (host) → índices → lectura de la tabla (host) → filas al device →
+  `ple_block` → la historia de la conv avanza → la ventana del hash corre. Va **al principio de la capa
+  que lo declara**, como en llama.cpp (`res_hc = build_ple(...)` dentro del bucle de capas).
+- **El lote** (el prefill y el verify del drafter) también pasa por él: el bloque es de un token, así que se
+  llama B veces en orden, con la ventana corriendo por el trozo.
+- **El reset** pone la historia a cero y la ventana sin predecesores: son estado de la secuencia.
+
+Test: `tests/ik2_qwen4_ple_table_test.cpp` (la tabla sintética se lee y sus valores son los del fichero;
+la geometría lee los cuatro grupos de constantes tal cual) y `tests/ik2_qwen4_ple_test.cpp` (el hash).
+
+**Lo que NO se portó:** las rutas nativas del engine (el MMVQ de la clave y los post-ops fusionados), que
+son de otro artefacto (n_embd 2560, filas de 160) y no del fichero de GSQ-RCO.
 
 ## Bloque MTP
 

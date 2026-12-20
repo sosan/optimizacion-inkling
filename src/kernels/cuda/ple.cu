@@ -22,8 +22,6 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/ngram.hpp"
-#include "strata/kernels/quantize_act.hpp"
-#include "strata/kernels/s2_gemv_q8.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -237,12 +235,11 @@ bool ple_block_available() {
 }
 
 uint64_t ple_block_scratch_bytes(const PleGeom& g) {
-    // five hc_dim floats + n_embd + hc, then the Q8 activation image, then the BF16 embedding copy, each
-    // 16-byte aligned because `d_scratch` is cast to `float*` and `d_act` to `uint8_t*` at those offsets.
+    // five hc_dim floats + n_embd + hc, then the BF16 embedding copy, 16-byte aligned because `d_scratch`
+    // is cast to `float*` and `d_emb16` to `uint16_t*` at those offsets.
     const size_t f = (size_t) (5 * g.hc_dim() + g.n_embd + g.hc) * sizeof(float);
-    const size_t q = (size_t) (g.n_embd / 32) * 34;
     const size_t e = (size_t) g.n_embd * sizeof(uint16_t);
-    return ((f + 15) & ~(size_t) 15) + ((q + 15) & ~(size_t) 15) + e + 256;
+    return ((f + 15) & ~(size_t) 15) + e + 256;
 }
 
 void ple_block(const float* emb, const float* hidden, const float* hist_rows, const PleWeights& w, PleOut& out,
@@ -255,7 +252,6 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 
     // THE WORKSPACE IS CARVED FROM THE CALLER'S, NOT ALLOCATED: a token-path cudaMalloc is an error inside a
     // stream capture, and the engine reported exactly that.
-    const size_t q8_bytes = (size_t) (n_embd / 32) * 34;
     if (scratch == nullptr) {
         std::fprintf(stderr, "ple_block: scratch is null; the caller owns it (see ple_block_scratch_bytes)\n");
         std::exit(1);
@@ -273,8 +269,7 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
 
     uint8_t* base = (uint8_t*) scratch;
     float* d_scratch = (float*) base;
-    uint8_t* d_act = base + ((float_bytes + 15) & ~(size_t) 15);
-    uint16_t* d_emb16 = (uint16_t*) (d_act + ((q8_bytes + 15) & ~(size_t) 15));
+    uint16_t* d_emb16 = (uint16_t*) (base + ((float_bytes + 15) & ~(size_t) 15));
     float* d_key = d_scratch;
     float* d_query = d_key + hc_dim;
     float* d_norm = d_query + hc_dim;
@@ -284,14 +279,16 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     float* d_gate = d_value + n_embd;
 
     // ---- key = grouped_norm(ple_key @ emb).  The GSQ-RCO files keep ple_key in BF16 ([n_embd, hc_dim]).
+    //
+    // La ruta S2 del engine (la clave en codigos + escalas, que es el formato de SU pack) NO se porta: sus
+    // kernels no estan en este arbol, y el fichero de GSQ-RCO no las usa.  Sin `key_bf16` y sin `pre_key`
+    // no hay clave, y es un error que hay que decir.
     if (w.pre_key != nullptr) {
         cudaMemcpyAsync(d_key, w.pre_key, (size_t) hc_dim * sizeof(float), cudaMemcpyDeviceToDevice, st);
     } else if (w.key_bf16 != nullptr) {
         bf16_gemv_fp32_mmvf(emb, w.key_bf16, d_key, n_embd, hc_dim, stream);
     } else {
-        // the S2 path of the pack: the key's codes and scales (the IQ model files' form)
-        quantize_q8_0(emb, d_act, n_embd, st);
-        s2_gemv_q8(d_act, w.key_codes, w.key_scales, d_key, n_embd, hc_dim, 8, st);
+        throw std::invalid_argument("ple_block: the key projection needs key_bf16 or pre_key");
     }
     gnorm_kernel<<<hc, THREADS, 0, st>>>(d_key, w.norm_key, d_key, n_embd, NG_RMS_EPS);
     gnorm_kernel<<<hc, THREADS, 0, st>>>(hidden, w.norm_query, d_query, n_embd, NG_RMS_EPS);
