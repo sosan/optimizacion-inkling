@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tools/qwen4/qwen4_split_gguf_min.py - the same trunk-view split as qwen4_split_gguf.py, with no
-strata-gguf-py dependency: numpy and the standard library only.
+strata-gguf-py dependency: the standard library only.
 
 `qwen4_split_gguf.py` reads and writes through Strata's own GGUF package, which is right inside the repo
 and wrong on a machine that only downloaded the release.  This one parses the header itself:
@@ -25,8 +25,6 @@ import mmap
 import struct
 import sys
 from pathlib import Path
-
-import numpy as np
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))

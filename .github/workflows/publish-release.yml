@@ -39,6 +39,13 @@ jobs:
     if: inputs.backend == 'inkling-linux' || inputs.backend == 'inkling-all' || inputs.backend == 'all'
     runs-on: ubuntu-24.04
     steps:
+      # El checkout va PRIMERO: `actions/checkout` limpia el directorio de trabajo, asi que si
+      # fuera despues se llevaria por delante los artefactos ya descargados.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
       - name: Resolver run Linux de Inkling
         id: resolve
         env:
@@ -80,6 +87,15 @@ jobs:
             echo "::error::Revisa que ese run haya subido el binario (inkling-custom-engine-cuda*-ubuntu)."
             exit 1
           fi
+
+      - name: Adjuntar las herramientas del path Qwen4
+        run: |
+          # El troceador del GGUF (stdlib puro + su modulo hermano) y el doc de ejecucion: sin
+          # ellos el motor no puede leer el GGUF publicado, que trae los tensores fundidos.
+          cp tools/qwen4/qwen4_split_gguf_min.py artifacts/inkling-linux/
+          cp tools/qwen4/qwen4_merged.py artifacts/inkling-linux/
+          cp docs/RUN-QWEN4.md artifacts/inkling-linux/RUN-qwen4.md
+          ls -lh artifacts/inkling-linux/
 
       - name: Crear GitHub Release Linux
         uses: softprops/action-gh-release@v2

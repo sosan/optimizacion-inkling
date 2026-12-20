@@ -9,16 +9,24 @@ Actions, no).
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/inkling-custom-engine-linux-50573342447
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.1.0-seppia-port
 
 wget -O inkling-custom-engine   $BASE/inkling-custom-engine
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
+wget -O RUN-qwen4.md            $BASE/RUN-qwen4.md
 chmod +x inkling-custom-engine
 ```
 
+`qwen4_split_gguf_min.py` y `qwen4_merged.py` van **juntos**: el segundo es el módulo con la
+aritmética de qué filas de un tensor fundido pasan a cuál, y el primero lo importa. No necesitan numpy
+ni nada instalado: Python y ya.
+
 `inkling-custom-engine` viene compilado con `cuda_arch=all` (sm_80, 86, 89, 90a, 100, 120), así que la
 tarjeta que tengas sirve, mientras sea una NVIDIA de las últimas.
+
+Los releases que publica el workflow (`inkling-custom-engine-linux-<id>`) llevan los mismos cuatro
+archivos; el tag `v0.1.0-seppia-port` de arriba es el fijo.
 
 ## 2. El modelo
 
