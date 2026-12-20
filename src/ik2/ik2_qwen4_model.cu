@@ -1313,7 +1313,9 @@ static void ple_step(Qwen4Model& m, int token, void* stream) {
         c.offset[i] = g.ple_head_offset[i];
     }
     int32_t tok = (int32_t) token;
-    int32_t prev[2] = {p.prev[0], p.prev[1]};   // el mas antiguo primero
+    // `ngram_rows` espera los predecesores DEL MAS ANTIGUO AL MAS NUEVO (la ventana es [token, el mas
+    // nuevo, el mas antiguo]) y `p.prev` guarda el mas reciente en el indice 0: el orden se invierte aqui.
+    int32_t prev[2] = {p.prev[1], p.prev[0]};
     uint32_t ids[16] = {0};
     strata::kernels::ngram_rows(&tok, prev, 1, c, ids);
 
@@ -1417,6 +1419,55 @@ void qwen4_decode_batch_last(Qwen4Model& m, const int* tokens, int B, int64_t po
     decode_batch_impl(m, tokens, B, pos0, true, stream);
 }
 
+/// EL PLE EN UN TROZO.
+///
+/// El bloque es de UN token (su conv tiene una historia que avanza token a token, y su hash una ventana
+/// que corre), asi que aqui se llama B veces, en orden: la historia de la conv avanza dentro del trozo y
+/// la ventana del hash toma el token anterior del propio trozo.
+///
+/// La lectura de la tabla es de HOST (el fichero esta mapeado), asi que son B lecturas de dieciseis
+/// filas: es la tarifa del PLE, no un coste de la GPU.
+static void ple_step_batch(Qwen4Model& m, const int* tokens, int B, void* stream) {
+    PleState& p = m.ple;
+    const Geometry& g = m.g;
+    const int n_heads = (int) g.ple_n_heads();
+    const int64_t ne = g.n_embd;
+
+    strata::kernels::PleConsts c{};
+    for (int i = 0; i < 3 && i < g.ple_ngram_size; ++i) c.mult[i] = g.ple_mult[i];
+    for (int i = 0; i < 16; ++i) {
+        c.vocab[i] = g.ple_head_vocab[i];
+        c.offset[i] = g.ple_head_offset[i];
+    }
+    strata::kernels::PleWeights w;
+    w.key_bf16 = p.key_bf16;
+    w.value_bf16 = p.value_bf16;
+    w.norm_key = p.norm_key;
+    w.norm_query = p.norm_query;
+    w.norm_conv = p.norm_conv;
+    w.conv1d_f16 = p.conv1d;
+    w.conv1d_is_bf16 = p.conv1d_is_bf16;
+
+    // la ventana corre por el trozo: el predecesor mas reciente al principio es el del token anterior
+    int32_t prev[2] = {p.prev[1], p.prev[0]};   // del mas antiguo al mas nuevo
+    for (int t = 0; t < B; ++t) {
+        const int32_t tok = (int32_t) tokens[t];
+        uint32_t ids[16] = {0};
+        strata::kernels::ngram_rows(&tok, prev, 1, c, ids);
+        p.table.gather(ids, n_heads, p.rows_host);
+        cudaMemcpyAsync(p.rows, p.rows_host, (uint64_t) ne * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        strata::kernels::PleOut out;
+        out.normalized = p.normalized;
+        strata::kernels::ple_block(p.rows, m.batch.R + (size_t) t * (size_t) g.hc * (size_t) ne, p.history, w, out,
+                                   p.scratch, stream, ple_geom(g));
+        strata::kernels::ple_history_advance(p.history, p.normalized, stream, ple_geom(g));
+        prev[1] = prev[0];
+        prev[0] = tok;
+    }
+    p.prev[0] = prev[0];
+    p.prev[1] = prev[1];
+}
+
 static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t pos0, bool last_only,
                                void* stream) {
     if (!tokens || B <= 0 || B > (int) m.batch_size) return;
@@ -1441,6 +1492,8 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
         // el pool de expertos: la capa necesita saber cuál es (la clave del pool es (capa, experto))
         m.scratch.pool = &m.pool;
         m.scratch.layer_index = (int) l;
+        // el bloque PLE: al principio de la capa que lo declara, como en el decode de un token
+        if (hc && m.ple.enabled && l == m.g.ple_layer) ple_step_batch(m, tokens, B, stream);
         layer_step_batch(m.blas, m.g, Ly.w, m.g.is_qsa(l), &Ly.gdn, &Ly.qsa, m.scratch, m.batch, B, m.batch.R,
                          pos0, (float) m.g.rms_eps, stream);
         // el tap del drafter de cada token de la capa: la media de sus hc streams, lo mismo que graba el
