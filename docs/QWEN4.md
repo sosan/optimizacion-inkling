@@ -523,6 +523,33 @@ bits de mantisa y BF16 tiene 8), así que el camino del tronco no cambia ni un b
 El `bind` acepta un tensor cuantizado para una lectura BF16, pero **no** un F32 ni un F16: sus bytes no
 son un float del ancho que el kernel lee.
 
+## La cabeza, por franjas
+
+La cabeza es la matriz de salida: **248320 filas de 2048**. Dequantizada a FP16 son **970 MiB** que se
+quedan en la VRAM toda la vida del proceso; el fichero la trae en **Q6_K**, que son **398 MiB**.
+
+El camino troceado (`src/ik2/ik2_head_proj.{hpp,cu}`) deja la cabeza **cuantizada** en la VRAM y dequantiza
+una **franja** de 16 MiB de filas antes de cada proyección, así que la cabeza cuesta `398 MiB + 16 MiB` en
+vez de `970 MiB`. Es la misma técnica que el upstream usa en su dflash2 (`chunk dflash2 lm_head`).
+
+Lo que hace posible el troceo es que **una fila es un número entero de bloques**: la anchura de la fila
+(2048) es múltiplo de los 256 valores del bloque K-quant, así que la fila `r` empieza en el bloque `r·8` y
+una franja puede empezar en un **desplazamiento** de los bytes de la cabeza sin desalinear la
+dequantización.
+
+Tres detalles:
+
+- El logits salen **completos** (n_vocab × 4 bytes = 1 MiB), así que no hace falta fusionar el top-k entre
+  franjas: cada franja escribe su rango de columnas y ninguna lo pisa. La franja no es un ahorro del
+  logits sino de la **cabeza**.
+- El drafter **hereda la forma de la cabeza** del target (proyecta la misma matriz), así que tiene su
+  propia franja (16 MiB) y el mismo camino por franjas.
+- El camino entero sigue ahí: `--head-fp16` fuerza la cabeza dequantizada entera (970 MiB). Es lo que hay
+  que usar si la anchura de la fila **no** es un número entero de bloques.
+
+El motor lo dice al arrancar (`la cabeza va por franjas (398 MiB en el fichero + una de 16 MiB; entera
+serían 970 MiB)`).
+
 ## Lo que queda
 
 - **El prefill**: todo lo de arriba es *decode* (un token). El camino de prompt (la atención sobre toda la
