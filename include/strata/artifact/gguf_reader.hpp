@@ -509,35 +509,68 @@ struct Qwen4ExpGuard {
         g.head_count = 16; g.head_count_kv = 2;                // head dim 256 (attention.key_length)
         return g;
     }
+
+    // The six keys check_architecture asks of the file, in the same order.
+    static const char* const keys[6];
+
+    /// How many of those six keys THIS profile agrees with the file on, and how many it could not read
+    /// at all. The MTP block counted into block_count agrees too (the same rule check_architecture uses).
+    int agrees_with(const GgufFile& g, int& missing) const {
+        const MetaValue* nextn = g.get("qwen4exp.nextn_predict_layers");
+        const uint64_t extra = nextn ? nextn->u : 0;
+        const uint64_t want[6] = { block_count, hidden, experts, experts_used, head_count, head_count_kv };
+        missing = 0;
+        int agree = 0;
+        for (int i = 0; i < 6; ++i) {
+            const MetaValue* v = g.get(keys[i]);
+            if (!v) { ++missing; continue; }
+            if (want[i] && v->u == want[i] + (i == 0 ? extra : 0)) ++agree;
+        }
+        return agree;
+    }
+
+    /// The profile to check a file against, chosen by MEASURING its geometry. A name is not evidence:
+    /// GSQ-RCO ships `general.name` as "Qwen4 35B A3B GSQ-RCO", with spaces where the model card
+    /// hyphenates, and a substring test on it fell through to the 48-block default and refused a file
+    /// this engine does serve. Ties go to the profile this engine serves; a file that matches neither
+    /// still fails check_architecture, with the precise per-key error.
+    static Qwen4ExpGuard select(const GgufFile& g) {
+        const Qwen4ExpGuard cands[] = { qwen4_35b_a3b(), qwen3_8_flash_next() };
+        int agree[2] = {}, missing[2] = {};
+        for (int i = 0; i < 2; ++i) agree[i] = cands[i].agrees_with(g, missing[i]);
+        // more keys matched, or as many matched with fewer unread; index 0 is the profile this engine serves
+        return agree[1] > agree[0] || (agree[1] == agree[0] && missing[1] < missing[0]) ? cands[1] : cands[0];
+    }
 };
 
 inline std::string check_architecture(const GgufFile& g, const Qwen4ExpGuard& want = {}) {
     const MetaValue* arch = g.get("general.architecture");
     if (!arch) return "missing general.architecture";
     if (arch->s != "qwen4exp") return "architecture is '" + arch->s + "', this engine requires 'qwen4exp'";
-    struct Req {
-        const char* key;
-        uint64_t want;
-    };
-    const Req reqs[] = {
-        {"qwen4exp.block_count", want.block_count},
-        {"qwen4exp.embedding_length", want.hidden},
-        {"qwen4exp.expert_count", want.experts},
-        {"qwen4exp.expert_used_count", want.experts_used},
-        {"qwen4exp.attention.head_count", want.head_count},
-        {"qwen4exp.attention.head_count_kv", want.head_count_kv},
-    };
+    const uint64_t vals[6] = { want.block_count, want.hidden, want.experts, want.experts_used,
+                               want.head_count, want.head_count_kv };
     // (a GGUF that ships its MTP block counts it into block_count - nextn_predict_layers more; the runner serves the
     //  trunk, the packer leaves the MTP block out)
     const MetaValue* nextn = g.get("qwen4exp.nextn_predict_layers");
     const uint64_t extra = nextn ? nextn->u : 0;
-    for (const auto& r : reqs) {
-        const MetaValue* v = g.get(r.key);
-        if (!v) return std::string("missing ") + r.key;
-        if (r.want && v->u != r.want && !(r.key == reqs[0].key && extra > 0 && v->u == r.want + extra))
-            return std::string(r.key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(r.want);
+    for (int i = 0; i < 6; ++i) {
+        const char* key = Qwen4ExpGuard::keys[i];
+        const MetaValue* v = g.get(key);
+        if (!v) return std::string("missing ") + key;
+        if (vals[i] && v->u != vals[i] && !(i == 0 && extra > 0 && v->u == vals[i] + extra))
+            return std::string(key) + " = " + std::to_string(v->u) + ", expected " + std::to_string(vals[i]);
     }
     return {}; // empty == ok
 }
+
+// the six keys the guard asks of a file, in the order the profiles list their values
+inline const char* const Qwen4ExpGuard::keys[6] = {
+    "qwen4exp.block_count",
+    "qwen4exp.embedding_length",
+    "qwen4exp.expert_count",
+    "qwen4exp.expert_used_count",
+    "qwen4exp.attention.head_count",
+    "qwen4exp.attention.head_count_kv",
+};
 
 } // namespace strata

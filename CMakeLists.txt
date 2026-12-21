@@ -357,6 +357,14 @@ target_include_directories(ik2_qwen4_bind_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_bind_test COMMAND ik2_qwen4_bind_test)
 
+# The architecture GUARD: that the profile is chosen by measuring the file's geometry and not by its name.
+# GSQ-RCO ships `general.name` with spaces where the model card hyphenates, and the old substring test
+# refused a file this engine serves.  Host-only C++, no CUDA / no GPU.
+add_executable(ik2_qwen4_guard_test tests/ik2_qwen4_guard_test.cpp)
+target_include_directories(ik2_qwen4_guard_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_guard_test COMMAND ik2_qwen4_guard_test)
+
 # The qwen4exp GDN STATE pool's layout: which layer gets which region, and the arena's size.  Host-only.
 add_executable(ik2_qwen4_state_test tests/ik2_qwen4_state_test.cpp)
 target_include_directories(ik2_qwen4_state_test PRIVATE

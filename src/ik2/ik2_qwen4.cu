@@ -58,10 +58,10 @@ bool load_dims(const strata::GgufFile& g, Dims& d, std::string& err) {
 }
 
 strata::Qwen4ExpGuard guard_for(const strata::GgufFile& g) {
-    const strata::MetaValue* name = g.get("general.name");
-    if (name && name->s.find("Qwen4-35B-A3B") != std::string::npos)
-        return strata::Qwen4ExpGuard::qwen4_35b_a3b();
-    return strata::Qwen4ExpGuard::qwen3_8_flash_next();
+    // MEASURE the geometry, never trust the name: GSQ-RCO ships `general.name` as "Qwen4 35B A3B
+    // GSQ-RCO" - spaces where the model card hyphenates - and the old substring test fell through
+    // to the 48-block default, refusing a file this engine does serve.
+    return strata::Qwen4ExpGuard::select(g);
 }
 
 std::string probe(const strata::GgufFile& g, Dims& d, std::string& err) {
