@@ -1,6 +1,8 @@
 // src/ik2/ik2_qwen4_geom.cu - reading the qwen4exp geometry from the model's metadata.
 #include "ik2_qwen4_geom.cuh"
 
+#include "strata/kernels/ngram.hpp"
+
 #include <cstdio>
 #include <vector>
 
@@ -92,9 +94,29 @@ bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
 
     // ---- the PLE's hash constants: the XOR multipliers, where each head's rows live, and which layer
     // carries the block.  Absent keys keep the defaults (the block then contributes nothing).
-    if (!read_u64_array(src, (p + "ple.layer_multipliers").c_str(), g.ple_mult, 4, false, err)) return false;
-    if (!read_u64_array(src, (p + "ple.head_offsets").c_str(), g.ple_head_offset, 16, false, err)) return false;
-    if (!read_u64_array(src, (p + "ple.head_vocab_sizes").c_str(), g.ple_head_vocab, 16, false, err)) return false;
+    // The hash's own window sizes these arrays, and the kernels are compiled for exactly that window:
+    // reading a fixed 4 multipliers refused the GSQ-RCO files, whose ple.ngram_size is 3 (the engine's
+    // ngram.hpp documents the same three constants).  A file whose window is not the compiled one would
+    // hash with the wrong number of terms, so it is refused here rather than mis-run.
+    if (g.ple_ngram_size > 4 || g.ple_n_heads() > 16) {
+        err = p + "the PLE window does not fit the hash buffers: ple.ngram_size = " +
+              std::to_string(g.ple_ngram_size) + ", ple.heads_per_ngram = " +
+              std::to_string(g.ple_heads_per_ngram) + " -> " + std::to_string(g.ple_n_heads()) + " heads";
+        return false;
+    }
+    if (g.ple_ngram_size != strata::kernels::NGRAM_SIZE || g.ple_n_heads() != strata::kernels::PLE_N_HEADS) {
+        err = p + "the PLE window is not the one the kernels are compiled for: ple.ngram_size = " +
+              std::to_string(g.ple_ngram_size) + " (kernels: " +
+              std::to_string(strata::kernels::NGRAM_SIZE) + "), heads = " + std::to_string(g.ple_n_heads()) +
+              " (kernels: " + std::to_string(strata::kernels::PLE_N_HEADS) + ")";
+        return false;
+    }
+    if (!read_u64_array(src, (p + "ple.layer_multipliers").c_str(), g.ple_mult,
+                        (int) g.ple_ngram_size, false, err)) return false;
+    if (!read_u64_array(src, (p + "ple.head_offsets").c_str(), g.ple_head_offset, (int) g.ple_n_heads(),
+                        false, err)) return false;
+    if (!read_u64_array(src, (p + "ple.head_vocab_sizes").c_str(), g.ple_head_vocab,
+                        (int) g.ple_n_heads(), false, err)) return false;
     {
         const strata::MetaValue* v = src.get((p + "ple.layers").c_str());
         if (v && v->type == strata::MetaType::ARRAY && !v->items.empty())

@@ -186,7 +186,9 @@ int main() {
         meta.num("qwen4exp.ple.heads_per_ngram", 8);
         meta.num("qwen4exp.ple.conv_kernel", 4);
         meta.num("qwen4exp.ple.eos_token_id", 248044);
-        const std::vector<uint64_t> mult = {23703573157769ull, 20109073645365ull, 8052911324071ull, 0};
+        // EXACTLY ple.ngram_size multipliers, as the GSQ-RCO files carry them: a fourth entry would be
+        // padding, and reading a fixed four refused the real file ("has 3 elements, 4 are needed").
+        const std::vector<uint64_t> mult = {23703573157769ull, 20109073645365ull, 8052911324071ull};
         meta.arr("qwen4exp.ple.layer_multipliers", mult);
         std::vector<uint64_t> offs(16), voc(16);
         uint64_t off = 0;
@@ -210,7 +212,8 @@ int main() {
         CHECK(g.ple_n_hist() == 9);
         CHECK(g.ple_layer == 1);
         CHECK(g.ple_eos_token_id == 248044);
-        for (int i = 0; i < 4; ++i) CHECK(g.ple_mult[i] == mult[i]);
+        for (int i = 0; i < 3; ++i) CHECK(g.ple_mult[i] == mult[i]);
+        CHECK(g.ple_mult[3] == 0);   // never written: the file carries three
         for (int i = 0; i < 16; ++i) {
             CHECK(g.ple_head_offset[i] == offs[i]);
             CHECK(g.ple_head_vocab[i] == voc[i]);
