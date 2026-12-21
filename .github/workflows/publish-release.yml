@@ -41,11 +41,9 @@ jobs:
     steps:
       # El checkout va PRIMERO: `actions/checkout` limpia el directorio de trabajo, asi que si
       # fuera despues se llevaria por delante los artefactos ya descargados.
-      - name: Checkout
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
-
+      # Y va en el MISMO commit que el binario: el checkout por defecto (la rama principal) trae
+      # unas herramientas que no son las del build, y un troceado hecho con una version del splitter
+      # y leído por otro motor es exactamente el desajuste que la version line delata.
       - name: Resolver run Linux de Inkling
         id: resolve
         env:
@@ -64,6 +62,19 @@ jobs:
             exit 1
           fi
           echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          # el commit que construyó el binario
+          SHA=$(gh api "repos/${{ github.repository }}/actions/runs/${RUN_ID}" --jq '.head_sha')
+          if [ -z "$SHA" ] || [ "$SHA" = "null" ]; then
+            echo "::error::El run ${RUN_ID} no expone su head_sha."
+            exit 1
+          fi
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout (el commit del build)
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          ref: ${{ steps.resolve.outputs.sha }}
 
       - name: Descargar artifact Linux
         uses: actions/download-artifact@v4

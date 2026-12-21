@@ -9,7 +9,7 @@ Actions, no).
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.1.0-seppia-port
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.2.0-qwen4-port
 
 wget -O inkling-custom-engine   $BASE/inkling-custom-engine
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
