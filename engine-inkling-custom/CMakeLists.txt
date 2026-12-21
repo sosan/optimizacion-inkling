@@ -2,6 +2,21 @@ cmake_minimum_required(VERSION 3.24)
 
 project(inkling_custom_engine LANGUAGES CXX CUDA)
 
+# The revision the binary was built from, so a run on a GPU box can be tied to a commit.
+set(IK2_REVISION "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+  execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse --short=12 HEAD
+                  WORKING_DIRECTORY ${INKLING_CUSTOM_ENGINE_ROOT}
+                  OUTPUT_VARIABLE IK2_GIT_REV
+                  ERROR_QUIET
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(IK2_GIT_REV)
+    set(IK2_REVISION "${IK2_GIT_REV}")
+  endif()
+endif()
+message(STATUS "inkling-custom-engine revision: ${IK2_REVISION}")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -82,6 +97,7 @@ add_executable(inkling-custom-engine
 set_target_properties(inkling-custom-engine PROPERTIES
   OUTPUT_NAME "inkling-custom-engine"
 )
+target_compile_definitions(inkling-custom-engine PRIVATE IK2_BUILD_REVISION="${IK2_REVISION}")
 
 target_include_directories(inkling-custom-engine PRIVATE
   "${INKLING_CUSTOM_ENGINE_ROOT}/include"

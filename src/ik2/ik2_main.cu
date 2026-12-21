@@ -37,6 +37,7 @@
 #include "ik2_qwen4_model.cuh"
 #include "ik2_qwen4_sample.cuh"
 #include "ik2_qwen4_sample.hpp"
+#include "ik2_version.hpp"
 #include "ik2_cvec.cuh"
 #include "ik2_bpe.hpp"
 
@@ -6489,6 +6490,8 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Who we are, before anything else: a run on a GPU box must be tieable to a commit.
+    std::printf("%s\n", ik2::version_line().c_str());
     std::string model, toks, dump, draft_path, df2_pack;
     // el vector de control (el seam 5.6): el GGUF, el modo y el rango de capas
     std::string cvec_path;
@@ -6517,7 +6520,11 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) die("missing value of " + a);
             return argv[++i];
         };
-        if (a == "--model") model = next();
+        if (a == "--version") {
+            std::printf("%s\n", ik2::version_line().c_str());
+            return 0;
+        }
+        else if (a == "--model") model = next();
         else if (a == "--tokens") {   // (--tokens @FILE: the ids from a file - a long prompt passes a shell's limit)
             toks = next();
             if (!toks.empty() && toks[0] == '@') {
@@ -6621,7 +6628,7 @@ int main(int argc, char** argv) {
     }
     if (model.empty() || (toks.empty() && q4_prompt.empty() && !serve))
         die("usage: maya-ik2 --model FIRST.gguf (--prompt TEXT [--user TEXT]... | --tokens 1,2,3 [--gen N] "
-            "| --serve) [--chunk 2048] [--ctx N] ...");
+            "| --serve) [--chunk 2048] [--ctx N] ... [--version]");
     // the chat template of the GGUF, in its simple form: system (optional, one), the turns in order, and the
     // generation prompt with the reasoning opened.  Tools and media are not part of it.
     std::string chat;

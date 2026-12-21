@@ -30,6 +30,33 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from qwen4_merged import merged_splits  # noqa: E402
 
+# The tool's own version, and the engine revision it ships with (build-info.txt, next to the script).
+# A split made by one version has to be readable by the engine of the same release.
+__version__ = "1.1.0"
+
+
+def _read_info(name: str, key: str) -> str:
+    """A value of an info file next to this script ("" when the file or the key is not there)."""
+    for path in sorted(HERE.glob(name)):
+        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            if line.startswith(key + "="):
+                return line.split("=", 1)[1].strip()
+    return ""
+
+
+def version_line() -> str:
+    """The tool's identity, plus the revision of the engine it ships with.
+
+    The two can differ (the tools come from the publish checkout, the binary from the build run);
+    saying both is the point - a split made by one build has to be read by a compatible engine.
+    """
+    engine = _read_info("build-info*.txt", "revision")[:12] or "unknown"
+    tools = _read_info("tools-info.txt", "tools_revision")[:12]
+    out = f"qwen4_split_gguf_min v{__version__} (engine {engine}"
+    if tools and tools != engine:
+        out += f", tools {tools}"
+    return out + ")"
+
 GGUF_MAGIC = 0x46554747
 
 # the metadata value types of the format (gguf.h's enum_gguf_types)
@@ -195,7 +222,9 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--keep-mtp", action="store_true",
                     help="keep the in-file MTP block and the metadata that says it is there")
+    ap.add_argument("--version", action="version", version=version_line())
     a = ap.parse_args()
+    print(version_line(), file=sys.stderr)
     src = Path(a.gguf)
 
     with src.open("rb") as fh:

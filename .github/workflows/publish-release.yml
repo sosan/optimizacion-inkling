@@ -95,6 +95,12 @@ jobs:
           cp tools/qwen4/qwen4_split_gguf_min.py artifacts/inkling-linux/
           cp tools/qwen4/qwen4_merged.py artifacts/inkling-linux/
           cp docs/RUN-QWEN4.md artifacts/inkling-linux/RUN-qwen4.md
+          # De que revision vienen las herramientas (el binario trae la suya en build-info.txt):
+          # si divergen, el troceado y el motor no son del mismo commit.
+          {
+            echo "tools_revision=$(git rev-parse HEAD)"
+            echo "tools_source=tools/qwen4"
+          } > artifacts/inkling-linux/tools-info.txt
           ls -lh artifacts/inkling-linux/
 
       - name: Crear GitHub Release Linux

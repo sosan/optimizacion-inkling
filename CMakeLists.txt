@@ -9,6 +9,22 @@ if(STRATA_ENABLE_HIP)
 endif()
 project(inkling_custom_engine LANGUAGES CXX)
 
+# The revision the binary was built from, so a run on a GPU box can be tied to a commit. Read from git
+# when the source is a checkout; "unknown" when it is not (a tarball, a vendored copy).
+set(IK2_REVISION "unknown")
+find_package(Git QUIET)
+if(GIT_FOUND)
+  execute_process(COMMAND ${GIT_EXECUTABLE} rev-parse --short=12 HEAD
+                  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+                  OUTPUT_VARIABLE IK2_GIT_REV
+                  ERROR_QUIET
+                  OUTPUT_STRIP_TRAILING_WHITESPACE)
+  if(IK2_GIT_REV)
+    set(IK2_REVISION "${IK2_GIT_REV}")
+  endif()
+endif()
+message(STATUS "inkling-custom-engine revision: ${IK2_REVISION}")
+
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
@@ -113,6 +129,7 @@ target_include_directories(inkling_custom_kernels PUBLIC
 )
 
 add_executable(inkling-custom-engine ${IK2_ENGINE_SOURCES})
+target_compile_definitions(inkling-custom-engine PRIVATE IK2_BUILD_REVISION="${IK2_REVISION}")
 target_include_directories(inkling-custom-engine PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2"
@@ -364,6 +381,13 @@ add_executable(ik2_qwen4_guard_test tests/ik2_qwen4_guard_test.cpp)
 target_include_directories(ik2_qwen4_guard_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_guard_test COMMAND ik2_qwen4_guard_test)
+
+# The engine's identity line: it must carry the revision and the port version, so a run on a GPU box
+# can be tied to a commit.  Host-only C++, no CUDA / no GPU.
+add_executable(ik2_version_test tests/ik2_version_test.cpp)
+target_include_directories(ik2_version_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_version_test COMMAND ik2_version_test)
 
 # The qwen4exp GDN STATE pool's layout: which layer gets which region, and the arena's size.  Host-only.
 add_executable(ik2_qwen4_state_test tests/ik2_qwen4_state_test.cpp)

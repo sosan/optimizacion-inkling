@@ -7,6 +7,10 @@ agree, byte for byte, on which rows of a fused tensor become which tensor:
 """
 from __future__ import annotations
 
+# The module's own version. The two splitters and the engine have to agree on which rows of a fused
+# tensor become which tensor; this is the module that decides.
+__version__ = "1.1.0"
+
 
 def merged_splits(meta: dict, keep_mtp: bool = False) -> dict:
     """source name -> [(target name, first row, end row)], the output-dimension ranges llama.cpp fuses."""
