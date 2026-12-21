@@ -552,17 +552,23 @@ serían 970 MiB)`).
 
 ## Lo que queda
 
-- **El prefill**: todo lo de arriba es *decode* (un token). El camino de prompt (la atención sobre toda la
-  secuencia, el pooling del indexer por bloques) es otro.
-- **El PLE** (n-gram) de la capa 2.
 - **La verificación en hardware**: todo el camino de device está sin ejecutar. La máquina con GPU es la
-  prueba real; el host reference es el ground truth contra el que comparar.
-- **La proyección del QSA en lote**: las proyecciones de K, V y Q se calculan token a token dentro del
-  lote (el GEMM de tres filas es el mismo launch que el de una). Es un GEMM, así que lotearlo es calcular
-  `n_embd × B` filas de una vez.
-- **La muestreo**: el verificador es greedy (compara argmax). Con muestreo hace falta comparar con la
-  probabilidad del target, no con el argmax.
-- **El motor de la QSA**: las 40 capas del QSA son 35 de GDN y 5 de QSA; la capa 0 es de atención densa.
+  prueba real; el host reference es el ground truth contra el que comparar. Esta es la única que importa:
+  el resto de esta lista es optimización o comodidad, y ninguna cambia el resultado.
+- **SealKV y el tier de KV**: `src/ik2/ik2_sealkv.cuh` (457 líneas, todo host) y `src/ik2/ik2_tier.cuh`
+  están escritos y cada uno tiene su test, pero la ruta qwen4 **no los usa**: su KV vive en un arena
+  continuo por sesión. Cablearlos es trabajo de memoria, no de aritmética.
+- **wide64 y QFUSE**: no portados. Viven dentro de `engine/src/kernels/cuda/fused_gr.cu` (7699 líneas) y
+  exigen el contrato q8_1 de ese fichero; `wide64` además es de Blackwell, así que en una 3090 no aplica.
+- **STRATA_MOE_SH9**: no portado. Sólo existe en `engine/src/core/verify.cpp`.
+- **El troceado del bind** (anotado también en el TODO): el motor exige el GGUF troceado por
+  `qwen4_split_gguf_min.py`. Seppia no lo necesita porque lee el tensor fusionado entero y lo parte en
+  vistas por rango de filas (`weights::slice_rows`). Aceptar el layout fusionado quitaría el paso previo.
+
+De esta lista han salido cuatro cosas que estaban marcadas como pendientes y ya no lo están: el **prefill**
+(`qwen4_prefill`, reutiliza el forward en lote), el **PLE** (`--ple-gguf`, geometría leída del fichero),
+la **proyección del QSA en lote** (las cinco variantes batcheadas, un launch cada una) y el **muestreo**
+(temperatura, top-p y top-k, con la aceptación probabilística del verificador).
 
 ## Un aviso sobre `include/strata/`
 
