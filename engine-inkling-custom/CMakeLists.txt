@@ -2,6 +2,12 @@ cmake_minimum_required(VERSION 3.24)
 
 project(inkling_custom_engine LANGUAGES CXX CUDA)
 
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+set(INKLING_CUSTOM_ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
+
 # The revision the binary was built from, so a run on a GPU box can be tied to a commit.
 set(IK2_REVISION "unknown")
 find_package(Git QUIET)
@@ -16,12 +22,6 @@ if(GIT_FOUND)
   endif()
 endif()
 message(STATUS "inkling-custom-engine revision: ${IK2_REVISION}")
-
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
-
-set(INKLING_CUSTOM_ENGINE_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
 
 find_package(CUDAToolkit REQUIRED)
 find_package(Threads REQUIRED)

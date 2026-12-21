@@ -22,6 +22,19 @@ chmod +x inkling-custom-engine
 aritmética de qué filas de un tensor fundido pasan a cuál, y el primero lo importa. No necesitan numpy
 ni nada instalado: Python y ya.
 
+**Comprueba las versiones antes de nada.** El motor imprime su revisión al arrancar y acepta
+`--version`; el troceador igual. Si las dos no coinciden, el troceado y el motor no son del mismo
+commit y el motor puede rehusar el fichero:
+
+```bash
+./inkling-custom-engine --version
+python3 qwen4_split_gguf_min.py --version
+```
+
+Un motor viejo (sin la revisión) rehusaba los ficheros GSQ-RCO con
+`guard: qwen4exp.block_count = 41, expected 48`: elegía el perfil por defecto de 48 bloques en vez de
+medir la geometría del fichero.
+
 `inkling-custom-engine` viene compilado con `cuda_arch=all` (sm_80, 86, 89, 90a, 100, 120), así que la
 tarjeta que tengas sirve, mientras sea una NVIDIA de las últimas.
 
@@ -58,7 +71,10 @@ La tabla va mapeada: 0 VRAM, pero ~20 GB de RAM del host cuando se toca. Con 32 
 
 El GGUF viene con los tensores **fundidos** (`hc_attn_down_inject`, `attn_qkv`...) y el motor los quiere
 separados (`hc_attn_down` + `hc_attn_inject`, `attn_q` + `attn_k` + `attn_v`...). El troceador los separa
-por bytes, sin recuantizar:
+por bytes, sin recuantizar.
+
+**Todas las rutas de esta guía son relativas al directorio donde tienes `models/`, `bin/` y el
+troceador.** Si los ejecutas desde otro sitio, la ruta cambia (`../models/` en vez de `models/`):
 
 ```bash
 python3 qwen4_split_gguf_min.py --gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
@@ -76,11 +92,12 @@ MTP no puede funcionar (el drafter DFlash2, sí: usa otra cosa).
   --gen 128 --temp 0
 ```
 
-Con el PLE:
+Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la tabla queda en
+`models/ngram/`):
 
 ```bash
 ./inkling-custom-engine --model trunk40.gguf \
-  --ple-gguf models/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --ple-gguf models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
   --prompt "Escribe una funcion en Python que devuelva los primos hasta 50." \
   --gen 128 --temp 0
 ```
