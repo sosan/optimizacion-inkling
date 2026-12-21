@@ -561,9 +561,12 @@ serían 970 MiB)`).
 - **wide64 y QFUSE**: no portados. Viven dentro de `engine/src/kernels/cuda/fused_gr.cu` (7699 líneas) y
   exigen el contrato q8_1 de ese fichero; `wide64` además es de Blackwell, así que en una 3090 no aplica.
 - **STRATA_MOE_SH9**: no portado. Sólo existe en `engine/src/core/verify.cpp`.
-- **El troceado del bind** (anotado también en el TODO): el motor exige el GGUF troceado por
+- **El troceado del bind** (diferido a propósito): el motor exige el GGUF troceado por
   `qwen4_split_gguf_min.py`. Seppia no lo necesita porque lee el tensor fusionado entero y lo parte en
-  vistas por rango de filas (`weights::slice_rows`). Aceptar el layout fusionado quitaría el paso previo.
+  vistas por rango de filas (`weights::slice_rows`), cero copia. Aceptar el layout fusionado
+  (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) quitaría el paso previo del todo. Ojo: las
+  matrices cuantizadas con `row_map`/swizzle (los expertos de Strata) NO admiten troceo de filas, así que
+  esto sólo alcanza a las matrices densas.
 
 De esta lista han salido cuatro cosas que estaban marcadas como pendientes y ya no lo están: el **prefill**
 (`qwen4_prefill`, reutiliza el forward en lote), el **PLE** (`--ple-gguf`, geometría leída del fichero),
