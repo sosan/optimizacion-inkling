@@ -393,32 +393,32 @@ static void test_binding_names_a_wrong_shape() {
     CHECK(err.find("shape") != std::string::npos);
 }
 
-static void test_binding_names_a_wrong_type() {
+// The types a file may carry, given that the loader CONVERTS rather than copies: the GSQ-RCO files are
+// the reason.  They ship the shared expert's scalar gate and the routers as F32, the QSA layers' K and V
+// as BF16, and the trunk's hyper-connection projections as Q8_0 - and all three reach the BF16 kernels
+// because the load dequantizes them into that form.  What is refused is a type with no route there.
+static void test_binding_types_the_loader_can_convert() {
     const Geometry g = small_geometry();
-    {   // ssm_alpha read as BF16 but the file has F32: the width is half of what the kernel would read.
-        MapTensors t;
-        fill_gdn_layer(t, g, 0);
-        t.put(tensor_name(0, "ssm_alpha.weight"), {g.n_embd, g.ssm_v_heads}, kTypeF32);
-        std::string err;
-        CHECK(!check_layer(t, g, 0, err));
-        CHECK(err.find("ssm_alpha.weight") != std::string::npos);
-        CHECK(err.find("BF16") != std::string::npos);
-    }
-    {   // the shared expert's scalar gate: BF16 in the engine, and the one 1-D tensor that is not F32.
+    {   // the shared expert's scalar gate: the kernels read BF16, the file has F32, the loader converts.
         MapTensors t;
         fill_gdn_layer(t, g, 0);
         t.put(tensor_name(0, "ffn_gate_inp_shexp.weight"), {g.n_embd}, kTypeF32);
         std::string err;
-        CHECK(!check_layer(t, g, 0, err));
-        CHECK(err.find("ffn_gate_inp_shexp.weight") != std::string::npos);
+        CHECK(check_layer(t, g, 0, err));
     }
-    {   // a BF16 matrix read as a dequantized FP16 one: the bytes are half of what the reader would take.
+    {   // a BF16 matrix where the kernels read a dequantized FP16 one: decode_f16 converts it.
         MapTensors t;
         fill_gdn_layer(t, g, 0);
         t.put(tensor_name(0, "attn_qkv.weight"), {g.n_embd, g.ssm_conv_channels}, kTypeBF16);
         std::string err;
-        CHECK(!check_layer(t, g, 0, err));
-        CHECK(err.find("attn_qkv.weight") != std::string::npos);
+        CHECK(check_layer(t, g, 0, err));
+    }
+    {   // a block-quantized projection: the trunk's hc_* are Q8_0 in the GSQ-RCO files.
+        MapTensors t;
+        fill_gdn_layer(t, g, 0);
+        t.put(tensor_name(0, "hc_attn_down.weight"), {g.hc_dim(), g.hc_lr}, kTypeQ8_0);
+        std::string err;
+        CHECK(check_layer(t, g, 0, err));
     }
     {   // a type no reader understands.
         MapTensors t;
@@ -427,6 +427,14 @@ static void test_binding_names_a_wrong_type() {
         std::string err;
         CHECK(!check_layer(t, g, 0, err));
         CHECK(err.find("attn_qkv.weight") != std::string::npos);
+    }
+    {   // F16 has no route to the BF16 kernels in this port: refused rather than silently widened.
+        MapTensors t;
+        fill_gdn_layer(t, g, 0);
+        t.put(tensor_name(0, "ssm_alpha.weight"), {g.n_embd, g.ssm_v_heads}, 1);
+        std::string err;
+        CHECK(!check_layer(t, g, 0, err));
+        CHECK(err.find("ssm_alpha.weight") != std::string::npos);
     }
 }
 
@@ -450,7 +458,7 @@ int main() {
     test_binding_accepts_a_good_file();
     test_binding_names_a_missing_tensor();
     test_binding_names_a_wrong_shape();
-    test_binding_names_a_wrong_type();
+    test_binding_types_the_loader_can_convert();
     test_binding_rejects_a_qsa_tensor_on_a_gdn_layer();
     if (g_fails) {
         std::printf("%d checks failed\n", g_fails);

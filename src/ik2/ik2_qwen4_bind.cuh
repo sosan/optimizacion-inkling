@@ -28,6 +28,7 @@ namespace ik2::qwen4 {
 enum GgufType : uint32_t {
     kTypeF32 = 0,
     kTypeF16 = 1,
+    kTypeQ8_0 = 8,
     kTypeBF16 = 30,
 };
 

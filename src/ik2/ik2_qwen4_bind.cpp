@@ -111,6 +111,14 @@ std::vector<Want> ple_wants_for(const Geometry& g) {
     return w;
 }
 
+namespace {
+/// A type the loader can hand the BF16 kernels: BF16 itself, a block-quantized encoding, or F32.
+/// Anything else has no route to the 2-byte form the GEMV reads.
+bool bf16_convertible(uint32_t type) {
+    return type == kTypeBF16 || type == kTypeF32 || is_block_quantized(type);
+}
+}  // namespace
+
 bool check_ple(const TensorSource& src, const Geometry& g, std::string& err) {
     for (const Want& w : ple_wants_for(g)) {
         const std::string name = tensor_name(g.ple_layer, w.suffix);
@@ -135,7 +143,7 @@ bool check_ple(const TensorSource& src, const Geometry& g, std::string& err) {
         }
         switch (w.read) {
         case Read::kMatBF16:
-            if (t->type != kTypeBF16 && !is_block_quantized(t->type)) {
+            if (!bf16_convertible(t->type)) {
                 err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
                 return false;
             }
@@ -209,20 +217,19 @@ bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std:
         // then the type: the width a consumer reads it at is what a wrong type corrupts.
         switch (w.read) {
         case Read::kMatF16:
-            if (t->type == kTypeBF16) {
-                err = name + " is BF16 and the kernels read it as a dequantized FP16 matrix";
-                return false;
-            }
+            // BF16 is allowed because the loader CONVERTS it (decode_f16 -> f2h(decode_value)), it is not
+            // copied as bits: the GSQ-RCO files carry the QSA layers' K and V as BF16, and the engine's own
+            // layout table leaves those kinds to be deduced from the file.
             if (!is_readable_type(t->type)) {
                 err = name + " has type " + std::to_string(t->type) + ", which no reader understands";
                 return false;
             }
             break;
         case Read::kMatBF16:
-            // El kernel lee bits BF16.  Un tensor BF16 nativo se copia tal cual; uno CUANTIZADO se
-            // dequantiza en el load y se guarda en bits BF16 (los ficheros de GSQ-RCO traen los hc_* del
-            // tronco en Q8_0 y la cabeza del MTP en Q4_K: ninguno es BF16 en el fichero).
-            if (t->type != kTypeBF16 && !is_block_quantized(t->type)) {
+            // El kernel lee bits BF16.  Un tensor BF16 nativo se copia tal cual; cualquier otro tipo que
+            // el cargador sabe dequantizar (los hc_* del tronco en Q8_0, la cabeza del MTP en Q4_K, y los
+            // F32 de los ficheros GSQ-RCO) se convierte en el load a esa misma forma.
+            if (!bf16_convertible(t->type)) {
                 err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
                 return false;
             }
@@ -240,7 +247,10 @@ bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std:
             }
             break;
         case Read::kVecBF16:
-            if (t->type != kTypeBF16) {
+            // Igual que kMatBF16: el cargador convierte.  Los GSQ-RCO traen el gate del experto
+            // compartido en F32, y el empaquetador del motor lo pasa a BF16 (exacto, porque sus valores
+            // ya lo son: los 2048 de blk.0 lo cumplen), asi que el F32 es una forma aceptable.
+            if (!bf16_convertible(t->type)) {
                 err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
                 return false;
             }
