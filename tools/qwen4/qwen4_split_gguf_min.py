@@ -39,20 +39,55 @@ _FMT = {T_U8: "<B", T_I8: "<b", T_U16: "<H", T_I16: "<h", T_U32: "<I", T_I32: "<
 _SIZE = {T_U8: 1, T_I8: 1, T_U16: 2, T_I16: 2, T_U32: 4, T_I32: 4, T_F32: 4, T_BOOL: 1,
          T_U64: 8, T_I64: 8, T_F64: 8}
 
-# (values per block, bytes per block) - the same table the repo's reader carries
+# (values per block, bytes per block), keyed by the GGML type id. The ids and the sizes are ggml's
+# (ggml.h's enum_ggml_type and ggml-common.h's block sizes), and the values are the ones the
+# repo's own writer carries (strata-gguf-py/gguf/constants.py's GGML_QUANT_SIZES).
+QK_K = 256
 BLOCK_GEOMETRY = {
-    0: (1, 4),    # F32
-    1: (1, 2),    # F16
-    2: (32, 18),  # Q4_0
-    3: (32, 20),  # Q4_1
-    4: (32, 22),  # Q5_0
-    5: (32, 24),  # Q5_1
-    8: (32, 34),  # Q8_0
-    9: (32, 36),  # Q8_1
-    10: (256, 84), 11: (256, 110), 12: (256, 144), 13: (256, 176), 14: (256, 210), 15: (256, 292),
-    16: (256, 66), 17: (256, 74), 18: (256, 98), 19: (256, 50), 20: (32, 18), 21: (256, 110),
-    22: (256, 82), 23: (256, 136), 28: (1, 2),   # BF16
-    29: (256, 56), 42: (64, 18),
+    0: (1, 4),                        # F32
+    1: (1, 2),                        # F16
+    2: (32, 2 + 16),                  # Q4_0
+    3: (32, 2 + 2 + 16),              # Q4_1
+    6: (32, 2 + 4 + 16),              # Q5_0
+    7: (32, 2 + 2 + 4 + 16),          # Q5_1
+    8: (32, 2 + 32),                  # Q8_0
+    9: (32, 2 + 2 + 32),              # Q8_1
+    10: (256, 2 + 2 + QK_K // 16 + QK_K // 4),   # Q2_K
+    11: (256, 2 + QK_K // 4 + QK_K // 8 + 12),   # Q3_K
+    12: (256, 2 + 2 + QK_K // 2 + 12),           # Q4_K
+    13: (256, 2 + 2 + QK_K // 2 + QK_K // 8 + 12),  # Q5_K
+    14: (256, 2 + QK_K // 2 + QK_K // 4 + QK_K // 16),  # Q6_K
+    15: (256, 4 + QK_K + QK_K // 8),  # Q8_K
+    16: (256, 2 + QK_K // 4),         # IQ2_XXS
+    17: (256, 2 + QK_K // 4 + QK_K // 32),   # IQ2_XS
+    18: (256, 2 + QK_K // 4 + QK_K // 8),    # IQ3_XXS
+    19: (256, 2 + QK_K // 8 + QK_K // 16),   # IQ1_S
+    20: (32, 2 + 16),                 # IQ4_NL
+    21: (256, 2 + QK_K // 4 + QK_K // 8 + QK_K // 32 + 4),   # IQ3_S
+    22: (256, 2 + QK_K // 4 + QK_K // 16),  # IQ2_S
+    23: (256, 2 + 2 + QK_K // 2 + QK_K // 64),  # IQ4_XS
+    24: (1, 1),                       # I8
+    25: (1, 2),                       # I16
+    26: (1, 4),                       # I32
+    27: (1, 8),                       # I64
+    28: (1, 8),                       # F64
+    29: (256, QK_K // 8 + QK_K // 16 + QK_K // 32),  # IQ1_M
+    30: (1, 2),                       # BF16
+    34: (256, 2 + 4 * 13),            # TQ1_0
+    35: (256, 2 + 64),                # TQ2_0
+    39: (32, 1 + 16),                 # MXFP4
+    40: (64, 4 + 32),                 # NVFP4
+    41: (128, 2 + 16),                # Q1_0
+    42: (64, 2 + 16),                 # Q2_0
+    43: (1, 1),                       # F8_E4M3
+    # the ternary family (agention's llama.cpp fork): a fp16 scale and a trellis stream
+    143: (128, 28),                   # PTQ1_0
+    144: (128, 34),                   # TQ2_T
+    145: (128, 26),                   # TQK6
+    146: (128, 30),                   # TQK7
+    147: (128, 42),                   # TQP5
+    148: (128, 50),                   # TQP6
+    149: (128, 58),                   # TQP7
 }
 
 
