@@ -76,13 +76,25 @@ def write_fixture(path: Path) -> None:
     bf16("blk.0.ssm_beta_alpha.weight", 2 * BETA, W)
     quant("blk.0.hc_attn_down_inject.weight", LR + HC, QT.Q8_0, 32, 34)
     quant("blk.0.hc_ffn_down_inject.weight", LR + HC, QT.Q8_0, 32, 34)
-    quant("blk.1.attn_qkv_gate.weight", QKV + GATE, QT.Q4_K, 256, 144)
-    bf16("blk.1.ssm_beta_alpha.weight", 2 * BETA, W)
+    # the second trunk layer is FULL ATTENTION, as the published file has it every 4th: its q, k and v are
+    # three separate tensors and there is no ssm_* at all.  `merged_splits` still promises a fused qkv_gate
+    # and a fused ssm pair for it, and the splitter must leave that promise unkept rather than invent one.
+    bf16("blk.1.attn_q.weight", W, W)
+    bf16("blk.1.attn_k.weight", W, W)
+    bf16("blk.1.attn_v.weight", W, W)
+    bf16("blk.1.attn_output.weight", W, W)
     quant("blk.1.hc_attn_down_inject.weight", LR + HC, QT.Q8_0, 32, 34)
-    # the MTP block: its hc pairs are Q4_K in the published file
+    # the MTP block: full attention like the published file's, its hc pairs Q4_K, and the six weights that
+    # are its own - which carry the `nextn.` prefix and are never fused
     quant("blk.2.hc_attn_down_inject.weight", LR + HC, QT.Q4_K, 256, 144)
     quant("blk.2.hc_ffn_down_inject.weight", LR + HC, QT.Q4_K, 256, 144)
-    bf16("blk.2.ssm_beta_alpha.weight", 2 * BETA, W)
+    bf16("blk.2.attn_q.weight", W, W)
+    bf16("blk.2.attn_k.weight", W, W)
+    bf16("blk.2.attn_v.weight", W, W)
+    bf16("blk.2.attn_output.weight", W, W)
+    bf16("blk.2.nextn.eh_proj.weight", W, W)
+    bf16("blk.2.nextn.enorm.weight", 1, W)
+    bf16("blk.2.nextn.hnorm.weight", 1, W)
     quant("blk.0.expert.weight", 4, QT.IQ3_S, 256, 110)
     bf16("blk.0.plain.weight", 3, W)
     w.add_tensor("per_layer_token_embd.weight", np.arange(8, dtype=np.float32).reshape(2, 4), raw_dtype=0)
@@ -97,6 +109,49 @@ def read_back(path: Path):
     tensors = {t.name: (tuple(int(d) for d in t.shape), int(t.tensor_type), bytes(t.data)) for t in r.tensors}
     meta = {k: v.contents() for k, v in r.fields.items() if not k.startswith("GGUF.")}
     return tensors, meta
+
+
+class LayerKinds(unittest.TestCase):
+    """every layer comes out with the tensors ITS kind needs, and the other kind's with none of them.
+
+    The published file is not uniform: three of every four layers are linear attention (`attn_qkv_gate` and
+    `ssm_beta_alpha`, fused) and the fourth is full attention (`attn_q`, `attn_k`, `attn_v`, separate).  A
+    splitter that split by name alone would still be right about that layer - there is nothing to split - but
+    a change to the fused names would silently leave it with neither half.  The two sets below are the two
+    halves `ik2_qwen4_bind.cpp` asks for; the MTP block is full attention too, and the engine binds it that
+    way explicitly rather than by the interval.
+    """
+
+    GDN = {"attn_qkv.weight", "attn_gate.weight", "ssm_alpha.weight", "ssm_beta.weight"}
+    QSA = {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight"}
+
+    def _kinds(self, tensors: dict, trunk: int) -> None:
+        for layer in range(trunk + 1):
+            have = {n.split(".", 2)[2] for n in tensors if n.startswith(f"blk.{layer}.")}
+            gdn = self.GDN & have
+            qsa = self.QSA & have
+            self.assertTrue(gdn or qsa, f"layer {layer} has neither mixer")
+            self.assertFalse(gdn and qsa, f"layer {layer} has both mixers")
+
+    def test_each_layer_keeps_its_mixer(self):
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
+            src, out = Path(td) / "model.gguf", Path(td) / "trunk.gguf"
+            write_fixture(src)
+            p = subprocess.run([sys.executable, str(HERE / MIN_TOOL), "--gguf", str(src), "--out", str(out),
+                                "--keep-mtp"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            tensors = read_back(out)[0]
+            self._kinds(tensors, 2)
+            # the fused source is gone and its two parts are there
+            self.assertNotIn("blk.0.attn_qkv_gate.weight", tensors)
+            self.assertIn("blk.0.attn_qkv.weight", tensors)
+            self.assertIn("blk.0.attn_gate.weight", tensors)
+            self.assertIn("blk.0.ssm_beta.weight", tensors)
+            self.assertIn("blk.0.ssm_alpha.weight", tensors)
+            # the full-attention layer kept its three separate tensors
+            for name in ("attn_q", "attn_k", "attn_v", "attn_output"):
+                self.assertIn(f"blk.1.{name}.weight", tensors)
+            self.assertNotIn("blk.1.ssm_beta.weight", tensors)
 
 
 class GeometryTable(unittest.TestCase):
