@@ -7,12 +7,15 @@ Esto es el camino completo, desde cero, con lo que hay en este repositorio.
 El binario está en un *release* (los *assets* de un release se descargan sin token; los de un run de
 Actions, no).
 
-El workflow *Publish release* publica un release por build, con el tag fijo
-`inkling-custom-engine-linux-<id del run>`.  Saca el del último build con:
+El workflow *Publish release* publica un release por build, con el tag
+`inkling-custom-engine-linux-<id del run>`.  El del último build sale con
+`curl`, que no hace falta instalar nada:
 
 ```bash
-gh release list --repo sosan/optimizacion-inkling -L 20 \
-  | grep inkling-custom-engine-linux | head -1
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$(
+  curl -s https://api.github.com/repos/sosan/optimizacion-inkling/releases?per_page=20 \
+    | grep -o '"tag_name": *"inkling-custom-engine-linux-[0-9]*"' \
+    | grep -o '[0-9]*"' | tr -d '"' | sort -n | tail -1 | sed 's/^/inkling-custom-engine-linux-/')
 ```
 
 ```bash
