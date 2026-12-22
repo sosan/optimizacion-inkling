@@ -273,7 +273,15 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
     ok &= cudaMalloc(&Ly.snap, Ly.snap_bytes) == cudaSuccess;
     if (Ly.snap) m.owned.push_back(Ly.snap);
     if (!ok) {
-        err = "the QSA layer's state could not be allocated";
+        // El mensaje dice cuanto pidio y que bandera lo arregla.  "no se pudo asignar" a secas deja a
+        // quien lo lee adivinando: con el contexto por defecto esto son varios GiB, y lo que falta casi
+        // siempre es `--ctx`.
+        char m[512];
+        std::snprintf(m, sizeof m,
+                      "the QSA layer's state could not be allocated: %llu MiB for the K and the V of one "
+                      "full-attention layer at %d cells (%d such layers plus the MTP block).  Lower --ctx.",
+                      (unsigned long long)(kv * 2 >> 20), (int) st.max_cells, (int) g.n_qsa_layers());
+        err = m;
         return false;
     }
     st.idx_bias = nullptr;

@@ -124,7 +124,7 @@ Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la t
 | `--temp 0` | greedy (sin muestreo). `--temp 0.7` muestrea |
 | `--top-p`, `--top-k` | los del muestreo (por defecto 0,95 y 40) |
 | `--seed` | la semilla del muestreo |
-| `--ctx` | las celdas de la caché KV (por defecto 4096) |
+| `--ctx` | las celdas de la caché KV (por defecto 262144). Son ~5,5 GiB repartidos en las 10 capas de atención completa más el bloque MTP: si la tarjeta se queda corta, bájalo (4096 son 88 MiB) |
 | `--batch-tokens` | los tokens de un trozo del prefill (por defecto 32) |
 | `--ple-gguf` | la tabla n-gram del PLE |
 | `--cvec` | el vector de control (el seam 5.6 del README) |
