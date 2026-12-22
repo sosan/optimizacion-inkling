@@ -229,6 +229,19 @@ primer decode (`hc_started`), cada capa usa `layer_step_hc`, y la cabeza usa un 
 `output_hc_*` y `w_inject = NULL` (no hay write-back que portear) en vez de `output_norm`. El bind gatea los
 ocho `hc_*` por geometría (`g.hc > 0`): un Qwen4 plano no los trae y sigue con la residual plana de siempre.
 
+Lo mismo vale para los **globales**, y es una trampa que sólo se veía en la GPU: `check_globals` exigía
+`output_norm.weight` sin condición, y un fichero con hiper-conexiones **no lo trae** - su cabeza se cierra
+con el mixer `output_hc_norm` / `output_hc_down` / `output_hc_up`. La carga moría con
+`the file does not carry the embedding or the head`, un mensaje que nombra dos tensores y no dice cuál de
+los tres faltaba. Ahora la norma final y el mixer son mutuamente excluyentes según `g.hc > 0`, el check vive
+en el bind (host, con test) en vez de dentro de `qwen4_load` junto a los `cudaMalloc`, y cada tensor que
+falta se nombra por su nombre completo.
+
+El bloque MTP tiene su propia variante de la misma clase de fallo: su capa vive en la posición `n_layers`,
+y `is_qsa(n_layers)` sólo es verdadero si `full_attention_interval` divide a `n_layers + 1`. Validarla con el
+split derivado la exigía como capa GDN y pedía un `attn_qkv.weight` que el bloque no trae; `check_layer_as`
+fija el split a atención completa, que es lo que el bloque es por construcción.
+
 Dos trampas del fichero real que el port tiene resueltas:
 
 - **Los `hc_*` de capa vienen en Q8_0** (no BF16 como el BF16 del resto de matrices del conector). El

@@ -744,7 +744,7 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     // La norma final y el mixer de hiper-conexiones son MUTUAMENTE EXCLUYENTES: un fichero con hc no trae
     // `output_norm.weight`, trae `output_hc_norm.weight` (que se lee mas abajo), y su papel en la salida lo
     // hace el `gr_read` del mixer final, que sustituye a la norma.
-    const TensorView* on = g.has_hyper_connections() ? nullptr : src.find("output_norm.weight");
+    const TensorView* on = g.hc > 0 ? nullptr : src.find("output_norm.weight");
     const TensorView* ow = src.find("output.weight");
     uint64_t embd_bytes = 0;
     if (!tensor_bytes_of(*em, embd_bytes)) {
