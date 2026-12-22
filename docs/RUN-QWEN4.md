@@ -7,16 +7,29 @@ Esto es el camino completo, desde cero, con lo que hay en este repositorio.
 El binario está en un *release* (los *assets* de un release se descargan sin token; los de un run de
 Actions, no).
 
+El workflow *Publish release* publica un release por build, con el tag fijo
+`inkling-custom-engine-linux-<id del run>`.  Saca el del último build con:
+
+```bash
+gh release list --repo sosan/optimizacion-inkling -L 20 \
+  | grep inkling-custom-engine-linux | head -1
+```
+
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.2.0-qwen4-port
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/inkling-custom-engine-linux-50954875525
 
 wget -O inkling-custom-engine   $BASE/inkling-custom-engine
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-qwen4.md            $BASE/RUN-qwen4.md
+wget -O build-info.txt          $BASE/build-info.txt
 chmod +x inkling-custom-engine
 ```
+
+`build-info.txt` dice de qué revisión viene el binario (`revision=`) y de qué revisión las
+herramientas (`tools-info.txt`): si las dos líneas no coinciden, el troceado y el motor no son del
+mismo commit.
 
 `qwen4_split_gguf_min.py` y `qwen4_merged.py` van **juntos**: el segundo es el módulo con la
 aritmética de qué filas de un tensor fundido pasan a cuál, y el primero lo importa. No necesitan numpy
@@ -38,8 +51,7 @@ medir la geometría del fichero.
 `inkling-custom-engine` viene compilado con `cuda_arch=all` (sm_80, 86, 89, 90a, 100, 120), así que la
 tarjeta que tengas sirve, mientras sea una NVIDIA de las últimas.
 
-Los releases que publica el workflow (`inkling-custom-engine-linux-<id>`) llevan los mismos cuatro
-archivos; el tag `v0.1.0-seppia-port` de arriba es el fijo.
+Todos los releases que publica el workflow llevan los mismos seis archivos.
 
 ## 2. El modelo
 
@@ -121,12 +133,20 @@ Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la t
 
 ## 6. Qué mirar
 
-El motor imprime su geometría al arrancar:
+El motor imprime su revisión y su geometría al arrancar.  Estas son las líneas reales del build actual:
 
 ```
-maya-ik2: qwen4exp: 41 capas (10 de atención completa), 256 expertos (8 por token), ancho 2048, vocab 248320
-maya-ik2: PLE: tabla models/...ngram-Q8_0.gguf (160003584 filas de 128), capa 1
+inkling-custom-engine 628b67074b64 (qwen4 port v0.9.0)
+maya-ik2: qwen4exp: 41 layers (+1 MTP), width 2048, 16 heads / 2 kv x 256, 256 experts (8 a token),
+         ffn 512 (+shared 512), ssm 128/16/32/4096 conv 4, ple ngram 3, ctx 1048576, vocab 248320;
+         27 qwen4exp headers wired
+maya-ik2: 40 layers (+1 MTP), width 2048, 16 heads / 2 kv x 256, ssm 128/16/32 conv 4, qsa every 4,
+         indexer 4 x 128 block 4 top 2048, hc 4 x 256, 256 experts (8 used), ff 512
+maya-ik2: el prompt son 37 tokens (...)
 ```
+
+La primera línea es la revisión del binario: si no coincide con `build-info.txt`, el binario que
+estás corriendo no es el del release.
 
 **Pega el log entero** si algo va mal: la línea que nombra el kernel que falla es lo que hace falta para
 saber dónde está. Y si la salida sale rara pero no falla, dilo también: hay fallos silenciosos (un peso
