@@ -381,28 +381,34 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
 
     // the routed experts stay in the FILE's bytes: they are brought over one expert at a time, when the
     // router picks them.  Loading them would be 38 GB of FP16.
-    uint64_t ebytes = 0;
-    if (!tensor_bytes_of(*e_gate, ebytes)) {
-        err = "the routed experts' type " + std::to_string(e_gate->type) + " has no block geometry";
+    //
+    // LAS TRES PUEDEN SER DE TIPOS DISTINTOS: el artifact real trae gate y up de un tipo y down de otro en
+    // 20 de sus 41 capas, así que cada una se comprueba, se mide y se guarda POR SEPARADO.
+    uint64_t e_gate_bytes = 0, e_up_bytes = 0, e_down_bytes = 0;
+    if (!tensor_bytes_of(*e_gate, e_gate_bytes) || !tensor_bytes_of(*e_up, e_up_bytes) ||
+        !tensor_bytes_of(*e_down, e_down_bytes)) {
+        err = "one of the routed experts' gate/up/down tensors has a type with no block geometry";
         return false;
     }
-    if (!expert_type_supported(e_gate->type)) {
-        err = "the routed experts are type " + std::to_string(e_gate->type) +
-              ", which the dequantizer does not know";
-        return false;
-    }
-    if (e_gate->type != e_up->type || e_gate->type != e_down->type) {
-        err = "the routed experts' three tensors are of different types";
-        return false;
+    for (const TensorView* e : {e_gate, e_up, e_down}) {
+        if (!expert_type_supported(e->type)) {
+            err = "the routed experts are type " + std::to_string(e->type) +
+                  ", which the dequantizer does not know";
+            return false;
+        }
     }
     out.w.experts.gate = e_gate->data;
     out.w.experts.up = e_up->data;
     out.w.experts.down = e_down->data;
-    out.w.experts.type = e_gate->type;
+    out.w.experts.type_gate = e_gate->type;
+    out.w.experts.type_up = e_up->type;
+    out.w.experts.type_down = e_down->type;
     out.w.experts.n_embd = g.n_embd;
     out.w.experts.n_ff = g.n_ff;
     out.w.experts.n_expert = g.n_expert;
-    out.w.experts.stride = ebytes / (uint64_t) g.n_expert;
+    out.w.experts.stride_gate = e_gate_bytes / (uint64_t) g.n_expert;
+    out.w.experts.stride_up = e_up_bytes / (uint64_t) g.n_expert;
+    out.w.experts.stride_down = e_down_bytes / (uint64_t) g.n_expert;
 
     // the MoE half's weights
     out.w.moe.w_router = (const uint16_t*) ld.read(*router, Read::kMatBF16, g.n_expert, g.n_embd, err);
@@ -562,19 +568,18 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
         !put(s.moe.up, (uint64_t) g.n_ff * 4) || !put(s.moe.h16, (uint64_t) g.n_ff * 2) ||
         !put(s.moe.gate_logit, 4))
         return false;
-    // the routed experts: the raw bytes of ONE expert's three matrices, their FP16 image, and the projections'
-    // outputs.  `e_type` is the type every layer's experts are of - a file whose layers mix types would need a
-    // scratch per type, and none does.
-    uint32_t e_type = 0;
-    for (const Qwen4Layer& Ly : m.layers)
-        if (Ly.w.experts.type) {
-            e_type = Ly.w.experts.type;
-            break;
-        }
+    // los expertos ruteados: los bytes crudos de UN experto de cada una de sus tres matrices, su imagen
+    // FP16 y las salidas de las proyecciones.  Las TRES matrices pueden ser de TIPOS DISTINTOS (el artifact
+    // real trae gate y up de un tipo y down de otro), así que el crudo se talla con la rebanada MAS ANCHA de
+    // todas las capas y de las tres matrices: cada rebanada va en su offset (0, stride_gate,
+    // stride_gate + stride_up) y ninguna puede desbordar.
     const uint64_t elems = (uint64_t) g.n_embd * (uint64_t) g.n_ff;
     uint64_t raw = elems * 2;
-    int ep = 0, bp = 0;
-    if (strata::block_geometry(e_type, ep, bp) && ep > 0 && elems % (uint64_t) ep == 0) raw = elems / (uint64_t) ep * (uint64_t) bp;
+    for (const Qwen4Layer& Ly : m.layers) {
+        const ExpertWeights& ew = Ly.w.experts;
+        for (const uint64_t st : {ew.stride_gate, ew.stride_up, ew.stride_down})
+            if (st > raw) raw = st;
+    }
     // LOS PROYECTOS MIDE PARA UN GRUPO ENTERO.  El camino agrupado procesa un grupo de hasta B tokens con
     // un GEMM de tantas filas, así que gate/up/h/y son B filas; el camino de un token usa sólo la primera
     // fila y no cambia.  `s.experts.acc` es (B, n_embd) en el agrupado y (n_embd) en el de un token.
@@ -695,8 +700,10 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
 void alloc_expert_pool(Qwen4Model& m) {
     if (m.g.n_expert <= 0 || m.g.n_layers <= 0) return;
     const ExpertWeights& w = m.layers[0].w.experts;
-    if (w.stride == 0 || w.n_expert <= 0) return;
-    const uint64_t slot_bytes = 3ull * w.stride;
+    // el slot mide las TRES rebanadas sumadas: cada matriz trae su propio stride (las tres pueden ser de
+    // tipos distintos, así que sus bytes no son iguales)
+    if (w.n_expert <= 0 || w.slot_bytes() == 0) return;
+    const uint64_t slot_bytes = w.slot_bytes();
 
     // the budget, in bytes
     size_t free_bytes = 0, total_bytes = 0;

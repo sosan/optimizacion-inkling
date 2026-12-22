@@ -66,13 +66,15 @@ public:
 
     /// The device bytes of the expert (layer, expert), brought in if it is not resident.
     ///
-    /// `gate`, `up` and `down` are the host pointers to the expert's three matrices, each `stride` bytes
-    /// long, and they are copied into the slot contiguously - the same layout the dequantizer expects (gate,
-    /// then up, then down).
+    /// `gate`, `up` and `down` are the host pointers to the expert's three matrices and each is `stride_X`
+    /// bytes long: las tres pueden medir DISTINTO, porque el artifact real las trae de tipos distintos, así
+    /// que cada una trae SU stride.  Se copian al slot contiguamente - la misma disposición que espera el
+    /// desquantizador (gate, luego up, luego down), con up en `stride_gate` y down en
+    /// `stride_gate + stride_up`.  El slot tiene que medir las tres sumadas.
     ///
     /// Returns nullptr when the pool is off: the caller then falls back to copying into its own scratch.
     uint8_t* acquire(int layer, int expert, const uint8_t* gate, const uint8_t* up, const uint8_t* down,
-                     uint64_t stride, void* stream) {
+                     uint64_t stride_gate, uint64_t stride_up, uint64_t stride_down, void* stream) {
         if (!enabled()) return nullptr;
         if (layer < 0 || layer >= n_layers_ || expert < 0 || expert >= n_expert_) return nullptr;
         const size_t key = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
@@ -86,11 +88,11 @@ public:
         const int victim = pick_victim_();
         if (victim < 0) return nullptr;
         uint8_t* dst = slot_ptr(victim);
-        // the three matrices, contiguous, in the order the dequantizer reads them
-        copier_(dst, gate, (size_t) stride, stream);
-        copier_(dst + stride, up, (size_t) stride, stream);
-        copier_(dst + 2 * stride, down, (size_t) stride, stream);
-        bytes_copied_ += 3ull * (uint64_t) stride;
+        // las tres matrices, contiguas, en el orden en que las lee el desquantizador, cada una con su stride
+        copier_(dst, gate, (size_t) stride_gate, stream);
+        copier_(dst + stride_gate, up, (size_t) stride_up, stream);
+        copier_(dst + stride_gate + stride_up, down, (size_t) stride_down, stream);
+        bytes_copied_ += stride_gate + stride_up + stride_down;
         // the slot now holds this expert: the residency of the pair it used to hold is what has to be
         // cleared, and the pair is (layer, expert) - the layer matters, because the same expert id in
         // another layer is another expert.

@@ -536,6 +536,47 @@ bits de mantisa y BF16 tiene 8), así que el camino del tronco no cambia ni un b
 El `bind` acepta un tensor cuantizado para una lectura BF16, pero **no** un F32 ni un F16: sus bytes no
 son un float del ancho que el kernel lee.
 
+### Los expertos de una capa NO traen el mismo tipo los tres
+
+Ésta es la que más cara sale de no mirar.  Los tres `ffn_*_exps.weight` de una capa pueden venir de
+tipos distintos entre sí:
+
+```
+blk.0.ffn_gate_exps.weight  [2048, 512, 256]  IQ2_XXS
+blk.0.ffn_up_exps.weight    [2048, 512, 256]  IQ2_XXS
+blk.0.ffn_down_exps.weight  [512, 2048, 256]  IQ3_S
+```
+
+En el fichero IQ3_XXS **20 de las 41 capas** tienen gate/up de un tipo y down de otro.  Los tipos que
+aparecen repartidos por los roles son IQ1_M, IQ2_S, IQ2_XS, IQ2_XXS, IQ3_S, IQ3_XXS y Q4_K.
+
+`ExpertWeights` guardaba UN `stride` y UN `type` para los tres, con el comentario "they are one type in
+every artifact this engine reads": eso es falso en GSQ-RCO, y la carga lo convertsía en un rechazo
+explícito (`the routed experts' three tensors are of different types`) que habría matado el arranque justo
+después de los globales.
+
+Por eso el tipo y el stride son **por matriz**: el stride de cada una es `bytes de su tensor / n_expert`,
+el buffer crudo aloja las tres rebanadas en `0`, `stride_gate` y `stride_gate + stride_up`, el slot del
+pool es la suma de las tres, y el desquant se hace en TRES llamadas — una por tipo — en vez de la llamada
+única a `elems * 3` que suponía el tipo compartido.
+
+Y no era un detalle de tamaño, era una dirección mal: en `blk.0` los tres strides reales son
+
+| | tipo | bytes del tensor | bytes por experto |
+|---|---|---|---|
+| `ffn_gate_exps` | IQ2_XXS | 69 206 016 | **270 336** |
+| `ffn_up_exps` | IQ2_XXS | 69 206 016 | **270 336** |
+| `ffn_down_exps` | IQ3_S | 115 343 360 | **450 560** |
+
+Con un `stride` único (el de gate, 270 336) el experto `e` de `down` se leía en
+`down + e * 270336` cuando tiene que ser `down + e * 450560`, y además se copiaban 270 336 de sus 450 560
+bytes: cada experto de `down` habría sido un trozo equivocado del fichero, truncado. Eso no da un fallo
+ruidoso, da una salida plausible y equivocada — que es peor.
+
+Otra corrección que sale de lo mismo: el comentario de `ik2_qwen4_experts.cuh` dice que los tres son
+`{n_embd, n_ff, n_expert}`.  `down` es `[n_ff, n_embd, n_expert]`, como dice el layout del engine
+(`family_layout.hpp`).  El `stride` no se veía afectado porque se calcula de los bytes, no de las formas.
+
 ## La cabeza, por franjas
 
 La cabeza es la matriz de salida: **248320 filas de 2048**. Dequantizada a FP16 son **970 MiB** que se

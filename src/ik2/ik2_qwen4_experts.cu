@@ -84,7 +84,10 @@ void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWei
                           const int32_t* pair_slot, const float* weights, const uint16_t* x16, uint16_t* xg,
                           int32_t n_pairs, float* acc, ExpertScratch& s, ExpertPool* pool, int layer,
                           void* stream) {
-    if (!expert_type_supported(w.type)) return;   // (the caller checked; this is the belt to the braces)
+    // los TRES tipos, cada uno por su cuenta: el artifact real trae gate y up de un tipo y down de otro
+    if (!expert_type_supported(w.type_gate) || !expert_type_supported(w.type_up) ||
+        !expert_type_supported(w.type_down))
+        return;   // (the caller checked; this is the belt to the braces)
     const int64_t ne = g.n_embd, nff = g.n_ff;
     const uint64_t elems = (uint64_t) ne * (uint64_t) nff;
     const int threads = 256;
@@ -114,25 +117,30 @@ void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWei
         // does the copy, from the same host pointers, into its own slot.
         const uint8_t* raw = s.raw;
         if (pool) {
-            uint8_t* slot = pool->acquire(layer, e, w.gate + (uint64_t) e * w.stride,
-                                          w.up + (uint64_t) e * w.stride, w.down + (uint64_t) e * w.stride, w.stride,
-                                          stream);
+            uint8_t* slot = pool->acquire(layer, e, w.gate + (uint64_t) e * w.stride_gate,
+                                          w.up + (uint64_t) e * w.stride_up,
+                                          w.down + (uint64_t) e * w.stride_down, w.stride_gate, w.stride_up,
+                                          w.stride_down, stream);
             if (slot) raw = slot;
         }
         if (raw == s.raw) {
-            // no pool, or the pool is full: the expert's three quantized matrices, over as they are
-            cudaMemcpyAsync(s.raw, w.gate + (uint64_t) e * w.stride, w.stride, cudaMemcpyHostToDevice,
+            // no pool, or the pool is full: las tres matrices cuantizadas del experto, tal cual vienen, cada
+            // una con SU stride y en SU offset del crudo
+            cudaMemcpyAsync(s.raw, w.gate + (uint64_t) e * w.stride_gate, w.stride_gate, cudaMemcpyHostToDevice,
                             (cudaStream_t) stream);
-            cudaMemcpyAsync(s.raw + w.stride, w.up + (uint64_t) e * w.stride, w.stride, cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream);
-            cudaMemcpyAsync(s.raw + 2 * w.stride, w.down + (uint64_t) e * w.stride, w.stride, cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream);
+            cudaMemcpyAsync(s.raw + w.off_up(), w.up + (uint64_t) e * w.stride_up, w.stride_up,
+                            cudaMemcpyHostToDevice, (cudaStream_t) stream);
+            cudaMemcpyAsync(s.raw + w.off_down(), w.down + (uint64_t) e * w.stride_down, w.stride_down,
+                            cudaMemcpyHostToDevice, (cudaStream_t) stream);
         }
 
-        // and their FP16 image: gate, up, then down.  THE THREE ARE ONE CALL: the same type, and the raw
-        // buffer and the image both hold the three matrices contiguously, so one dequantization of three
-        // matrices' worth of elements is what the three calls did.
-        k::decode_f16((int) w.type, s.raw, (size_t) elems * 3, s.w, (cudaStream_t) stream);
+        // and their FP16 image: gate, up, then down.  SON TRES LLAMADAS, UNA POR TIPO: las tres matrices
+        // pueden ser de tipos distintos, así que cada rebanada se desquantiza con el suyo.  La imagen no
+        // cambia de tamaño - las tres miden `elems` elementos - así que el destino sigue siendo el mismo.
+        k::decode_f16((int) w.type_gate, raw, (size_t) elems, s.w, (cudaStream_t) stream);
+        k::decode_f16((int) w.type_up, raw + w.off_up(), (size_t) elems, s.w + elems, (cudaStream_t) stream);
+        k::decode_f16((int) w.type_down, raw + w.off_down(), (size_t) elems, s.w + 2 * elems,
+                      (cudaStream_t) stream);
 
         // the gate and up projections, over the group's rows
         k::gemm16(blas, s.w, (int) nff, (int) ne, xg + (int64_t) start * ne, n, s.gate, (int) nff);
@@ -153,7 +161,10 @@ void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWei
 void experts_run(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w, const int* ids, const float* weights,
                  int k, const float* x, const uint16_t* x16, ExpertScratch& s, ExpertPool* pool, int layer,
                  void* stream) {
-    if (!expert_type_supported(w.type)) return;   // (the caller checked; this is the belt to the braces)
+    // los TRES tipos, cada uno por su cuenta: el artifact real trae gate y up de un tipo y down de otro
+    if (!expert_type_supported(w.type_gate) || !expert_type_supported(w.type_up) ||
+        !expert_type_supported(w.type_down))
+        return;   // (the caller checked; this is the belt to the braces)
     const int64_t ne = g.n_embd, nff = g.n_ff;
     const uint64_t elems = (uint64_t) ne * (uint64_t) nff;
     const int threads = 256;
@@ -169,25 +180,29 @@ void experts_run(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w,
         // does the copy, from the same host pointers, into its own slot.
         const uint8_t* raw = s.raw;
         if (pool) {
-            uint8_t* slot = pool->acquire(layer, e, w.gate + (uint64_t) e * w.stride,
-                                          w.up + (uint64_t) e * w.stride, w.down + (uint64_t) e * w.stride, w.stride,
-                                          stream);
+            uint8_t* slot = pool->acquire(layer, e, w.gate + (uint64_t) e * w.stride_gate,
+                                          w.up + (uint64_t) e * w.stride_up,
+                                          w.down + (uint64_t) e * w.stride_down, w.stride_gate, w.stride_up,
+                                          w.stride_down, stream);
             if (slot) raw = slot;
         }
         if (raw == s.raw) {
-            // no pool, or the pool is full: the expert's three quantized matrices, over as they are
-            cudaMemcpyAsync(s.raw, w.gate + (uint64_t) e * w.stride, w.stride, cudaMemcpyHostToDevice,
+            // no pool, or the pool is full: las tres matrices cuantizadas del experto, tal cual vienen, cada
+            // una con SU stride y en SU offset del crudo
+            cudaMemcpyAsync(s.raw, w.gate + (uint64_t) e * w.stride_gate, w.stride_gate, cudaMemcpyHostToDevice,
                             (cudaStream_t) stream);
-            cudaMemcpyAsync(s.raw + w.stride, w.up + (uint64_t) e * w.stride, w.stride, cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream);
-            cudaMemcpyAsync(s.raw + 2 * w.stride, w.down + (uint64_t) e * w.stride, w.stride, cudaMemcpyHostToDevice,
-                            (cudaStream_t) stream);
+            cudaMemcpyAsync(s.raw + w.off_up(), w.up + (uint64_t) e * w.stride_up, w.stride_up,
+                            cudaMemcpyHostToDevice, (cudaStream_t) stream);
+            cudaMemcpyAsync(s.raw + w.off_down(), w.down + (uint64_t) e * w.stride_down, w.stride_down,
+                            cudaMemcpyHostToDevice, (cudaStream_t) stream);
         }
 
-        // and their FP16 image: gate, up, then down
-        k::decode_f16((int) w.type, raw, (size_t) elems, s.w, (cudaStream_t) stream);
-        k::decode_f16((int) w.type, raw + w.stride, (size_t) elems, s.w + elems, (cudaStream_t) stream);
-        k::decode_f16((int) w.type, raw + 2 * w.stride, (size_t) elems, s.w + 2 * elems, (cudaStream_t) stream);
+        // and their FP16 image: gate, up, then down - UNA LLAMADA POR TIPO, porque las tres matrices pueden
+        // ser de tipos distintos
+        k::decode_f16((int) w.type_gate, raw, (size_t) elems, s.w, (cudaStream_t) stream);
+        k::decode_f16((int) w.type_up, raw + w.off_up(), (size_t) elems, s.w + elems, (cudaStream_t) stream);
+        k::decode_f16((int) w.type_down, raw + w.off_down(), (size_t) elems, s.w + 2 * elems,
+                      (cudaStream_t) stream);
 
         // the gate and up projections
         k::gemm16(blas, s.w, (int) nff, (int) ne, x16, 1, s.gate, (int) nff);

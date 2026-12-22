@@ -5,11 +5,18 @@
 //
 //     blk.N.ffn_gate_exps.weight   shape {n_embd, n_ff, n_expert}
 //     blk.N.ffn_up_exps.weight     shape {n_embd, n_ff, n_expert}
-//     blk.N.ffn_down_exps.weight   shape {n_embd, n_ff, n_expert}
+//     blk.N.ffn_down_exps.weight   shape {n_ff, n_embd, n_expert}
 //
-// GGUF's ne[0] varies fastest, so an expert's slice is n_ff rows of n_embd CONTIGUOUS elements - the same
-// [out][in] layout with the input contiguous that every dense weight in this engine uses.  The three matrices
-// of one expert are therefore three equal-sized slices, `stride` bytes apart, of their own tensor.
+// GGUF's ne[0] varies fastest, so an expert's slice is the rows of its own shape CONTIGUOUS - the same
+// [out][in] layout with the input contiguous that every dense weight in this engine uses.  Gate and up are
+// n_ff rows of n_embd; down is n_embd rows of n_ff.  All three hold n_embd * n_ff elements, so their FP16
+// image is the same size for all three even when their QUANTIZED sizes are not: each slice is `stride_X`
+// bytes of its own tensor, where X is the matrix.
+//
+// LAS TRES PUEDEN SER DE TIPOS DISTINTOS.  El artifact real (Qwen4-35B-A3B-GSQ-RCO) las trae mezcladas: en
+// 20 de sus 41 capas gate y up son de un tipo (p.ej. IQ2_XXS) y down de otro (p.ej. IQ3_S).  Por eso cada
+// matriz lleva SU tipo y SU stride, y el buffer crudo las tres rebanadas va en 0, stride_gate y
+// stride_gate + stride_up.
 //
 // WHY THEY ARE NOT DECOMPRESSED ONCE.  The whole set is the model's size: 256 experts x 3 matrices x
 // (2048 x 512) elements is 18 GB of weights for Qwen4-35B-A3B, and its FP16 image would be 38 GB.  So the
@@ -56,14 +63,25 @@ struct ExpertWeights {
     const uint8_t* gate = nullptr;
     const uint8_t* up = nullptr;
     const uint8_t* down = nullptr;
-    // the bytes of ONE expert's matrix in each tensor
-    uint64_t stride = 0;
-    // the GGUF type of all three (they are one type in every artifact this engine reads)
-    uint32_t type = 0;
-    // the shapes: gate and up are [n_ff][n_embd], down is [n_embd][n_ff]
+    // los bytes de UN experto de CADA matriz: el de SU tipo, `tensor_bytes / n_expert` de cada tensor.
+    // Las tres no tienen por qué medir lo mismo: el artifact real trae gate y up de un tipo y down de otro.
+    uint64_t stride_gate = 0;
+    uint64_t stride_up = 0;
+    uint64_t stride_down = 0;
+    // el tipo GGUF de cada matriz, por separado: tampoco tienen por qué coincidir
+    uint32_t type_gate = 0;
+    uint32_t type_up = 0;
+    uint32_t type_down = 0;
+    // las formas: gate y up son [n_ff][n_embd], down es [n_embd][n_ff]
     int64_t n_embd = 0;
     int64_t n_ff = 0;
     int64_t n_expert = 0;
+
+    /// El tamaño del slot del pool y del buffer crudo: las tres rebanadas, cada una con SU stride.
+    uint64_t slot_bytes() const { return stride_gate + stride_up + stride_down; }
+    /// El offset de la rebanada de up y de down dentro de `raw`: gate en 0, up tras gate, down tras las dos.
+    uint64_t off_up() const { return stride_gate; }
+    uint64_t off_down() const { return stride_gate + stride_up; }
 };
 
 /// The scratch one layer's routed experts need.  It holds ONE expert's worth, because the experts are

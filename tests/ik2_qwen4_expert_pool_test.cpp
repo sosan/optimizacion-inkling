@@ -39,7 +39,8 @@ struct FakeDevice {
 int main() {
     // ---- a pool of 4 slots, 3 matrices of 64 bytes each
     const uint64_t stride = 64;
-    const uint64_t slot_bytes = 3 * stride;
+    // el slot es las TRES rebanadas sumadas: aquí las tres miden lo mismo, y más abajo miden distinto
+    const uint64_t slot_bytes = stride + stride + stride;
     FakeDevice dev;
     dev.reset(4 * slot_bytes);
     ExpertPool pool;
@@ -55,7 +56,7 @@ int main() {
     // ---- a miss brings the expert in, and the bytes land where they belong
     {
         uint8_t* p = pool.acquire(0, 3, host[3].data(), host[3].data() + stride, host[3].data() + 2 * stride, stride,
-                                  nullptr);
+                                  stride, stride, nullptr);
         check(p != nullptr, "the first acquire returns a slot");
         check(pool.misses() == 1 && pool.hits() == 0, "the first acquire is a miss");
         check(dev.copies == 3, "the expert arrives as three copies (gate, up, down)");
@@ -66,7 +67,7 @@ int main() {
     {
         const uint64_t copies = dev.copies;
         uint8_t* p = pool.acquire(0, 3, host[3].data(), host[3].data() + stride, host[3].data() + 2 * stride, stride,
-                                  nullptr);
+                                  stride, stride, nullptr);
         check(p != nullptr, "the second acquire returns the same slot");
         check(pool.hits() == 1, "the second acquire is a hit");
         check(dev.copies == copies, "a hit copies nothing");
@@ -76,7 +77,7 @@ int main() {
     {
         const uint64_t copies = dev.copies;
         uint8_t* p = pool.acquire(1, 3, host[8 + 3].data(), host[8 + 3].data() + stride,
-                                  host[8 + 3].data() + 2 * stride, stride, nullptr);
+                                  host[8 + 3].data() + 2 * stride, stride, stride, stride, nullptr);
         check(p != nullptr, "the expert of another layer comes in");
         check(pool.misses() == 2, "it is a miss: the layers do not share the residency");
         check(dev.copies == copies + 3, "it copies");
@@ -89,7 +90,7 @@ int main() {
     // ---- CLOCK: the slots fill up, and the eviction keeps the pool at its size
     for (int e = 0; e < 8; ++e) {
         uint8_t* p = pool.acquire(0, e, host[e].data(), host[e].data() + stride, host[e].data() + 2 * stride, stride,
-                                  nullptr);
+                                  stride, stride, nullptr);
         check(p != nullptr, "the pool fills up");
     }
     check(pool.resident() <= 4, "the pool never holds more than its slots");
@@ -112,16 +113,40 @@ int main() {
         ExpertPool off;
         off.init(2, 8, 0, slot_bytes, [&](void*, const void*, size_t, void*) {});
         check(!off.enabled(), "a pool without slots is off");
-        check(off.acquire(0, 0, host[0].data(), host[0].data(), host[0].data(), stride, nullptr) == nullptr,
+        check(off.acquire(0, 0, host[0].data(), host[0].data(), host[0].data(), stride, stride, stride, nullptr) ==
+                  nullptr,
               "an off pool returns null");
     }
 
     // ---- an expert out of range is refused, not written
     {
         const uint64_t copies = dev.copies;
-        check(pool.acquire(0, 99, host[0].data(), host[0].data(), host[0].data(), stride, nullptr) == nullptr,
+        check(pool.acquire(0, 99, host[0].data(), host[0].data(), host[0].data(), stride, stride, stride, nullptr) ==
+                  nullptr,
               "an expert out of range is refused");
         check(dev.copies == copies, "and nothing is copied");
+    }
+
+    // ---- LAS TRES MATRICES DE TIPOS DISTINTOS MIDEN DISTINTO.  El artifact real trae exactamente esto:
+    // gate y up de un tipo y down de otro, así que cada rebanada lleva SU stride, el slot es la suma de las
+    // tres y cada una cae en su offset del slot.
+    {
+        const uint64_t sg = 16, su = 32, sd = 64;
+        const uint64_t slot = sg + su + sd;
+        FakeDevice mixed;
+        mixed.reset(2 * slot);
+        ExpertPool mp;
+        mp.init(/*n_layers*/ 1, /*n_expert*/ 2, /*n_slots*/ 2, slot,
+                [&](void* d, const void* s, size_t n, void* st) { mixed.copy(d, s, n, st); });
+        mp.set_base(mixed.mem.data());
+        const std::vector<uint8_t> g(sg, 0x11), u(su, 0x22), d(sd, 0x33);
+        uint8_t* p = mp.acquire(0, 0, g.data(), u.data(), d.data(), sg, su, sd, nullptr);
+        check(p != nullptr, "the mixed expert comes in");
+        check(mixed.copies == 3, "it arrives as three copies, one per matrix");
+        check(mp.bytes_copied() == slot, "the slot is the THREE strides added up, not three times one");
+        check(std::memcmp(p, g.data(), (size_t) sg) == 0, "gate lands at offset 0");
+        check(std::memcmp(p + sg, u.data(), (size_t) su) == 0, "up lands after gate, at its own stride");
+        check(std::memcmp(p + sg + su, d.data(), (size_t) sd) == 0, "down lands after gate and up");
     }
 
     if (g_fail) {
