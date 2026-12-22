@@ -923,6 +923,14 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             m.owned.push_back(m.ple.normalized);
             m.owned.push_back(m.ple.scratch);
             cudaMemsetAsync(m.ple.history, 0, (uint64_t) n_hist * (uint64_t) hc_dim * 4, nullptr);
+            // la copia de la historia para el rollback de una ronda especulativa: el lote avanza la
+            // historia del PLE una vez por token, y esa historia NO vive en el arena recurrente.
+            if (cudaMalloc(&m.ple.history_shadow, (uint64_t) n_hist * (uint64_t) hc_dim * 4) != cudaSuccess) {
+                err = "the PLE block's rollback buffer could not be allocated";
+                return false;
+            }
+            m.owned.push_back(m.ple.history_shadow);
+            cudaMemsetAsync(m.ple.history_shadow, 0, (uint64_t) n_hist * (uint64_t) hc_dim * 4, nullptr);
             // la copia de host de las filas recogidas: la tabla se lee en host (el fichero esta mapeado)
             m.ple.rows_host = (float*) std::malloc((size_t) g.n_embd * sizeof(float));
             if (!m.ple.rows_host) {
@@ -1221,6 +1229,17 @@ bool qwen4_snapshot(Qwen4Model& m, void* stream) {
                         cs);
     // el estado del indexer de cada capa QSA
     for (Qwen4Layer& Ly : m.layers) snapshot_qsa_layer(m, Ly, stream);
+    // EL PLE, QUE VIVE FUERA DEL ARENA.  Su bloque lee la tabla, mezcla las filas en la pila y avanza la
+    // historia de su conv UNA VEZ POR TOKEN - y esa historia no esta en `state_arena`, asi que la copia de
+    // arriba no la cubre.  Sin esto una ronda rechazada dejaria el conv del PLE con B filas mas de las que
+    // el modelo acepto, y los tokens siguientes convolverian sobre filas que no existen.
+    // La ventana del hash (los dos predecesores) avanza igual: se guarda en el host.
+    if (m.ple.enabled && m.ple.history && m.ple.history_shadow) {
+        cudaMemcpyAsync(m.ple.history_shadow, m.ple.history,
+                        (uint64_t) m.g.ple_n_hist() * (uint64_t) m.g.hc_dim() * 4, cudaMemcpyDeviceToDevice, cs);
+        m.ple.prev_shadow[0] = m.ple.prev[0];
+        m.ple.prev_shadow[1] = m.ple.prev[1];
+    }
     return true;
 }
 
@@ -1246,6 +1265,13 @@ void qwen4_restore(Qwen4Model& m, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     if (m.state_arena && m.state_arena_bytes)
         cudaMemcpyAsync(m.state_arena, m.state_shadow, m.state_arena_bytes, cudaMemcpyDeviceToDevice, cs);
+    // el PLE, en el mismo orden: su historia vuelve al punto de partida y su ventana del hash tambien
+    if (m.ple.enabled && m.ple.history && m.ple.history_shadow) {
+        cudaMemcpyAsync(m.ple.history, m.ple.history_shadow,
+                        (uint64_t) m.g.ple_n_hist() * (uint64_t) m.g.hc_dim() * 4, cudaMemcpyDeviceToDevice, cs);
+        m.ple.prev[0] = m.ple.prev_shadow[0];
+        m.ple.prev[1] = m.ple.prev_shadow[1];
+    }
     if (m.R && m.R_shadow)
         cudaMemcpyAsync(m.R, m.R_shadow, (uint64_t) m.g.hc * (uint64_t) m.g.n_embd * 4, cudaMemcpyDeviceToDevice,
                         cs);
