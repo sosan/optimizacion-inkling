@@ -293,14 +293,16 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
 bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Layer& out, Loader& ld, std::string& err,
                 const std::string& prefix = "", bool qsa_override = false) {
     const std::string p = prefix.empty() ? ("blk." + std::to_string(l) + ".") : prefix;
-    // 16 fijos + 8 de la residual conectora (hc_attn/ffn × norm/down/up/inject)
-    const TensorView* t[24];
-    const char* names[24];
-    int n = 0;
+    // Los nombres SON VARIABLES y HABIAN en un array fijo de 24: 8 del MoE + 2 normas + el set de
+    // atencion (9 si la capa es GDN, 8 si es QSA) + 8 de la residual conectora.  Eso son 26 en una capa
+    // QSA y 27 en una GDN, asi que las ultimas entradas se escribian fuera del array - un desbordamiento
+    // de pila en la carga.  En la GDN pisaban `hc_ffn_down`, `hc_ffn_up` e `hc_ffn_inject`; en la QSA,
+    // `hc_ffn_up` e `hc_ffn_inject`.  Con un vector esto deja de poder pasar.
+    std::vector<const TensorView*> t;
+    std::vector<const char*> names;
     auto want = [&](const char* suffix) {
-        names[n] = suffix;
-        t[n] = nullptr;
-        ++n;
+        names.push_back(suffix);
+        t.push_back(nullptr);
     };
 
     // ---- the MoE half: every layer has one
@@ -350,8 +352,7 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         want("hc_ffn_up.weight");
         want("hc_ffn_inject.weight");
     }
-    const int want_n = n;
-    for (int i = 0; i < want_n; ++i) {
+    for (size_t i = 0; i < t.size(); ++i) {
         t[i] = src.find((p + names[i]).c_str());
         if (!t[i]) {
             err = "the file does not carry " + p + names[i];
