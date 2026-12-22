@@ -46,6 +46,11 @@ std::vector<Want> wants_for(bool qsa, const Geometry& g) {
     // ---- the shared expert's scalar gate: BF16, and the only 1-D tensor that is not F32.
     vec("ffn_gate_inp_shexp.weight", g.n_embd, Read::kVecBF16);
 
+    // ---- las dos normas de la capa.  La carga las leia (y nombraba la que faltase) pero ningun check
+    // las validaba, asi que un fichero con la forma equivocada pasaba el bind y salia mal en la GPU.
+    vec("attn_norm.weight", g.n_embd, Read::kVecF32);
+    vec("ffn_norm.weight", g.n_embd, Read::kVecF32);
+
     if (!qsa) {
         // ---- the GDN set.
         mat("attn_qkv.weight", g.n_embd, g.ssm_conv_channels, Read::kMatF16, true, false);

@@ -291,6 +291,8 @@ static void fill_gdn_layer(MapTensors& t, const Geometry& g, int64_t layer) {
     t.put(tensor_name(layer, "ffn_up_shexp.weight"), {g.n_embd, g.n_ff}, q);
     t.put(tensor_name(layer, "ffn_down_shexp.weight"), {g.n_ff, g.n_embd}, q);
     t.put(tensor_name(layer, "ffn_gate_inp_shexp.weight"), {g.n_embd}, kTypeBF16);
+    t.put(tensor_name(layer, "attn_norm.weight"), {g.n_embd}, kTypeF32);
+    t.put(tensor_name(layer, "ffn_norm.weight"), {g.n_embd}, kTypeF32);
     // the GDN set
     t.put(tensor_name(layer, "attn_qkv.weight"), {g.n_embd, g.ssm_conv_channels}, q);
     t.put(tensor_name(layer, "attn_gate.weight"), {g.n_embd, g.ssm_value_dim}, q);
@@ -319,6 +321,8 @@ static void fill_qsa_layer(MapTensors& t, const Geometry& g, int64_t layer) {
     t.put(tensor_name(layer, "ffn_up_shexp.weight"), {g.n_embd, g.n_ff}, q);
     t.put(tensor_name(layer, "ffn_down_shexp.weight"), {g.n_ff, g.n_embd}, q);
     t.put(tensor_name(layer, "ffn_gate_inp_shexp.weight"), {g.n_embd}, kTypeBF16);
+    t.put(tensor_name(layer, "attn_norm.weight"), {g.n_embd}, kTypeF32);
+    t.put(tensor_name(layer, "ffn_norm.weight"), {g.n_embd}, kTypeF32);
     // the QSA set
     t.put(tensor_name(layer, "attn_q.weight"), {g.n_embd, 2 * g.n_head * g.head_dim}, q);
     t.put(tensor_name(layer, "attn_k.weight"), {g.n_embd, g.n_head_kv * g.head_dim}, q);
