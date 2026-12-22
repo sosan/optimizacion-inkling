@@ -95,9 +95,27 @@ std::string tensor_name(int64_t layer, const char* suffix);
 /// require [2048, 10240]" are two different bugs and the message has to tell them apart.
 bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std::string& err);
 
+/// Como `check_layer`, pero el split es EXPLÍCITO y no el que deriva la geometría de `layer`.
+///
+/// Hacen falta: el bloque MTP vive en `n_layers`, que es la posición que le sigue al tronco, y
+/// `is_qsa(n_layers)` es falso mientras `qsa_interval` no divida a `n_layers + 1` - pero el bloque es, por
+/// construcción, una capa de atención completa.  Validarlo con el split derivado lo exigía como GDN y
+/// pedía un `attn_qkv.weight` que el bloque no trae.
+bool check_layer_as(const TensorSource& src, const Geometry& g, int64_t layer, bool qsa, std::string& err);
+
 /// `check_layer` over every trunk layer, plus the cross-layer properties: exactly the QSA layers at the right
 /// indices, every GDN layer having the GDN set, every QSA layer the QSA set.  Returns the first failure.
 bool check_all(const TensorSource& src, const Geometry& g, std::string& err);
+
+/// Los GLOBALES de la carga, que `check_all` no cubre: el embedding y la matriz de salida, la norma final o
+/// el mixer de hiper-conexiones de la salida.  Estaban escritos dentro de `qwen4_load`, junto a los
+/// cudaMalloc, y por eso un fichero con hiper-conexiones pedía `output_norm.weight` - que un modelo con hc
+/// no trae - sin que un test de host pudiera verlo.
+bool check_globals(const TensorSource& src, const Geometry& g, std::string& err);
+
+/// El bloque MTP: la capa `mtp_layer` (una capa de atencion completa mas, con prefijo normal) y sus seis
+/// pesos propios bajo "blk.<mtp_layer>.nextn.".  Igual que los globales, estaba dentro de la carga.
+bool check_mtp_block(const TensorSource& src, const Geometry& g, int64_t mtp_layer, std::string& err);
 
 /// True when `type` is a type the FP16 dequantizer understands (a plain F16/F32 or a block-quantized one).
 /// The engine's pack mixes quantized and plain tensors within one layer, so this is checked per tensor and

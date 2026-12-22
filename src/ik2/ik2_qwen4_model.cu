@@ -732,13 +732,20 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     m.batch.resize_pairs(m.batch_size);
 
     // ---- the embedding and the head
-    const TensorView* em = src.find("token_embd.weight");
-    const TensorView* on = src.find("output_norm.weight");
-    const TensorView* ow = src.find("output.weight");
-    if (!em || !on || !ow) {
-        err = "the file does not carry the embedding or the head";
+    //
+    // La comprobación está en `check_globals`, que vive en el bind: es la misma lista de nombres, formas y
+    // tipos que la carga lee, y desde ahí un test de host la puede correr contra el fichero real.  El load
+    // sólo busca y lee.
+    if (!check_globals(src, g, err)) {
+        if (err.empty()) err = "the file does not carry the embedding or the head";
         return false;
     }
+    const TensorView* em = src.find("token_embd.weight");
+    // La norma final y el mixer de hiper-conexiones son MUTUAMENTE EXCLUYENTES: un fichero con hc no trae
+    // `output_norm.weight`, trae `output_hc_norm.weight` (que se lee mas abajo), y su papel en la salida lo
+    // hace el `gr_read` del mixer final, que sustituye a la norma.
+    const TensorView* on = g.has_hyper_connections() ? nullptr : src.find("output_norm.weight");
+    const TensorView* ow = src.find("output.weight");
     uint64_t embd_bytes = 0;
     if (!tensor_bytes_of(*em, embd_bytes)) {
         err = "the embedding's type has no block geometry";
@@ -754,7 +761,8 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     }
 
     Loader ld;
-    m.out_norm = (float*) ld.read(*on, Read::kVecF32, g.n_embd, 1, err);
+    // sin hiper-conexiones no hay nada que sustituya a la norma, asi que se pide y se carga
+    m.out_norm = on ? (float*) ld.read(*on, Read::kVecF32, g.n_embd, 1, err) : nullptr;
     // ---- LA CABEZA, TROCEADA O ENTERA.
     //
     // La cabeza son 248320 filas de 2048.  Dequantizada a FP16 son 970 MiB que se quedan en la VRAM
@@ -796,21 +804,20 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         }
         m.owned.push_back(m.head);
     }
-    if (!m.out_norm) {
+    if (on && !m.out_norm) {
         if (err.empty()) err = "the final norm could not be loaded";
         return false;
     }
-    m.owned.push_back(m.out_norm);
+    if (m.out_norm) m.owned.push_back(m.out_norm);
 
     // ---- la residual conectora del mixer FINAL (output_hc_*), si la geometría la pide
+    // `check_globals` ya verificó los tres: nombres, formas y tipos.  La guarda de null es por el
+    // desreferenciado, no por un fallo esperado.
     if (g.hc > 0) {
         const TensorView* hnn = src.find("output_hc_norm.weight");
         const TensorView* hnd = src.find("output_hc_down.weight");
         const TensorView* hnu = src.find("output_hc_up.weight");
-        if (!hnn || !hnd || !hnu) {
-            err = "the geometry has hyper-connections but the file does not carry output_hc_*";
-            return false;
-        }
+        if (!hnn || !hnd || !hnu) return false;
         m.out_hc_norm = (float*) ld.read(*hnn, Read::kVecF32, g.hc_dim(), 1, err);
         m.out_hc_down = (const uint16_t*) ld.read(*hnd, Read::kMatBF16, g.hc_dim(), g.hc_lr, err);
         m.out_hc_up = (const uint16_t*) ld.read(*hnu, Read::kMatBF16, g.hc_lr, g.hc_dim(), err);
@@ -834,6 +841,12 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     // nextn, con sus propios pesos (bajo "blk.<trunk>.nextn.") y su propio estado.
     if (g.n_mtp_layers > 0) {
         const int64_t ml = g.n_layers;
+        // `check_mtp_block` verifica la capa y sus seis pesos propios: nombres, formas y tipos.  Vive en el
+        // bind para que un test de host lo pueda correr contra el fichero real; el load sólo busca y lee.
+        if (!check_mtp_block(src, g, ml, err)) {
+            if (err.empty()) err = "the MTP block: the file does not carry its nextn.* weights";
+            return false;
+        }
         // La capa del bloque: sus tensores llevan el prefijo NORMAL ("blk.<n>."), como cualquier otra capa.
         // El prefijo "nextn." es solo de los SEIS pesos propios del bloque (eh_proj, las dos normas y el
         // mixer de cabeza): el fichero los lista asi, pero la capa es una capa mas.
@@ -849,65 +862,7 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         const TensorView* hcn = src.find(mp + "hc_head_norm.weight");
         const TensorView* hcd = src.find(mp + "hc_head_down.weight");
         const TensorView* hcu = src.find(mp + "hc_head_up.weight");
-        if (!eh || !en || !hn || !hcn || !hcd || !hcu) {
-            err = "the MTP block: the file does not carry its nextn.* weights";
-            return false;
-        }
-        // las formas: el bloque se lee fuera del bind (lleva prefijo), asi que su check es aqui.  En orden
-        // GGUF (dim 0 = la mas rapida): eh_proj [2*n_embd, n_embd], hc_head_down [hc_dim, hc_lr],
-        // hc_head_up [hc_lr, hc_dim], y las tres normas en 1-D.
-        {
-            auto shape_of = [&](const TensorView* t) {
-                std::string s = "[";
-                for (size_t i = 0; i < t->shape.size(); ++i)
-                    s += (i ? ", " : "") + std::to_string(t->shape[i]);
-                return s + "]";
-            };
-            auto want_2d = [&](const TensorView* t, const char* nm, int64_t d0, int64_t d1) {
-                if (t->shape.size() != 2 || t->shape[0] != d0 || t->shape[1] != d1) {
-                    err = std::string("the MTP block: ") + nm + " has shape " + shape_of(t) + ", it needs [" +
-                          std::to_string(d0) + ", " + std::to_string(d1) + "]";
-                    return false;
-                }
-                return true;
-            };
-            auto want_1d = [&](const TensorView* t, const char* nm, int64_t n) {
-                if (t->shape.size() != 1 || t->shape[0] != n) {
-                    err = std::string("the MTP block: ") + nm + " has shape " + shape_of(t) + ", it needs [" +
-                          std::to_string(n) + "]";
-                    return false;
-                }
-                return true;
-            };
-            if (!want_2d(eh, "nextn.eh_proj.weight", 2 * g.n_embd, g.n_embd) ||
-                !want_1d(en, "nextn.enorm.weight", g.n_embd) ||
-                !want_1d(hn, "nextn.hnorm.weight", g.hc_dim()) ||
-                !want_1d(hcn, "nextn.hc_head_norm.weight", g.hc_dim()) ||
-                !want_2d(hcd, "nextn.hc_head_down.weight", g.hc_dim(), g.hc_lr) ||
-                !want_2d(hcu, "nextn.hc_head_up.weight", g.hc_lr, g.hc_dim()))
-                return false;
-            // los tipos: las tres normas son F32 (un gamma), eh_proj se lee como FP16 (el GEMM) y las dos
-            // matrices del mixer como BF16.  Un tensor cuantizado vale para las matrices (el Loader lo
-            // dequantiza); para una norma, no: su ancho tiene que ser el que el kernel lee.
-            auto want_type = [&](const TensorView* t, const char* nm, bool f32, bool bf16_or_quant, bool fp16_or_quant) {
-                const bool ok = f32 ? (t->type == 0)
-                                    : (bf16_or_quant ? (t->type == 30 || is_block_quantized(t->type))
-                                                     : (t->type == 1 || is_block_quantized(t->type)));
-                if (!ok) {
-                    err = std::string("the MTP block: ") + nm + " has type " + std::to_string(t->type) +
-                          ", which its reader does not take";
-                    return false;
-                }
-                return true;
-            };
-            if (!want_type(en, "nextn.enorm.weight", true, false, false) ||
-                !want_type(hn, "nextn.hnorm.weight", true, false, false) ||
-                !want_type(hcn, "nextn.hc_head_norm.weight", true, false, false) ||
-                !want_type(eh, "nextn.eh_proj.weight", false, false, true) ||
-                !want_type(hcd, "nextn.hc_head_down.weight", false, true, false) ||
-                !want_type(hcu, "nextn.hc_head_up.weight", false, true, false))
-                return false;
-        }
+        if (!eh || !en || !hn || !hcn || !hcd || !hcu) return false;  // check_mtp_block ya los verificó
         m.mtp_w.eh_proj = (const uint16_t*) ld.read(*eh, Read::kMatF16, 2 * g.n_embd, g.n_embd, err);
         m.mtp_w.enorm = (const float*) ld.read(*en, Read::kVecF32, g.n_embd, 1, err);
         m.mtp_w.hnorm = (const float*) ld.read(*hn, Read::kVecF32, g.hc_dim(), 1, err);

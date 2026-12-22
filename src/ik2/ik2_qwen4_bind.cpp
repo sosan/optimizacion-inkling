@@ -117,53 +117,76 @@ namespace {
 bool bf16_convertible(uint32_t type) {
     return type == kTypeBF16 || type == kTypeF32 || is_block_quantized(type);
 }
+
+/// La comprobación de UN tensor pedido: el nombre está, su forma es la que el consumidor lee, y su tipo es
+/// una forma que el cargador puede entregar en esa forma.  La forma primero, porque es lo que un
+/// convertidor erra; el tipo después, porque es el ancho que un tipo equivocado corrompe.
+///
+/// Está en un solo sitio a propósito: el tronco, el PLE, los globales y el bloque MTP piden los mismos
+/// `Want`, y cada uno con su propia copia era por donde se colaba la diferencia (los globales exigían BF16
+/// a un F32 que el cargador convierte, y el PLE no comprobaba el F16 de su conv).
+bool check_want(const TensorSource& src, const std::string& name, const Want& w, std::string& err) {
+    const TensorView* t = src.find(name);
+    if (!t) {
+        err = "missing " + name;
+        return false;
+    }
+    const bool one_d = w.read == Read::kVecF32 || w.read == Read::kVecBF16;
+    if (one_d) {
+        if (t->shape.size() != 1 || (int64_t) t->shape[0] != w.n_out) {
+            err = name + " has shape " + shape_text(t->shape) + ", the kernels require [" +
+                  std::to_string(w.n_out) + "]";
+            return false;
+        }
+    } else if (t->shape.size() != 2 || (int64_t) t->shape[0] != w.n_in || (int64_t) t->shape[1] != w.n_out) {
+        err = name + " has shape " + shape_text(t->shape) + ", the kernels require " +
+              shape_text(w.n_in, w.n_out);
+        return false;
+    }
+    switch (w.read) {
+    case Read::kMatF16:
+        // BF16 se acepta porque el cargador lo CONVIERTE (decode_f16 -> f2h(decode_value)), no lo copia
+        // como bits: los GSQ-RCO traen las K y las V de las capas QSA en BF16.
+        if (!is_readable_type(t->type)) {
+            err = name + " has type " + std::to_string(t->type) + ", which no reader understands";
+            return false;
+        }
+        break;
+    case Read::kMatBF16:
+    case Read::kVecBF16:
+        // El kernel lee bits BF16.  BF16 nativo se copia tal cual; cualquier tipo que el cargador sabe
+        // dequantizar (los hc_* del tronco en Q8_0, la cabeza del MTP en Q4_K, los F32 de los GSQ-RCO) se
+        // convierte en el load a esa misma forma.
+        if (!bf16_convertible(t->type)) {
+            err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
+            return false;
+        }
+        break;
+    case Read::kMatF32:
+    case Read::kVecF32:
+        if (t->type != kTypeF32) {
+            err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F32";
+            return false;
+        }
+        break;
+    case Read::kMatHalf:
+        // F16 o BF16 bits, tal cual: el consumidor pregunta cual.  (El PLE es el unico que lo usa.)
+        if (t->type != 1 && t->type != kTypeBF16 && !is_block_quantized(t->type)) {
+            err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F16 or BF16";
+            return false;
+        }
+        break;
+    }
+    return true;
+}
 }  // namespace
 
 bool check_ple(const TensorSource& src, const Geometry& g, std::string& err) {
     for (const Want& w : ple_wants_for(g)) {
         const std::string name = tensor_name(g.ple_layer, w.suffix);
-        const TensorView* t = src.find(name);
-        if (!t) {
-            err = "the PLE: missing " + name;
+        if (!check_want(src, name, w, err)) {
+            err = "the PLE: " + err;
             return false;
-        }
-        if (w.read == Read::kVecF32) {
-            if (t->shape.size() != 1 || (int64_t) t->shape[0] != w.n_out) {
-                err = name + " has shape " + shape_text(t->shape) + ", the kernels require [" +
-                      std::to_string(w.n_out) + "]";
-                return false;
-            }
-        } else {
-            if (t->shape.size() != 2 || (int64_t) t->shape[0] != w.n_in ||
-                (int64_t) t->shape[1] != w.n_out) {
-                err = name + " has shape " + shape_text(t->shape) + ", the kernels require " +
-                      shape_text(w.n_in, w.n_out);
-                return false;
-            }
-        }
-        switch (w.read) {
-        case Read::kMatBF16:
-            if (!bf16_convertible(t->type)) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
-                return false;
-            }
-            break;
-        case Read::kMatHalf:
-            // F16 or BF16 bits, verbatim: the conv's kernel is read as half bits and the CONSUMER asks
-            // which half it is.
-            if (t->type != 1 && t->type != kTypeBF16 && !is_block_quantized(t->type)) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F16 or BF16";
-                return false;
-            }
-            break;
-        case Read::kVecF32:
-            if (t->type != kTypeF32) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F32";
-                return false;
-            }
-            break;
-        default:
-            break;
         }
     }
     return true;
@@ -190,81 +213,70 @@ bool is_block_quantized(uint32_t type) {
     return elems > 1;
 }
 
-bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std::string& err) {
-    const bool qsa = g.is_qsa(layer);
+bool check_layer_as(const TensorSource& src, const Geometry& g, int64_t layer, bool qsa, std::string& err) {
     for (const Want& w : layer_wants_for(g, qsa)) {
         const std::string name = tensor_name(layer, w.suffix);
-        const TensorView* t = src.find(name);
-        if (!t) {
-            err = "layer " + std::to_string(layer) + ": missing " + name;
+        if (!check_want(src, name, w, err)) {
+            err = "layer " + std::to_string(layer) + ": " + err;
             return false;
         }
-        // the shape first: it is the thing a converter gets wrong.
-        if (w.read == Read::kVecF32 || w.read == Read::kVecBF16) {
-            if (t->shape.size() != 1 || (int64_t) t->shape[0] != w.n_out) {
-                err = name + " has shape " + shape_text(t->shape) + ", the kernels require [" +
-                      std::to_string(w.n_out) + "]";
-                return false;
-            }
-        } else {
-            if (t->shape.size() != 2 || (int64_t) t->shape[0] != w.n_in ||
-                (int64_t) t->shape[1] != w.n_out) {
-                err = name + " has shape " + shape_text(t->shape) + ", the kernels require " +
-                      shape_text(w.n_in, w.n_out);
-                return false;
-            }
-        }
-        // then the type: the width a consumer reads it at is what a wrong type corrupts.
-        switch (w.read) {
-        case Read::kMatF16:
-            // BF16 is allowed because the loader CONVERTS it (decode_f16 -> f2h(decode_value)), it is not
-            // copied as bits: the GSQ-RCO files carry the QSA layers' K and V as BF16, and the engine's own
-            // layout table leaves those kinds to be deduced from the file.
-            if (!is_readable_type(t->type)) {
-                err = name + " has type " + std::to_string(t->type) + ", which no reader understands";
-                return false;
-            }
-            break;
-        case Read::kMatBF16:
-            // El kernel lee bits BF16.  Un tensor BF16 nativo se copia tal cual; cualquier otro tipo que
-            // el cargador sabe dequantizar (los hc_* del tronco en Q8_0, la cabeza del MTP en Q4_K, y los
-            // F32 de los ficheros GSQ-RCO) se convierte en el load a esa misma forma.
-            if (!bf16_convertible(t->type)) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
-                return false;
-            }
-            break;
-        case Read::kMatF32:
-            if (t->type != kTypeF32) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F32";
-                return false;
-            }
-            break;
-        case Read::kVecF32:
-            if (t->type != kTypeF32) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F32";
-                return false;
-            }
-            break;
-        case Read::kVecBF16:
-            // Igual que kMatBF16: el cargador convierte.  Los GSQ-RCO traen el gate del experto
-            // compartido en F32, y el empaquetador del motor lo pasa a BF16 (exacto, porque sus valores
-            // ya lo son: los 2048 de blk.0 lo cumplen), asi que el F32 es una forma aceptable.
-            if (!bf16_convertible(t->type)) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as BF16";
-                return false;
-            }
-            break;
-        case Read::kMatHalf:
-            // F16 o BF16 bits, tal cual: el consumidor pregunta cual.  (El PLE es el unico que lo usa, y
-            // el suyo lo comprueba en check_ple.)
-            if (t->type != 1 && t->type != kTypeBF16 && !is_block_quantized(t->type)) {
-                err = name + " is type " + std::to_string(t->type) + ", the kernels read it as F16 or BF16";
-                return false;
-            }
-            break;
-        }
     }
+    return true;
+}
+
+bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std::string& err) {
+    return check_layer_as(src, g, layer, g.is_qsa(layer), err);
+}
+
+bool check_globals(const TensorSource& src, const Geometry& g, std::string& err) {
+    // El orden de las formas es el del fichero (dim 0 = la mas rapida): el embedding y la matriz de salida
+    // son [n_embd, n_vocab].
+    const Want em{"token_embd.weight", Read::kMatF16, g.n_embd, g.n_vocab, false, false};
+    if (!check_want(src, em.suffix, em, err)) return false;
+
+    const Want ow{"output.weight", Read::kMatF16, g.n_embd, g.n_vocab, false, false};
+    if (!check_want(src, ow.suffix, ow, err)) return false;
+
+    // La norma final y el mixer de hiper-conexiones son MUTUAMENTE EXCLUYENTES: con hc, el gr_read del
+    // mixer final sustituye a la norma y el fichero no trae `output_norm.weight`.
+    if (g.hc > 0) {
+        const Want hn{"output_hc_norm.weight", Read::kVecF32, 0, g.hc_dim(), false, false};
+        if (!check_want(src, hn.suffix, hn, err)) return false;
+        const Want hd{"output_hc_down.weight", Read::kMatBF16, g.hc_dim(), g.hc_lr, false, false};
+        if (!check_want(src, hd.suffix, hd, err)) return false;
+        const Want hu{"output_hc_up.weight", Read::kMatBF16, g.hc_lr, g.hc_dim(), false, false};
+        if (!check_want(src, hu.suffix, hu, err)) return false;
+    } else {
+        const Want on{"output_norm.weight", Read::kVecF32, 0, g.n_embd, false, false};
+        if (!check_want(src, on.suffix, on, err)) return false;
+    }
+    return true;
+}
+
+bool check_mtp_block(const TensorSource& src, const Geometry& g, int64_t mtp_layer, std::string& err) {
+    // La capa del bloque es UNA CAPA MAS, de atencion completa: sus tensores llevan el prefijo normal
+    // ("blk.<n>.") y el set de una capa QSA.  El prefijo "nextn." es SOLO de los seis pesos propios.
+    //
+    // El split es explicito (no `g.is_qsa(mtp_layer)`): el bloque vive en la posicion `n_layers`, y esa
+    // posicion sólo cae en el intervalo de atención completa si el intervalo divide a `n_layers + 1`.
+    if (!check_layer_as(src, g, mtp_layer, /*qsa=*/true, err)) {
+        err = "the MTP block: " + err;
+        return false;
+    }
+    // Sus seis pesos propios.  El nombre completo es "blk.<n>.nextn.<suffix>": `tensor_name` lo compone,
+    // y el sufijo es el que sigue a "blk.<n>.".
+    const Want eh{"nextn.eh_proj.weight", Read::kMatF16, 2 * g.n_embd, g.n_embd, false, false};
+    if (!check_want(src, tensor_name(mtp_layer, eh.suffix), eh, err)) return false;
+    const Want en{"nextn.enorm.weight", Read::kVecF32, 0, g.n_embd, false, false};
+    if (!check_want(src, tensor_name(mtp_layer, en.suffix), en, err)) return false;
+    const Want hn{"nextn.hnorm.weight", Read::kVecF32, 0, g.hc_dim(), false, false};
+    if (!check_want(src, tensor_name(mtp_layer, hn.suffix), hn, err)) return false;
+    const Want hcn{"nextn.hc_head_norm.weight", Read::kVecF32, 0, g.hc_dim(), false, false};
+    if (!check_want(src, tensor_name(mtp_layer, hcn.suffix), hcn, err)) return false;
+    const Want hcd{"nextn.hc_head_down.weight", Read::kMatBF16, g.hc_dim(), g.hc_lr, false, false};
+    if (!check_want(src, tensor_name(mtp_layer, hcd.suffix), hcd, err)) return false;
+    const Want hcu{"nextn.hc_head_up.weight", Read::kMatBF16, g.hc_lr, g.hc_dim(), false, false};
+    if (!check_want(src, tensor_name(mtp_layer, hcu.suffix), hcu, err)) return false;
     return true;
 }
 

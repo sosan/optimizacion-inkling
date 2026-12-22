@@ -131,6 +131,13 @@ struct PleState {
     PleTable table;
     // la ventana del hash: los dos predecesores, el mas antiguo primero
     int32_t prev[2] = {-1, -1};
+    // ---- el estado de una ronda especulativa, para devolver el bloque atras
+    // El lote del PLE avanza la historia de la conv y la ventana del hash UNA VEZ POR TOKEN (B de las dos).
+    // Una ronda rechazada dejaria el bloque avanzando B pasos sin haberlo hecho el modelo, y los tokens
+    // siguientes se calcularian con una conv sobre filas que no existen.  Esas dos cosas viven aparte del
+    // arena recurrente (la copia de `qwen4_snapshot`), asi que tienen su propia copia.
+    float* history_shadow = nullptr;   ///< (n_hist, hc_dim) la historia antes de la ronda
+    int32_t prev_shadow[2] = {-1, -1};  ///< la ventana del hash antes de la ronda
 };
 
 struct Qwen4Model {

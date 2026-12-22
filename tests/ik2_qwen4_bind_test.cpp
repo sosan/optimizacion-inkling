@@ -23,6 +23,17 @@ static int g_fails = 0;
         }                                                                                \
     } while (0)
 
+// Como CHECK, pero dice POR QUE falló una comprobación que devuelve un mensaje: sin el mensaje de `err`
+// un fallo aquí es un número de línea y nada más.
+#define CHECK_MSG(cond, why)                                                             \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::printf("FAIL %s:%d: %s\n  -> %s\n", __FILE__, __LINE__, #cond,            \
+                        (std::string(why)).c_str());                                        \
+            ++g_fails;                                                                   \
+        }                                                                                \
+    } while (0)
+
 // ---- a metadata source over a map.
 struct MapMeta final : MetaSource {
     std::map<std::string, strata::MetaValue> m;
@@ -449,6 +460,95 @@ static void test_binding_rejects_a_qsa_tensor_on_a_gdn_layer() {
     CHECK(check_layer(t, g, 0, err));
 }
 
+// ---- los globales y el bloque MTP.
+//
+// Los dos se cargaban DENTRO de `qwen4_load`, junto a los cudaMalloc, y por eso ningún test de host los
+// veía: un fichero con hiper-conexiones pedía `output_norm.weight` - que un modelo con hc no trae - y sólo
+// se enteraba en la máquina con la GPU.  Ahora viven en el bind y estos dos casos son su comprobación.
+
+static void test_globals_with_hyper_connections_do_not_ask_for_the_final_norm() {
+    const Geometry g = small_geometry();
+    MapTensors t;
+    // el fichero real de GSQ-RCO: con hc no hay `output_norm.weight`, hay el mixer de la cabeza
+    t.put("token_embd.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    t.put("output.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    t.put("output_hc_norm.weight", {g.hc_dim()}, kTypeF32);
+    t.put("output_hc_down.weight", {g.hc_dim(), g.hc_lr}, kTypeBF16);
+    t.put("output_hc_up.weight", {g.hc_lr, g.hc_dim()}, kTypeBF16);
+    std::string err;
+    CHECK_MSG(check_globals(t, g, err), err);
+    CHECK(err.empty());
+}
+
+static void test_globals_without_hyper_connections_ask_for_the_final_norm() {
+    Geometry g = small_geometry();
+    g.hc = 0;
+    MapTensors t;
+    t.put("token_embd.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    t.put("output.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    t.put("output_norm.weight", {g.n_embd}, kTypeF32);
+    std::string err;
+    CHECK_MSG(check_globals(t, g, err), err);
+
+    // y al revés: sin hc, el mixer de la cabeza sobra y la norma es lo que se exige
+    t.m.erase("output_norm.weight");
+    err.clear();
+    CHECK_MSG(!check_globals(t, g, err), err);
+    CHECK(err.find("output_norm.weight") != std::string::npos);
+}
+
+static void test_globals_name_the_tensor_they_miss() {
+    const Geometry g = small_geometry();
+    MapTensors t;
+    t.put("output.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    std::string err;
+    CHECK(!check_globals(t, g, err));
+    CHECK(err.find("token_embd.weight") != std::string::npos);
+}
+
+/// El bloque MTP: la capa (con prefijo normal, set QSA) y sus seis pesos propios bajo "nextn.".
+static void fill_mtp_block(MapTensors& t, const Geometry& g, int64_t ml) {
+    fill_qsa_layer(t, g, ml);
+    const uint32_t q = 12;
+    const char* p = "nextn.";
+    t.put(tensor_name(ml, "nextn.eh_proj.weight"), {2 * g.n_embd, g.n_embd}, q);
+    t.put(tensor_name(ml, "nextn.enorm.weight"), {g.n_embd}, kTypeF32);
+    t.put(tensor_name(ml, "nextn.hnorm.weight"), {g.hc_dim()}, kTypeF32);
+    t.put(tensor_name(ml, "nextn.hc_head_norm.weight"), {g.hc_dim()}, kTypeF32);
+    t.put(tensor_name(ml, "nextn.hc_head_down.weight"), {g.hc_dim(), g.hc_lr}, q);
+    t.put(tensor_name(ml, "nextn.hc_head_up.weight"), {g.hc_lr, g.hc_dim()}, q);
+    (void) p;
+}
+
+static void test_mtp_block_is_checked_as_a_layer_plus_its_six() {
+    const Geometry g = small_geometry();
+    MapTensors t;
+    fill_mtp_block(t, g, g.n_layers);
+    std::string err;
+    CHECK_MSG(check_mtp_block(t, g, g.n_layers, err), err);
+    CHECK(err.empty());
+
+    // le falta uno de los seis: se nombra, y es el nombre COMPLETO (con "blk.<n>.nextn.")
+    t.m.erase(tensor_name(g.n_layers, "nextn.hc_head_down.weight"));
+    err.clear();
+    CHECK_MSG(!check_mtp_block(t, g, g.n_layers, err), err);
+    CHECK(err.find(tensor_name(g.n_layers, "nextn.hc_head_down.weight")) != std::string::npos);
+
+    // y le falta la CAPA: el mensaje dice que es el bloque
+    fill_mtp_block(t, g, g.n_layers);
+    t.m.erase(tensor_name(g.n_layers, "attn_q.weight"));
+    err.clear();
+    CHECK(!check_mtp_block(t, g, g.n_layers, err));
+    CHECK(err.find("the MTP block") != std::string::npos);
+
+    // una forma errónea de eh_proj se distingue de la ausencia
+    fill_mtp_block(t, g, g.n_layers);
+    t.put(tensor_name(g.n_layers, "nextn.eh_proj.weight"), {g.n_embd, g.n_embd}, 12);
+    err.clear();
+    CHECK_MSG(!check_mtp_block(t, g, g.n_layers, err), err);
+    CHECK(err.find("has shape") != std::string::npos);
+}
+
 int main() {
     test_geometry_reads_and_derives();
     test_geometry_requires_the_identity_keys();
@@ -460,6 +560,10 @@ int main() {
     test_binding_names_a_wrong_shape();
     test_binding_types_the_loader_can_convert();
     test_binding_rejects_a_qsa_tensor_on_a_gdn_layer();
+    test_globals_with_hyper_connections_do_not_ask_for_the_final_norm();
+    test_globals_without_hyper_connections_ask_for_the_final_norm();
+    test_globals_name_the_tensor_they_miss();
+    test_mtp_block_is_checked_as_a_layer_plus_its_six();
     if (g_fails) {
         std::printf("%d checks failed\n", g_fails);
         return 1;
