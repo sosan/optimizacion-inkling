@@ -27,6 +27,35 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  host-tests:
+    name: Host tests (no GPU)
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.8.0-devel-ubuntu24.04
+
+    steps:
+      - name: Install build dependencies
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y build-essential cmake ninja-build git ca-certificates
+
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Configure (root project, host tests)
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          cmake -S . -B build-tests -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build host tests
+        run: cmake --build build-tests --target ik2_host_tests -j "$(nproc)"
+
+      - name: Run ctest
+        run: ctest --test-dir build-tests --output-on-failure
+
   build-inkling:
     name: inkling-custom-engine Ubuntu CUDA ${{ inputs.cuda_arch }} (${{ github.ref_name }})
     runs-on: ubuntu-24.04

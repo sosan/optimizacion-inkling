@@ -409,3 +409,15 @@ add_executable(ik2_qwen4_moe_test tests/ik2_qwen4_moe_test.cpp)
 target_include_directories(ik2_qwen4_moe_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_moe_test COMMAND ik2_qwen4_moe_test)
+
+# Todos los tests de host como UN solo target de compilacion, para que CI (y un
+# `cmake --build build --target ik2_host_tests` local) los compile sin construir el motor ni los kernels
+# CUDA: los tests son C++ de host, sin GPU, sin modelo y sin red.  `ctest` los ejecuta despues.
+add_custom_target(ik2_host_tests DEPENDS
+  ik2_tier_test ik2_kv_test ik2_weights_test ik2_edit_test ik2_gpu_test
+  ik2_drafter_test ik2_sealkv_test ik2_dflash2_test ik2_qwen4_gdn_test ik2_iq_types_test
+  ik2_kq_types_test ik2_qwen4_layer_test ik2_qwen4_ple_table_test ik2_qwen4_ple_test ik2_bpe_test
+  ik2_qwen4_prefill_test ik2_qwen4_chunk_equiv_test ik2_qwen4_moe_group_test ik2_qwen4_head_test
+  ik2_qwen4_qsa_batch_test ik2_qwen4_expert_pool_test ik2_qwen4_sample_test ik2_qwen4_mtp_test
+  ik2_qwen4_proj_test ik2_qwen4_bind_test ik2_qwen4_guard_test ik2_version_test ik2_qwen4_state_test
+  ik2_qwen4_qsa_test ik2_qwen4_moe_test)
