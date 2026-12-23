@@ -7,23 +7,15 @@ Esto es el camino completo, desde cero, con lo que hay en este repositorio.
 El binario está en un *release* (los *assets* de un release se descargan sin token; los de un run de
 Actions, no).
 
-El workflow *Publish release* publica un release por build, con el tag
-`inkling-custom-engine-linux-<id del run>`.  El del último build sale con
-`curl`, que no hace falta instalar nada:
-
-```bash
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$(
-  curl -s https://api.github.com/repos/sosan/optimizacion-inkling/releases?per_page=20 \
-    | grep -o '"tag_name": *"inkling-custom-engine-linux-[0-9]*"' \
-    | grep -o '[0-9]*"' | tr -d '"' | sort -n | tail -1 | sed 's/^/inkling-custom-engine-linux-/')
-```
+Cada build tiene su release con un tag fijo, así que el comando de abajo es reproducible: no hay
+que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  El de la ultima tanda de arreglos (59df05aad).
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.3.0-qwen4-port-59df05aad
+# Tag fijo: reproducible.  def1b9438 trae --check.
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.3.1-qwen4-port-def1b9438
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.3.0-qwen4-port-59df05aad-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.3.1-qwen4-port-def1b9438-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
