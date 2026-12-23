@@ -122,15 +122,21 @@ bool read_geometry(const MetaSource& src, Geometry& g, std::string& err) {
     // process down with SIGFPE.  The count is checked by the reader above; the VALUES are checked here, so
     // the file is refused with a message instead of crashing on the first token.  The end of the last head
     // must also fit the row index the hash produces (a uint32), and stay inside the table.
-    for (int h = 0; h < g.ple_n_heads(); ++h) {
-        if (g.ple_head_vocab[h] == 0) {
-            err = p + "the PLE: ple.head_vocab_sizes[" + std::to_string(h) + "] is 0";
-            return false;
-        }
-        if (g.ple_head_offset[h] > UINT32_MAX - g.ple_head_vocab[h]) {
-            err = p + "the PLE: head " + std::to_string(h) + " ends past the row index range (offset " +
-                  std::to_string(g.ple_head_offset[h]) + " + vocab " + std::to_string(g.ple_head_vocab[h]) + ")";
-            return false;
+    //
+    // ONLY WHEN THE PLE IS ON: `ple.layer_multipliers[0] == 0` is a file with no hash at all (the block is
+    // skipped, see `has_ple`), so its absent offsets/vocabs are not an error - the keys read as zeros and
+    // the loop below would refuse a perfectly valid file.
+    if (g.ple_mult[0] != 0) {
+        for (int h = 0; h < g.ple_n_heads(); ++h) {
+            if (g.ple_head_vocab[h] == 0) {
+                err = p + "the PLE: ple.head_vocab_sizes[" + std::to_string(h) + "] is 0";
+                return false;
+            }
+            if (g.ple_head_offset[h] > UINT32_MAX - g.ple_head_vocab[h]) {
+                err = p + "the PLE: head " + std::to_string(h) + " ends past the row index range (offset " +
+                      std::to_string(g.ple_head_offset[h]) + " + vocab " + std::to_string(g.ple_head_vocab[h]) + ")";
+                return false;
+            }
         }
     }
     {

@@ -279,7 +279,9 @@ add_test(NAME ik2_kq_types_test COMMAND ik2_kq_types_test)
 # the complete layer's host-testable half: the scratch's size against the buffers the layer touches, and the
 # geometry's derived shapes
 add_executable(ik2_qwen4_layer_test tests/ik2_qwen4_layer_test.cpp)
-target_include_directories(ik2_qwen4_layer_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+# experts.cuh (que arrastra el test) incluye strata/core/layout.hpp, y geom.cpp los headers de ggml.
+target_include_directories(ik2_qwen4_layer_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/third_party/ggml")
 target_sources(ik2_qwen4_layer_test PRIVATE src/ik2/ik2_qwen4_geom.cpp)
 add_test(NAME ik2_qwen4_layer_test COMMAND ik2_qwen4_layer_test)
 
