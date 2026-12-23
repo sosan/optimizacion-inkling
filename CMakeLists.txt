@@ -340,8 +340,9 @@ add_test(NAME ik2_qwen4_head_test COMMAND ik2_qwen4_head_test)
 
 # la semantica del lote del QSA: cada token de un trozo se puntua como lo puntuaria el camino de un token
 add_executable(ik2_qwen4_qsa_batch_test tests/ik2_qwen4_qsa_batch_test.cpp)
+# qsa_ref.cuh incluye strata/kernels/rope.hpp (el rope de la atencion).
 target_include_directories(ik2_qwen4_qsa_batch_test PRIVATE
-  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_qsa_batch_test COMMAND ik2_qwen4_qsa_batch_test)
 
 # el pool de los expertos en VRAM: que un acierto no copia, que la eviction funciona y que la clave es
