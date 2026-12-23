@@ -20,19 +20,18 @@ BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$(
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/inkling-custom-engine-linux-50954875525
+# Tag fijo: reproducible.  El de la ultima tanda de arreglos (59df05aad).
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.3.0-qwen4-port-59df05aad
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.3.0-qwen4-port-59df05aad-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
-wget -O RUN-qwen4.md            $BASE/RUN-qwen4.md
-wget -O build-info.txt          $BASE/build-info.txt
+wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
 chmod +x inkling-custom-engine
 ```
 
-`build-info.txt` dice de qué revisión viene el binario (`revision=`) y de qué revisión las
-herramientas (`tools-info.txt`): si las dos líneas no coinciden, el troceado y el motor no son del
-mismo commit.
+El motor imprime su revisión al arrancar (`--version`) y el troceador la suya; si las dos no
+coinciden, el troceado y el motor no son del mismo commit.
 
 `qwen4_split_gguf_min.py` y `qwen4_merged.py` van **juntos**: el segundo es el módulo con la
 aritmética de qué filas de un tensor fundido pasan a cuál, y el primero lo importa. No necesitan numpy
