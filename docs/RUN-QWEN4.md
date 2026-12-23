@@ -98,7 +98,23 @@ python3 qwen4_split_gguf_min.py --gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-0000
 `--keep-mtp` conserva el bloque MTP (sus 30 tensores). Sin él, el bloque se descarta y el drafter del
 MTP no puede funcionar (el drafter DFlash2, sí: usa otra cosa).
 
-## 5. Correr
+## 5. Comprobar antes de cargar (`--check`)
+
+`--check` corre todo lo estático que la carga comprueba — el guard, la geometría, el binding de las 40
+capas, el bloque MTP y, con `--ple-gguf`, la tabla del PLE — **sin tocar CUDA**.  Dice en segundos si
+el fichero cargará en la GPU (cada tensor que el cargador va a leer está, con su forma y un tipo
+legible), sin necesitar una GPU ni compilar un kernel.  Es lo primero que correr tras el split:
+
+```bash
+./inkling-custom-engine --model trunk40.gguf --check
+# maya-ik2: --check OK: los 40 tensores que el cargador lee estan, con su forma y un tipo legible; el fichero cargara en GPU
+
+./inkling-custom-engine --model trunk40.gguf --check --ple-gguf models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf
+```
+
+Si falla, el mensaje es el mismo que daría la carga, pero llega antes de gastar un `cudaMalloc`.
+
+## 6. Correr
 
 ```bash
 ./inkling-custom-engine --model trunk40.gguf \
@@ -133,7 +149,7 @@ Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la t
 | `--dflash2` | el pack del drafter DFlash2 (`dflash2-q4_0-sel4.pack`) |
 | `--user`, `--system` | el chat (aplica la plantilla del GGUF) |
 
-## 6. Qué mirar
+## 7. Qué mirar
 
 El motor imprime su revisión y su geometría al arrancar.  Estas son las líneas reales del build actual:
 
