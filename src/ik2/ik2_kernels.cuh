@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#include "ik2_block_geom.hpp"
 
 namespace ik2::k {
 
@@ -546,7 +547,6 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
 /// layouts from issue #19: the down experts of those files are Q2_0 (the old control quant used NVFP4).
 /// The type ids and the block geometry (`block_values`, `block_bytes`, `tensor_bytes`) live in the host header
 /// ik2_block_geom.hpp, so the loader's host-side checks and these kernels share ONE table.
-#include "ik2_block_geom.hpp"
 /// n values (a multiple of the block's) of `type` blocks -> FP16 (nearest; NVFP4: exact) or F32.
 void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaStream_t s);
 void decode_f32(int type, const uint8_t* blocks, size_t n, float* out, cudaStream_t s);
