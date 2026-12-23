@@ -1,0 +1,111 @@
+#!/usr/bin/env python3
+"""tools/ik2_host_tests.py - build and run every host-only ctest target, locally, in seconds.
+
+Why this exists: the CI job `host-tests` takes ~6 minutes a round, and a test that compiles here
+(where a shell can pass any -I) can still fail in the container because its CMake `target_include_directories`
+does not declare a header it transitively includes.  This script reads the include dirs THE TARGET DECLARES in
+CMakeLists.txt and compiles with exactly those, so a local green means the container will be green.
+
+It parses CMakeLists.txt rather than re-listing the tests, so a test added to the CMake is picked up here with
+no edit.  Two of the 30 tests need extra CMake bits (ik2_bpe_test takes its fixture and golden file as argv;
+ik2_qwen4_layer_test adds a .cpp through target_sources) and both are handled by reading the same file.
+
+    python3 tools/ik2_host_tests.py            # compile + run all 30, summary at the end
+    python3 tools/ik2_host_tests.py -k ple     # only the tests whose name contains "ple"
+    python3 tools/ik2_host_tests.py --compile-only
+"""
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CMAKE = os.path.join(ROOT, "CMakeLists.txt")
+CXX = os.environ.get("CXX", "g++")
+
+
+def parse_tests(text: str):
+    """(name, sources, include dirs, argv) for every add_executable(ik2_*_test ...) with an add_test."""
+    out = []
+    for block in re.split(r"\nadd_executable\(", text):
+        m = re.match(r"(ik2_[a-z0-9_]*_test)\b", block)
+        if not m:
+            continue
+        name = m.group(1)
+        head = re.search(r"^[a-z0-9_]*_test\b(.*?)\)", block, re.S)
+        if not head:
+            continue
+        sources = re.findall(r"(tests/[a-z0-9_]+\.cpp|src/ik2/[a-z0-9_]+\.cpp|engine/src/[a-z0-9_/]+\.cpp)",
+                             head.group(1))
+        extra = re.search(r"target_sources\(%s PRIVATE(.*?)\)" % name, block, re.S)
+        if extra:
+            sources += re.findall(r"(src/ik2/[a-z0-9_]+\.cpp|engine/src/[a-z0-9_/]+\.cpp)", extra.group(1))
+        inc = re.search(r"target_include_directories\(%s PRIVATE(.*?)\)\s*\n" % name, block, re.S)
+        incs = re.findall(r'"\$\{CMAKE_CURRENT_SOURCE_DIR\}/([^"]+)"', inc.group(1)) if inc else []
+        # argv, as the add_test line gives it: the only test with one is the BPE test (fixture + golden).
+        argv = []
+        at = re.search(r"add_test\(NAME %s COMMAND %s([^\n]*)\)" % (name, name), block)
+        if at:
+            for tok in re.findall(r'"([^"]+)"', at.group(1)):
+                tok = tok.replace("${CMAKE_CURRENT_SOURCE_DIR}", ROOT).replace("${IK2_BPE_GOLDEN}",
+                                                                              os.path.join(ROOT, "tests/data/ik2_bpe_golden.txt"))
+                if tok.startswith(os.path.join(ROOT, "tests")) or tok.endswith(".txt"):
+                    argv.append(tok)
+        out.append((name, sources, incs, argv))
+    return out
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("-k", default="", help="only tests whose name contains this")
+    ap.add_argument("--compile-only", action="store_true")
+    args = ap.parse_args()
+
+    tests = [t for t in parse_tests(open(CMAKE).read()) if args.k in t[0]]
+    if not tests:
+        print("no tests matched", file=sys.stderr)
+        return 2
+
+    tmp = tempfile.mkdtemp(prefix="ik2_t_")
+    failed = []
+    for name, sources, incs, argv in tests:
+        exe = os.path.join(tmp, name)
+        cmd = [CXX, "-std=c++20", "-O1", "-o", exe]
+        for i in incs:                       # EXACTLY the dirs the target declares, nothing more
+            cmd += ["-I", os.path.join(ROOT, i)]
+        cmd += [os.path.join(ROOT, s) for s in sources]
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        if r.returncode != 0:
+            errs = [l for l in r.stderr.splitlines() if "error" in l][:2]
+            failed.append((name, "COMPILE", errs))
+            print(f"COMPILE FAIL {name}")
+            continue
+        if args.compile_only:
+            print(f"ok (compiled) {name}")
+            continue
+        run = subprocess.run([exe] + argv, capture_output=True, text=True)
+        if run.returncode != 0:
+            failed.append((name, f"RUN exit {run.returncode}",
+                           (run.stdout + run.stderr).splitlines()[-2:]))
+            print(f"RUN FAIL     {name}")
+        else:
+            print(f"ok           {name}")
+
+    print()
+    if failed:
+        print(f"{len(failed)} of {len(tests)} FAILED:")
+        for name, kind, lines in failed:
+            print(f"  {name} ({kind})")
+            for l in lines:
+                print(f"      {l}")
+        return 1
+    print(f"all {len(tests)} host tests OK")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
