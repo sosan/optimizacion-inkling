@@ -59,12 +59,49 @@ def parse_tests(text: str):
     return out
 
 
+def check_headers() -> int:
+    """#include DENTRO de un `namespace ... {` mete lo incluido en ese namespace (p.ej. `namespace ik2::k` -> las
+    constantes del header acaban en `ik2::k::ik2::k`, y el .cu que las usa no las ve).  El barrido de tests NO
+    compila los .cu, asi que un fallo asi solo sale en el CI; esto lo pilla en local, sobre los .cuh/.hpp.
+
+    Cuenta llaves REALES (no lineas): un `};` que cierra un struct no cierra el namespace, y contar lineas
+    que empiezan por `}` confundia los dos."""
+    import glob
+    bad = []
+    for f in glob.glob(os.path.join(ROOT, "src/ik2/*.cuh")) + glob.glob(os.path.join(ROOT, "src/ik2/*.hpp")):
+        depth = 0
+        opener = None
+        for i, line in enumerate(open(f, errors="ignore"), 1):
+            code = line.split("//", 1)[0]          # sin comentarios de linea
+            if code.strip().startswith("namespace"):
+                depth += 1
+                opener = opener or code.strip()
+            if code.strip().startswith("#include") and depth > 0:
+                bad.append((os.path.relpath(f, ROOT), i, code.strip(), opener))
+                # (la llave del include no cambia la profundidad: #include no abre bloque)
+                continue
+            # llaves de lo demas: suman y restan la profundidad
+            opens = code.count("{")
+            closes = code.count("}")
+            # un `namespace X {` de una linea ya se conto arriba con +1, no vuelvas a sumar su llave
+            if code.strip().startswith("namespace"):
+                opens = max(0, opens - 1)
+            depth += opens - closes
+            if depth <= 0:
+                depth = 0
+                opener = None
+    for f, i, s2, opener in bad:
+        print(f"HEADER: {f}:{i}: {s2}  (dentro de `{opener}`)", file=sys.stderr)
+    return len(bad)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("-k", default="", help="only tests whose name contains this")
     ap.add_argument("--compile-only", action="store_true")
     args = ap.parse_args()
 
+    hdr_bad = check_headers()
     tests = [t for t in parse_tests(open(CMAKE).read()) if args.k in t[0]]
     if not tests:
         print("no tests matched", file=sys.stderr)
@@ -96,12 +133,15 @@ def main() -> int:
             print(f"ok           {name}")
 
     print()
-    if failed:
-        print(f"{len(failed)} of {len(tests)} FAILED:")
-        for name, kind, lines in failed:
-            print(f"  {name} ({kind})")
-            for l in lines:
-                print(f"      {l}")
+    if failed or hdr_bad:
+        if failed:
+            print(f"{len(failed)} of {len(tests)} FAILED:")
+            for name, kind, lines in failed:
+                print(f"  {name} ({kind})")
+                for l in lines:
+                    print(f"      {l}")
+        if hdr_bad:
+            print(f"{hdr_bad} header(s) with an #include inside a namespace (see above)")
         return 1
     print(f"all {len(tests)} host tests OK")
     return 0

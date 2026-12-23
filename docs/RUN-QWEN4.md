@@ -104,6 +104,10 @@ legible), sin necesitar una GPU ni compilar un kernel.  Es lo primero que correr
 ./inkling-custom-engine --model trunk40.gguf --check --ple-gguf models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf
 ```
 
+También comprueba el **tamaño** de cada tensor: que su número de elementos sea un número entero de
+bloques del tipo (si no, el lector no sabe recorrerlo) y que sus bytes quepan en el fichero — un
+fichero truncado abre bien (la cabecera cabe) y revienta a mitad de carga; `--check` lo dice antes.
+
 Si falla, el mensaje es el mismo que daría la carga, pero llega antes de gastar un `cudaMalloc`.
 
 ## 6. Correr
