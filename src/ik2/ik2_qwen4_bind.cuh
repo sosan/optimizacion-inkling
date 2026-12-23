@@ -49,6 +49,12 @@ struct TensorSource {
     virtual ~TensorSource() = default;
     /// The tensor called `name`, or null when the file does not carry it.
     virtual const TensorView* find(const std::string& name) const = 0;
+    /// The file's size in bytes, so a check can tell that a tensor's data runs past the end (a truncated
+    /// file opens and then faults mid-load).  0 = unknown: the bound checks are skipped.  The GgufFile-backed
+    /// source answers it; a fixture that holds tensors in memory does not.
+    virtual uint64_t file_size() const { return 0; }
+    /// The tensor's data offset in the file (0 when unknown).  With `file_size`, proves the data is inside it.
+    virtual uint64_t data_offset(const std::string&) const { return 0; }
 };
 
 /// How a tensor is read.  This is the width a consumer must use, and getting it wrong is the trap above.

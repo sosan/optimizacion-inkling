@@ -1,6 +1,7 @@
 // src/ik2/ik2_qwen4_bind.cu - the qwen4exp layer binding: the tensor set of each layer kind, and the checks
 // that a file satisfies it.
 #include "ik2_qwen4_bind.cuh"
+#include "ik2_block_geom.hpp"
 
 #include <cstdio>
 
@@ -188,6 +189,29 @@ bool check_want(const TensorSource& src, const std::string& name, const Want& w,
             return false;
         }
         break;
+    }
+    // EL TAMANO: que el numero de elementos sea un numero entero de bloques (si no, el lector no sabe
+    // recorrerlo) y que los bytes caben en el fichero (un fichero truncado abre bien y revienta a mitad de
+    // carga).  Se saltan si el origen no sabe el tamano (un fixture en memoria: file_size() == 0).
+    uint64_t nelem = 1;
+    for (int64_t d : t->shape) nelem *= (uint64_t) d;
+    if (is_block_quantized(t->type)) {
+        const int bv = k::block_values((int) t->type);
+        if (bv == 0 || nelem % (uint64_t) bv != 0) {
+            err = name + ": " + std::to_string(nelem) + " values are not a whole number of blocks of " +
+                  std::to_string(bv);
+            return false;
+        }
+        const uint64_t fsize = src.file_size();
+        if (fsize != 0) {
+            const uint64_t bytes = (nelem / (uint64_t) bv) * k::block_bytes((int) t->type);
+            const uint64_t off = src.data_offset(name);
+            if (off > fsize || bytes > fsize - off) {
+                err = name + ": its data (offset " + std::to_string(off) + ", " + std::to_string(bytes) +
+                      " bytes) runs past the end of the file (" + std::to_string(fsize) + " bytes)";
+                return false;
+            }
+        }
     }
     return true;
 }

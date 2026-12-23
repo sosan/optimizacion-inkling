@@ -65,9 +65,18 @@ struct MapMeta final : MetaSource {
 // ---- a tensor source over a map.
 struct MapTensors final : TensorSource {
     std::map<std::string, TensorView> m;
+    // opcional: el tamano del fichero y el offset de datos de cada tensor, para probar el chequeo de rango
+    // de `check_want`.  Con size 0 (el defecto) ese chequeo se salta, que es como lo usan los demas casos.
+    uint64_t size = 0;
+    std::map<std::string, uint64_t> off;
     const TensorView* find(const std::string& name) const override {
         auto it = m.find(name);
         return it == m.end() ? nullptr : &it->second;
+    }
+    uint64_t file_size() const override { return size; }
+    uint64_t data_offset(const std::string& name) const override {
+        auto it = off.find(name);
+        return it == off.end() ? 0 : it->second;
     }
     void put(const std::string& name, std::vector<int64_t> shape, uint32_t type) {
         TensorView v;
@@ -562,6 +571,43 @@ static void test_mtp_block_is_checked_as_a_layer_plus_its_six() {
     CHECK(err.find("has shape") != std::string::npos);
 }
 
+// El chequeo de TAMANO de un tensor: que el numero de elementos sea un numero entero de bloques, y que
+// los bytes quepan en el fichero.  Un fichero truncado abre bien (la cabecera cabe) y revienta a mitad de
+// carga.  Se prueba a traves de `check_model` (la entrada publica), con un fichero completo y su tamano.
+static void test_check_model_checks_block_alignment_and_bounds() {
+    Geometry g = small_geometry();
+    g.hc = 0;
+    MapTensors base;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (g.is_qsa(l)) fill_qsa_layer(base, g, l);
+        else fill_gdn_layer(base, g, l);
+    }
+    base.put("token_embd.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    base.put("output.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    base.put("output_norm.weight", {g.n_embd}, kTypeF32);
+    fill_mtp_block(base, g, g.n_layers);
+    for (const Want& w : ple_wants_for(g)) {
+        const bool one_d = w.read == Read::kVecF32 || w.read == Read::kVecBF16;
+        std::vector<int64_t> shape = one_d ? std::vector<int64_t>{w.n_out}
+                                           : std::vector<int64_t>{w.n_in, w.n_out};
+        const uint32_t ty = w.read == Read::kVecF32 || w.read == Read::kMatF32 ? kTypeF32
+                          : w.read == Read::kVecBF16 || w.read == Read::kMatBF16 ? kTypeBF16 : kTypeQ8_0;
+        base.put(tensor_name(g.ple_layer, w.suffix), std::move(shape), ty);
+    }
+    std::string err;
+
+    // sin tamano conocido (file_size == 0): el chequeo de rango se salta, todo pasa
+    CHECK_MSG(check_model(base, g, true, err), err);
+
+    // el tamano justo por debajo de lo que pide un tensor de la capa 0: se nombra el desbordamiento.  Se
+    // toma el primero que el fichero pide, con su tamano, y se declara un fichero mas pequeno.
+    MapTensors small = base;
+    small.size = 64;                    // mas pequeno que cualquier peso: todo se sale
+    small.off[tensor_name(0, "attn_qkv.weight")] = 0;
+    CHECK(!check_model(small, g, false, err));
+    CHECK(err.find("past the end of the file") != std::string::npos);
+}
+
 // `check_model` es lo que corre `--check`: globales + las 40 capas + el MTP + (si el PLE esta encendido) sus
 // seis tensores, en el orden de la carga y sin CUDA.  Un caso bueno (todo presente) y uno malo (falta el
 // tensor del PLE, que solo se pide cuando ple_on) fijan que compone los tres y que respeta el interruptor.
@@ -624,6 +670,7 @@ int main() {
     test_globals_without_hyper_connections_ask_for_the_final_norm();
     test_globals_name_the_tensor_they_miss();
     test_mtp_block_is_checked_as_a_layer_plus_its_six();
+    test_check_model_checks_block_alignment_and_bounds();
     test_check_model_composes_globals_layers_mtp_and_ple();
     if (g_fails) {
         std::printf("%d checks failed\n", g_fails);

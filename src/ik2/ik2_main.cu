@@ -6106,9 +6106,12 @@ struct Q4Src final : ik2::qwen4::TensorSource {
     // reallocated underneath a caller that holds several at once
     std::vector<ik2::qwen4::TensorView> views;
     std::map<std::string, size_t> index;
+    std::map<std::string, uint64_t> offsets;   // el offset de datos de cada tensor, para --check
+    uint64_t size_ = 0;                        // el tamano del primer shard, para --check
 
     explicit Q4Src(const Shards& s) {
         // `files` holds unique_ptrs, so the tensors come out of the pointed-to file
+        size_ = s.files.empty() ? 0 : s.files.front()->file_size();
         for (const auto& f : s.files)
             for (const auto& t : f->tensors()) {
                 ik2::qwen4::TensorView v;
@@ -6117,12 +6120,21 @@ struct Q4Src final : ik2::qwen4::TensorSource {
                 v.type = (uint32_t) t.type;
                 v.data = f->tensor_data(t);
                 index[t.name] = views.size();
+                offsets[t.name] = f->data_start() + t.offset;
                 views.push_back(std::move(v));
             }
     }
     const ik2::qwen4::TensorView* find(const std::string& name) const override {
         const auto it = index.find(name);
         return it == index.end() ? nullptr : &views[it->second];
+    }
+    // Para --check: el tamano del fichero y el offset de datos de un tensor, para probar que sus bytes caben
+    // (un fichero truncado abre y revienta a mitad de carga).  El primer shard manda; los tensores de uno
+    // posterior ya se validaron al abrir cada GgufFile.
+    uint64_t file_size() const override { return size_; }
+    uint64_t data_offset(const std::string& name) const override {
+        const auto it = offsets.find(name);
+        return it == offsets.end() ? 0 : it->second;
     }
 };
 

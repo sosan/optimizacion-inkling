@@ -6408,18 +6408,6 @@ void argmax_gemv_f16(const uint16_t* W, int ld, const float* x, const float* bas
     check("argmax_gemv_f16_final");
 }
 
-int block_values(int type) {
-    return type == kNVFP4 ? 64 : type == kQ8_0 ? 32 : type == kMXFP4 ? 32 : type == kQ2_0 ? 64
-         : type == kQ2_K || type == kQ3_K || type == kQ4_K || type == kQ5_K || type == kQ6_K ||
-           type == kIQ2_XXS || type == kIQ2_XS || type == kIQ3_XXS || type == kIQ1_S || type == kIQ2_S ||
-           type == kIQ4_XS || type == kIQ3_S || type == kIQ1_M ? 256 : 0;
-}
-size_t block_bytes(int type) {
-    return type == kNVFP4 ? 36 : type == kQ8_0 ? 34 : type == kMXFP4 ? 17 : type == kQ2_0 ? 18 : type == kQ2_K ? 84
-         : type == kQ3_K ? 110 : type == kQ4_K ? 144 : type == kQ5_K ? 176 : type == kQ6_K ? 210
-         : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74 : type == kIQ3_XXS ? 98 : type == kIQ1_S ? 50
-         : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136 : type == kIQ3_S ? 110 : type == kIQ1_M ? 56 : 0;
-}
 
 template <int WARPS, int ROWS>
 void launch_experts_gate_up(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
