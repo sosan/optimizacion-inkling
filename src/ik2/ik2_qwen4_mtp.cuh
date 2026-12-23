@@ -48,10 +48,6 @@ struct MtpParams {
     int64_t hc = 0;             // the residual stack width, which may differ from d
 };
 
-/// The two norms and the join, on one token.  `e` and `h` are the embedding row and the previous hidden;
-/// `joined` is 2d wide and `state` d wide.  Returns false when a pointer is null or the shapes do not fit.
-bool mtp_join(const MtpWeights& w, const MtpParams& p, const float* e, const float* h, float* joined,
-              float* state, float eps);
 
 /// The MTP draft's shape: how many tokens ahead the block proposes.  The GGUF does not carry a number for it
 /// beyond the single block; a draft of one token is what the block gives without a loop, and the target

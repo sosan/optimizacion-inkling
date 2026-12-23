@@ -22,13 +22,6 @@ namespace ik2::qwen4 {
 
 namespace {
 
-/// The concatenation of two rows, each already normalised.  One thread per output column.
-__global__ void join_kernel(float* joined, const float* e, const float* h, int64_t d) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= 2 * d) return;
-    joined[i] = i < d ? e[i] : h[i - d];
-}
-
 /// THE STACK'S NORM.  The MTP's `hnorm` is a gamma over the WHOLE stack ([hc][n_embd]), and the norm reduces
 /// over all of it - NOT per stream (the trunk's hc norms are per stream; this one is not, because the
 /// reference's `h` is the flat [hc*n_embd] vector and its norm runs over that whole vector).
@@ -206,28 +199,6 @@ void qwen4_mtp_chain(Qwen4Model& m, int token, const float* target_stack, int de
         cudaStreamSynchronize(st);
         tok = (int) host_tok;
     }
-}
-
-bool mtp_join(const MtpWeights& w, const MtpParams& p, const float* e, const float* h, float* joined,
-              float* state, float eps) {
-    if (!w.eh_proj || !w.enorm || !w.hnorm || !e || !h || !joined || !state) return false;
-    if (p.d <= 0 || w.eh_proj_rows != p.d || w.eh_proj_cols != 2 * p.d) return false;
-
-    cudaStream_t stream = nullptr;
-
-    // Each input is normalised in place, under its own weight: `enorm` on the embedding, `hnorm` on the
-    // previous hidden.  Neither is the block's attn_norm.
-    strata::kernels::rms_norm_weighted(const_cast<float*>(e), w.enorm, 1, p.d, eps, stream);
-    strata::kernels::rms_norm_weighted(const_cast<float*>(h), w.hnorm, 1, p.d, eps, stream);
-
-    const int64_t n = 2 * p.d;
-    join_kernel<<<(unsigned)((n + 255) / 256), 256, 0, stream>>>(joined, e, h, p.d);
-
-    // The projection reads a BF16 weight and an FP32 input, the same route the trunk's output projection
-    // takes.  The host reference is FP32 throughout and is the ground truth for the ORDER; this is the
-    // device's arithmetic on the same inputs.
-    strata::kernels::bf16_gemv_fp32_mmvf(joined, w.eh_proj, state, w.eh_proj_cols, w.eh_proj_rows, stream);
-    return true;
 }
 
 }  // namespace ik2::qwen4

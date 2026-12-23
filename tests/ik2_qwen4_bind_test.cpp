@@ -101,6 +101,15 @@ static void flash_next_meta(MapMeta& s) {
     s.num("qwen4exp.hyper_connection.low_rank", 320);
     s.num("qwen4exp.expert_feed_forward_length", 640);
     s.num("qwen4exp.expert_shared_feed_forward_length", 640);
+    // the PLE: ngram_size 3 and 8 heads per prefix give ple_n_heads() = (3-1)*8 = 16, the head count the
+    // hash buffers are compiled for; 3 layer multipliers, 16 head offsets and 16 head vocabs.
+    s.num("qwen4exp.ple.ngram_size", 3);
+    s.num("qwen4exp.ple.heads_per_ngram", 8);
+    s.arr("qwen4exp.ple.layer_multipliers", {11, 13, 17});
+    std::vector<uint64_t> off, voc;
+    for (int h = 0; h < 16; ++h) { off.push_back((uint64_t) h * 100); voc.push_back(100); }
+    s.arr("qwen4exp.ple.head_offsets", off);
+    s.arr("qwen4exp.ple.head_vocab_sizes", voc);
 }
 
 // ---- the geometry.

@@ -28,31 +28,51 @@ inline void rms_norm_inplace(float* x, const float* w, int64_t n, float eps) {
     for (int64_t i = 0; i < n; ++i) x[i] = x[i] * inv * w[i];
 }
 
-/// The join: normalise each input, concatenate, project.
+/// The join of the qwen4exp MTP block, on the host.  THE DEVICE PATH IS THE ONE THAT RUNS; this mirrors it
+/// (`ik2_qwen4_mtp.cu`'s `mtp_forward`, `mtp_stack_norm_kernel` + `mtp_concat_kernel`) so a host test can
+/// pin the arithmetic without a GPU.
 ///
-/// `joined` is [2d] - the embedding first, the previous hidden second - and `state` is [d].  The two inputs
-/// are read as `hc` wide each, which is what the block's norm weights are sized for; when the geometry has
-/// d != hc the caller passes d-wide rows and hc-sized weights, which the engine does not do.
-bool mtp_join(const MtpWeights& w, const MtpParams& p, const float* e, const float* h, float* joined,
+/// The reference is llama.cpp's `graph_mtp` (qwen4exp.cpp): the block's input `h` is the WHOLE [hc][n_embd]
+/// residual stack, `hnorm` is a gamma over that whole vector and its RMS reduces over ALL of it - not per
+/// stream - and the embedding's norm is repeated across the streams.  So the join is PER STREAM:
+///
+///   e_norm  = rms_norm(embedding, enorm)                         [n_embd], the same for every stream
+///   h_norm  = rms_norm(stack, hnorm) over the whole stack        [hc][n_embd]   (one RMS over hc*n_embd)
+///   joined  = [e_norm ; h_norm_c] per stream                     [hc][2*n_embd]
+///   state   = eh_proj @ joined                                   [hc][n_embd]
+///
+/// An earlier version of this reference collapsed the stack to its mean before the norm (the single-stream
+/// shape): that is a DIFFERENT formula from the one the device and llama.cpp run, so a test built on it
+/// checked nothing the engine does.  `hc` is `p.hc`; `h` is `hc*n_embd` floats.
+inline bool mtp_join(const MtpWeights& w, const MtpParams& p, const float* e, const float* h, float* joined,
               float* state, float eps) {
+    const int64_t n = p.d, hc = p.hc;
     if (!w.eh_proj || !w.enorm || !w.hnorm || !e || !h || !joined || !state) return false;
-    if (p.d <= 0 || w.eh_proj_rows != p.d || w.eh_proj_cols != 2 * p.d) return false;
+    if (n <= 0 || hc <= 0 || w.eh_proj_rows != n || w.eh_proj_cols != 2 * n) return false;
 
-    std::vector<float> en(e, e + p.d), hn(h, h + p.d);
-    rms_norm_inplace(en.data(), w.enorm, p.d, eps);
-    rms_norm_inplace(hn.data(), w.hnorm, p.d, eps);
+    // e_norm: one RMS over the embedding, under enorm; the same for every stream.
+    std::vector<float> en(e, e + n);
+    rms_norm_inplace(en.data(), w.enorm, n, eps);
 
-    // The join: embedding first.  A transposed reading would interleave the two halves channel by channel.
-    std::memcpy(joined, en.data(), static_cast<size_t>(p.d) * sizeof(float));
-    std::memcpy(joined + p.d, hn.data(), static_cast<size_t>(p.d) * sizeof(float));
+    // h_norm: ONE RMS over the WHOLE hc*n stack, under hnorm (a gamma over hc*n), then per stream.
+    double ss = 0;
+    for (int64_t i = 0; i < hc * n; ++i) ss += static_cast<double>(h[i]) * static_cast<double>(h[i]);
+    const float inv = 1.0f / std::sqrt(static_cast<float>(ss / static_cast<double>(hc * n)) + eps);
 
-    // The weight is BF16; widening it once here is what the device kernel does per product.
-    for (int64_t r = 0; r < p.d; ++r) {
-        const uint16_t* row = w.eh_proj + r * w.eh_proj_cols;
-        double acc = 0;
-        for (int64_t c = 0; c < w.eh_proj_cols; ++c)
-            acc += static_cast<double>(bf16_to_f32(row[c])) * joined[c];
-        state[r] = static_cast<float>(acc);
+    // The join per stream: embedding first, then the stream's normed residual.
+    std::vector<float> row(static_cast<size_t>(2 * n));
+    for (int64_t c = 0; c < hc; ++c) {
+        for (int64_t j = 0; j < n; ++j) {
+            row[j] = en[j];
+            row[n + j] = h[c * n + j] * inv * w.hnorm[c * n + j];
+        }
+        for (int64_t r = 0; r < n; ++r) {
+            const uint16_t* prow = w.eh_proj + r * w.eh_proj_cols;
+            double acc = 0;
+            for (int64_t k = 0; k < 2 * n; ++k) acc += static_cast<double>(bf16_to_f32(prow[k])) * row[k];
+            state[c * n + r] = static_cast<float>(acc);
+        }
+        for (int64_t j = 0; j < 2 * n; ++j) joined[c * 2 * n + j] = row[j];
     }
     return true;
 }
