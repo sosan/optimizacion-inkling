@@ -71,7 +71,7 @@ inline int64_t q_head_index(int64_t head, const Geometry& g) { return head % g.h
 // ---- the elementwise pieces, each one exactly what the device kernel computes
 
 /// `softplus(x) = log1p(exp(x))`, with the large-x branch that avoids overflow (ggml_compute_softplus_f32).
-inline float softplus(float x) { return x > 20.0f ? x : std::log1pf(std::expf(x)); }
+inline float softplus(float x) { return x > 20.0f ? x : std::log1p(std::exp(x)); }
 
 /// `sigmoid(x) = 1 / (1 + exp(-x))`.
 inline float sigmoid(float x) { return 1.0f / (1.0f + std::exp(-x)); }
