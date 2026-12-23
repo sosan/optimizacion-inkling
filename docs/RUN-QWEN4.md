@@ -13,9 +13,9 @@ que buscar "el último", basta con fijar el `BASE`.
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
 # Tag fijo: reproducible.  def1b9438 trae --check.
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.3.1-qwen4-port-def1b9438
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.3.2-qwen4-port-bf207b290
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.3.1-qwen4-port-def1b9438-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.3.2-qwen4-port-bf207b290-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
