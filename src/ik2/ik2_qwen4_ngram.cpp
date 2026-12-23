@@ -87,8 +87,14 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
                 // head_vocab_sizes starting at 10000019 and head_offsets at 0, 10000019, 20000098, which is
                 // a different table from the one pinned below, and reading the pinned one would address rows
                 // that do not exist in the table the file points at.
-                out[static_cast<size_t>(i) * PLE_N_HEADS + h] =
-                    static_cast<uint32_t>(mixed % c.vocab[h] + c.offset[h]);
+                // A head whose vocab size is 0 would make the modulo a division by zero - a SIGFPE that
+                // takes the process down instead of a wrong row.  The geometry rejects such a file when
+                // it can, but the hash is also reachable with a hand-built `PleConsts`, so the guard is
+                // here too: the row falls to the head's own offset, which the gather reads as zeros when
+                // the table is shorter than that.
+                const uint64_t vocab = c.vocab[h];
+                const uint64_t row = (vocab > 0) ? (mixed % vocab + c.offset[h]) : c.offset[h];
+                out[static_cast<size_t>(i) * PLE_N_HEADS + h] = static_cast<uint32_t>(row);
             }
         }
     }

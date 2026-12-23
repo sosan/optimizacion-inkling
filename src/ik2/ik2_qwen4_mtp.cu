@@ -76,6 +76,10 @@ __global__ void mtp_concat_kernel(const uint16_t* __restrict__ e16, const uint16
 
 /// EL ARGMAX de los logits del bloque, en el device (una cadena son varios pasos, y una ida y vuelta al
 /// host por paso costaria mas que el paso).  Un bloque, una reduccion.
+/// THE TIE-BREAK MUST BE THE TARGET'S. On an exact tie the target's own decode takes the LOWER token
+/// id (`ik2_kernels.cu`'s `argmax_better`: `v > best || (v == best && i < idx)`), and the drafter's
+/// propose has to agree with it or every tied step is proposed with one id and rejected against the
+/// other. This kernel used to take the HIGHER id.
 __global__ void mtp_argmax_kernel(const float* __restrict__ logits, int64_t n, int* __restrict__ out) {
     __shared__ float wv[32];
     __shared__ int wi[32];
@@ -83,13 +87,13 @@ __global__ void mtp_argmax_kernel(const float* __restrict__ logits, int64_t n, i
     int idx = 0;
     for (int64_t i = threadIdx.x; i < n; i += blockDim.x) {
         const float x = logits[i];
-        if (x > v) { v = x; idx = (int) i; }
+        if (x > v || (x == v && (int) i < idx)) { v = x; idx = (int) i; }
     }
     // the reduction: each warp picks its best, then one warp over the warps
     for (int o = 16; o > 0; o >>= 1) {
         const float other = __shfl_xor_sync(0xffffffffu, v, o);
         const int oidx = __shfl_xor_sync(0xffffffffu, idx, o);
-        if (other > v) { v = other; idx = oidx; }
+        if (other > v || (other == v && oidx < idx)) { v = other; idx = oidx; }
     }
     if ((threadIdx.x & 31) == 0) { wv[threadIdx.x >> 5] = v; wi[threadIdx.x >> 5] = idx; }
     __syncthreads();
@@ -99,7 +103,7 @@ __global__ void mtp_argmax_kernel(const float* __restrict__ logits, int64_t n, i
         for (int o = 16; o > 0; o >>= 1) {
             const float other = __shfl_xor_sync(0xffffffffu, v2, o);
             const int oidx = __shfl_xor_sync(0xffffffffu, i2, o);
-            if (other > v2) { v2 = other; i2 = oidx; }
+            if (other > v2 || (other == v2 && oidx < i2)) { v2 = other; i2 = oidx; }
         }
         if (threadIdx.x == 0) *out = i2;
     }

@@ -48,8 +48,15 @@ std::vector<Want> wants_for(bool qsa, const Geometry& g) {
 
     // ---- las dos normas de la capa.  La carga las leia (y nombraba la que faltase) pero ningun check
     // las validaba, asi que un fichero con la forma equivocada pasaba el bind y salia mal en la GPU.
-    vec("attn_norm.weight", g.n_embd, Read::kVecF32);
-    vec("ffn_norm.weight", g.n_embd, Read::kVecF32);
+    //
+    // SOLO cuando NO hay hiper-conexiones: con hc la norma la lleva el mixer (`gr_read` normaliza cada
+    // stream con `hc_attn_norm` y colapsa la pila), y el fichero no trae `attn_norm`/`ffn_norm` - pedir
+    // las hacIA fallar el bind con un tensor que el modelo no tiene.  El camino sin hc las usa de verdad
+    // (`rms_norm_weighted(h_norm, w.attn_norm, ...)`), asi que ahi si se piden.
+    if (g.hc == 0) {
+        vec("attn_norm.weight", g.n_embd, Read::kVecF32);
+        vec("ffn_norm.weight", g.n_embd, Read::kVecF32);
+    }
 
     if (!qsa) {
         // ---- the GDN set.

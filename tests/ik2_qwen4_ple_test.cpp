@@ -387,6 +387,26 @@ int main() {
         CHECK(differs);
     }
 
+    // ---- a head with no vocab must not take the process down.  The hash takes `mixed % vocab`, and a
+    // zero divisor is SIGFPE: the file would be refused by the geometry, but the hash is reachable with a
+    // hand-built `PleConsts` too, and the row it produces must still be defined.
+    {
+        strata::kernels::PleConsts c = ref::ple_artifact_consts();
+        c.vocab[3] = 0;
+        c.offset[3] = 12345;
+        const int32_t tokens[1] = {7};
+        const int32_t prev[2] = {11, 13};
+        uint32_t out[kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev, 1, c, out);
+        // The head with no vocab falls to its own offset, and the others are unaffected.
+        CHECK(out[3] == 12345);
+        strata::kernels::PleConsts d = ref::ple_artifact_consts();
+        uint32_t ref_out[kPleNHeads] = {};
+        ref::ngram_rows(tokens, prev, 1, d, ref_out);
+        CHECK(out[0] == ref_out[0]);
+        CHECK(out[15] == ref_out[15]);
+    }
+
     std::printf("ik2_qwen4_ple_test: all OK\n");
     return 0;
 }

@@ -1,5 +1,7 @@
 __pycache__/
 local/
+# clones de referencia (upstream), nunca se versionan
+seppia/
 # artefactos locales: binarios compilados y pesos del modelo (se descargan, no se versionan)
 /build/
 /build-vision/

@@ -622,10 +622,40 @@ serían 970 MiB)`).
   matrices cuantizadas con `row_map`/swizzle (los expertos de Strata) NO admiten troceo de filas, así que
   esto sólo alcanza a las matrices densas.
 
+### La invarianza del lote (auditado contra el commit `dae1fc1` de seppia)
+
+Seppia corrigió un bug de divergencia bit a bit entre el camino de un token y el del lote: su path *solo*
+pasaba por `rmsnorm_neox_rope_head`, que redondeaba a BF16 antes de RoPE, y su path *batched* por
+`slot_rmsnorm_neox_rope`, que no. Comprobado punto por punto en este port: **no tiene esa asimetría.**
+
+- **RoPE.** El camino de un token (`ik2_qwen4_qsa.cu`, el `qsa_step` de la capa) y el del lote
+  (`qsa_step_batch`) llaman a los **mismos** `rms_norm_weighted` + `rope_neox_apply`; no existe aquí un
+  kernel fusionado equivalente al de seppia. Ninguno de los dos redondea, así que coinciden.
+- **La cabeza del rango.** `mv1` (`mv_q8p`, F32) en el solo y `tile_rows` (`q8_tile`, tensor cores FP16) en
+  el lote sí son kernels distintos — pero nuestro port no usa ninguno de los dos: los dos caminos proyectan
+  con `k::gemm16` sobre `x16`. La asimetría de seppia no existe.
+- **El argmax.** `argmax_sum` (solo) y `argmax_rows` (lote) comparten `argmax_better`, que desempata por
+  índice menor. Y en `OutMode::kArgmax` **ninguno de los dos aplica softcap**, así que el verificador elige
+  el mismo token que el camino unitario.
+- **`gr_write`.** Seppia redondea a BF16 tras combinar porque su estado hc es BF16; el nuestro es F32 de
+  punta a punta, así que no hay nada que redondear.
+
 De esta lista han salido cuatro cosas que estaban marcadas como pendientes y ya no lo están: el **prefill**
 (`qwen4_prefill`, reutiliza el forward en lote), el **PLE** (`--ple-gguf`, geometría leída del fichero),
 la **proyección del QSA en lote** (las cinco variantes batcheadas, un launch cada una) y el **muestreo**
 (temperatura, top-p y top-k, con la aceptación probabilística del verificador).
+
+### Lo que de seppia **sí** nos tocaba (y ya está arreglado)
+
+Tres bugs del upstream aplicaban a este port, encontrados al revisar sus commits:
+
+- **Normas de capa con hiper-conexiones** (`aef0558d`/`#505`): el bind pedía `attn_norm` y `ffn_norm` en
+  toda capa, pero con hc el fichero sólo trae `hc_attn_norm`/`hc_ffn_norm` — la norma vive *dentro* del
+  mixer. Era el fallo número tres de la lista de arranque.
+- **Q8_0 en el mixer** (`#506`/`#505`): los `hc_*` de capa vienen **Q8_0**, no BF16; el bind exigía BF16 y
+  el cargador ya sabía dequantizar.
+- **Sentinelas -1 del router** (`#464`/`#515`: `cudaErrorIllegalAddress`): no aplica — nuestro
+  `router_top10` llena siempre los ocho slots y la agrupación del MoE filtra en host.
 
 ## Un aviso sobre `include/strata/`
 
