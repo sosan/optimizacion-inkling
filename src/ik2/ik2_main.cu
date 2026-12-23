@@ -35,6 +35,7 @@
 #include "ik2_qwen4_bind.cuh"
 #include "ik2_qwen4_geom.cuh"
 #include "ik2_qwen4_model.cuh"
+#include "ik2_qwen4_ple_table.hpp"
 #include "ik2_qwen4_sample.cuh"
 #include "ik2_qwen4_sample.hpp"
 #include "ik2_version.hpp"
@@ -6514,6 +6515,7 @@ int main(int argc, char** argv) {
     double cache_gb = 60;
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
     bool q4_head_fp16 = false;  // --head-fp16: la cabeza entera en FP16 (970 MiB) en vez de por franjas (414 MiB)
+    bool q4_check = false;      // --check: guard + geometria + bind, sin tocar CUDA (dice si el fichero cargara)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -6560,6 +6562,7 @@ int main(int argc, char** argv) {
         else if (a == "--cvec") cvec_path = next();     // el GGUF del vector de control
         else if (a == "--ple-gguf") ple_gguf = next();  // la tabla n-gram del PLE (un GGUF con un tensor)
         else if (a == "--head-fp16") q4_head_fp16 = true;   // la cabeza entera dequantizada, no por franjas
+        else if (a == "--check") q4_check = true;           // guard + geometria + bind, sin CUDA
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
         else if (a == "--cvec-layers") {                 // el rango de capas que sigue
             cvec_first = std::atoi(next().c_str());
@@ -6666,6 +6669,27 @@ int main(int argc, char** argv) {
         const std::string summary = ik2::qwen4::probe(*S.files[0], d, err);
         if (summary.empty()) die("qwen4exp: " + err);
         std::printf("maya-ik2 %s; %d qwen4exp headers wired\n", summary.c_str(), ik2::qwen4::wired_headers());
+        // --check: todo lo estatico que `qwen4_load` comprueba, SIN CUDA.  Dice en segundos si el fichero
+        // cargara (nombres, formas y tipos de cada tensor que el cargador va a leer), sin necesitar GPU y sin
+        // compilar un kernel.  La PLE se valida solo si se paso --ple-gguf, igual que en la carga.
+        if (q4_check) {
+            ik2::qwen4::Geometry g;
+            std::string cerr;
+            ik2::qwen4::GgufMeta cm(*S.files[0]);
+            if (!ik2::qwen4::read_geometry(cm, g, cerr)) die("qwen4exp: " + cerr);
+            std::printf("maya-ik2: %s\n", ik2::qwen4::describe(g).c_str());
+            Q4Src csrc(S);
+            if (!ik2::qwen4::check_model(csrc, g, !ple_gguf.empty(), cerr)) die("qwen4exp: " + cerr);
+            if (!ple_gguf.empty()) {
+                ik2::qwen4::PleTable t;
+                if (!t.open(ple_gguf, cerr)) die("PLE: " + cerr);
+                std::printf("maya-ik2: PLE: tabla %s (%llu filas de %d), capa %d\n", ple_gguf.c_str(),
+                            (unsigned long long) t.rows(), (int) t.row_dim(), (int) g.ple_layer);
+            }
+            std::printf("maya-ik2: --check OK: los %d tensores que el cargador lee estan, con su forma y un tipo "
+                        "legible; el fichero cargara en GPU\n", (int) g.n_layers);
+            return 0;
+        }
         ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,
                       q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf, q4_head_fp16);
         return 0;

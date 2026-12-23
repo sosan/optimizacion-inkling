@@ -562,6 +562,53 @@ static void test_mtp_block_is_checked_as_a_layer_plus_its_six() {
     CHECK(err.find("has shape") != std::string::npos);
 }
 
+// `check_model` es lo que corre `--check`: globales + las 40 capas + el MTP + (si el PLE esta encendido) sus
+// seis tensores, en el orden de la carga y sin CUDA.  Un caso bueno (todo presente) y uno malo (falta el
+// tensor del PLE, que solo se pide cuando ple_on) fijan que compone los tres y que respeta el interruptor.
+static void test_check_model_composes_globals_layers_mtp_and_ple() {
+    Geometry g = small_geometry();
+    g.hc = 0;                                  // sin hc: pide `output_norm.weight`, que es lo simple de montar
+    MapTensors t;
+    for (int64_t l = 0; l < g.n_layers; ++l) {
+        if (g.is_qsa(l)) fill_qsa_layer(t, g, l);
+        else fill_gdn_layer(t, g, l);
+    }
+    t.put("token_embd.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    t.put("output.weight", {g.n_embd, g.n_vocab}, kTypeBF16);
+    t.put("output_norm.weight", {g.n_embd}, kTypeF32);
+    fill_mtp_block(t, g, g.n_layers);
+    // La forma sigue la regla de `check_want`: un vector (kVec*) es 1-D de longitud `n_out`; una matriz es
+    // [n_in, n_out].  El tipo sale de como se lee.
+    for (const Want& w : ple_wants_for(g)) {
+        const bool one_d = w.read == Read::kVecF32 || w.read == Read::kVecBF16;
+        std::vector<int64_t> shape = one_d ? std::vector<int64_t>{w.n_out}
+                                           : std::vector<int64_t>{w.n_in, w.n_out};
+        const uint32_t ty = w.read == Read::kVecF32 || w.read == Read::kMatF32 ? kTypeF32
+                          : w.read == Read::kVecBF16 || w.read == Read::kMatBF16 ? kTypeBF16 : 12u;
+        t.put(tensor_name(g.ple_layer, w.suffix), std::move(shape), ty);
+    }
+    std::string err;
+
+    // todo presente, PLE encendido: pasa
+    CHECK_MSG(check_model(t, g, true, err), err);
+    CHECK(err.empty());
+
+    // PLE apagado: los tensores del PLE dejan de importar (aqui estan, pero el interruptor manda)
+    CHECK_MSG(check_model(t, g, false, err), err);
+
+    // falta el tensor del PLE y el PLE esta encendido: se nombra
+    MapTensors no_ple = t;
+    no_ple.m.erase(tensor_name(g.ple_layer, ple_wants_for(g).front().suffix));
+    CHECK(!check_model(no_ple, g, true, err));
+    CHECK(err.find("the PLE") != std::string::npos);
+
+    // falta un global: check_model lo dice antes de mirar las capas
+    MapTensors no_head = t;
+    no_head.m.erase("output.weight");
+    CHECK(!check_model(no_head, g, false, err));
+    CHECK(err.find("output.weight") != std::string::npos);
+}
+
 int main() {
     test_geometry_reads_and_derives();
     test_geometry_requires_the_identity_keys();
@@ -577,6 +624,7 @@ int main() {
     test_globals_without_hyper_connections_ask_for_the_final_norm();
     test_globals_name_the_tensor_they_miss();
     test_mtp_block_is_checked_as_a_layer_plus_its_six();
+    test_check_model_composes_globals_layers_mtp_and_ple();
     if (g_fails) {
         std::printf("%d checks failed\n", g_fails);
         return 1;

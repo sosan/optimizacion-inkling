@@ -292,6 +292,21 @@ bool check_mtp_block(const TensorSource& src, const Geometry& g, int64_t mtp_lay
     return true;
 }
 
+bool check_model(const TensorSource& src, const Geometry& g, bool ple_on, std::string& err) {
+    // The same order `qwen4_load` runs them in: a failure here is the failure the loader would hit, with the
+    // same message, minus the cudaMalloc that comes between them there.
+    if (!check_globals(src, g, err)) return false;
+    if (!check_all(src, g, err)) return false;
+    if (g.n_mtp_layers > 0) {
+        if (!check_mtp_block(src, g, g.n_layers, err)) return false;
+    }
+    // The PLE's six tensors live on layer `ple_layer` and are only read when the block is on.
+    if (ple_on) {
+        if (!check_ple(src, g, err)) return false;
+    }
+    return true;
+}
+
 bool check_all(const TensorSource& src, const Geometry& g, std::string& err) {
     for (int64_t l = 0; l < g.n_layers; ++l)
         if (!check_layer(src, g, l, err)) return false;

@@ -117,6 +117,13 @@ bool check_globals(const TensorSource& src, const Geometry& g, std::string& err)
 /// pesos propios bajo "blk.<mtp_layer>.nextn.".  Igual que los globales, estaba dentro de la carga.
 bool check_mtp_block(const TensorSource& src, const Geometry& g, int64_t mtp_layer, std::string& err);
 
+/// EVERY static check the loader makes, in the order `qwen4_load` makes them and WITHOUT touching CUDA: the
+/// globals, the 40 trunk layers, the MTP block when the file carries one, and the PLE tensors when
+/// `ple_on`.  This is what `--check` runs, so a GPU box can tell in seconds whether a file will load, and a
+/// host-only run can tell before a single kernel is compiled.  It does NOT prove the arithmetic - only that
+/// every tensor the loader will read is present with the right shape and a type the reader understands.
+bool check_model(const TensorSource& src, const Geometry& g, bool ple_on, std::string& err);
+
 /// True when `type` is a type the FP16 dequantizer understands (a plain F16/F32 or a block-quantized one).
 /// The engine's pack mixes quantized and plain tensors within one layer, so this is checked per tensor and
 /// never assumed.
