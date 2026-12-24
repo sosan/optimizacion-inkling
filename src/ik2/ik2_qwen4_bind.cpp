@@ -140,8 +140,12 @@ std::vector<Want> ple_wants_for(const Geometry& g) {
 }
 
 namespace {
-/// A type the loader can hand the BF16 kernels: BF16 itself, a block-quantized encoding, or F32.
-/// Anything else has no route to the 2-byte form the GEMV reads.
+/// The types the load can hand over as BF16 bits: BF16 verbatim, a real block type through the dequantizer,
+/// and F32 widened (the GSQ-RCO pack's router biases are F32; F32 holds a superset of BF16 so the widen is
+/// exact).  F16 is NOT here: it has 10 mantissa bits against BF16's 7, so converting it would silently lose
+/// three bits - a file that asks for BF16 and carries F16 is refused instead.
+/// It mirrors `Loader::host_floats`; if they ever disagree, `--check` passes a file the load then refuses -
+/// which is how the F32 router biases got through once.
 bool bf16_convertible(uint32_t type) {
     return type == kTypeBF16 || type == kTypeF32 || is_block_quantized(type);
 }
@@ -189,8 +193,8 @@ bool check_want(const TensorSource& src, const std::string& name, const Want& w,
     }
     switch (w.read) {
     case Read::kMatF16:
-        // BF16 se acepta porque el cargador lo CONVIERTE (decode_f16 -> f2h(decode_value)), no lo copia
-        // como bits: los GSQ-RCO traen las K y las V de las capas QSA en BF16.
+        // BF16 se acepta porque el cargador lo CONVIERTE (host_floats -> bits_of), no lo copia como bits: los
+        // GSQ-RCO traen las K y las V de las capas QSA en BF16, y alguna norma en F32.
         if (!is_readable_type(t->type)) {
             err = name + " has type " + std::to_string(t->type) + ", which no reader understands";
             return false;

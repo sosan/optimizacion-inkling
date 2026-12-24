@@ -11,7 +11,9 @@
 
 #include "ik2_head_proj.hpp"
 #include "ik2_kernels.cuh"
+#include "ik2_qwen4_load_host.hpp"
 #include "ik2_qwen4_ple.cuh"
+#include "ik2_qwen4_proj_ref.cuh"
 #include "strata/core/layout.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/dflash2.hpp"
@@ -113,6 +115,31 @@ struct Loader {
         return stage;
     }
 
+    /// THE FLOATS OF A TENSOR THE HOST CAN READ, whatever form it has in the file: F32 as it lies, F16 widened,
+    /// or one of the block types through the dequantizer.
+    ///
+    /// F32 IS NOT A BLOCK TYPE, so `k::block_values(F32)` answers 0 - "a type I do not know" - and
+    /// `k::decode_value` answers 0.0f for it.  A file whose small vectors are F32 (the GSQ-RCO pack's router
+    /// biases and norms are) therefore cannot go through the dequantizer at all: the check below would reject
+    /// it, and skipping the check would have loaded ZEROS, which reads as a plausible model and generates
+    /// garbage.  That is why this exists instead of a `block_values` test at each call site.
+    static bool host_floats(const TensorView& t, uint64_t n, std::vector<float>& f32) {
+        f32.resize((size_t) n);
+        if (host_widen(t.type, t.data, n, f32.data())) return true;   // F32 / F16 / BF16
+        const int bv = k::block_values((int) t.type);
+        if (bv <= 0 || n % (uint64_t) bv) return false;
+        k::decode_host((int) t.type, t.data, (size_t) n, f32.data());
+        return true;
+    }
+
+    /// `floats` as the bits of `to` (kTypeBF16 or kTypeF16), round to nearest even - the form the mixer, the
+    /// router and the PLE's conv read.
+    static void bits_of(const std::vector<float>& floats, uint32_t to, std::vector<uint16_t>& bits) {
+        bits.resize(floats.size());
+        for (size_t i = 0; i < floats.size(); ++i)
+            bits[i] = to == kTypeF16 ? proj_ref::float_to_half(floats[i]) : proj_ref::float_to_bf16(floats[i]);
+    }
+
     /// The four forms the binding's `Read` names, and the difference between them is the difference between
     /// reading a BF16 vector as F32 (which walks twice its length inside a 4.5 GiB arena without faulting)
     /// and reading it right.
@@ -132,25 +159,26 @@ struct Loader {
             // bloque MTP en Q4_K.  Se dequantizan en el HOST, una vez, al load (el mismo `decode_host` que
             // usa la ruta F16), y se guardan en bits BF16 - la forma que el mixer lee.
             if (t.type != kTypeBF16) {
-                const int bv = k::block_values((int) t.type);
-                if (bv <= 0 || n % (uint64_t) bv) {
-                    err = "the tensor's width is not a whole number of blocks (" + std::to_string(n) +
-                          " values)";
+                if (t.type == kTypeF16) {
+                    // F16 tiene 10 bits de mantisa y BF16 7: convertirla perderia tres bits en silencio.  El
+                    // bind ya la rechaza (`bf16_convertible`), y esto lo dice igual, para que el load no
+                    // acepte lo que `--check` rechaza.
+                    err = "the tensor is F16, and the kernels read it as BF16 (F16 would lose mantissa bits)";
                     cudaFree(out);
                     return nullptr;
                 }
-                std::vector<float> f32((size_t) n);
-                k::decode_host((int) t.type, t.data, (size_t) n, f32.data());
-                std::vector<uint16_t> bits((size_t) n);
-                for (uint64_t i = 0; i < n; ++i) {
-                    uint32_t u;
-                    std::memcpy(&u, f32.data() + i, 4);
-                    // los 16 bits bajos se descartan, y el resto se redondea al mas cercano par (el patron
-                    // de BF16: 0x7FFF + el bit menos significativo del resultado).  Para Q8_0 da lo mismo
-                    // que un truncamiento: su dequantizado tiene 8 bits de mantisa, y BF16 tiene 8.
-                    u += 0x7FFFu + ((u >> 16) & 1u);
-                    bits[i] = (uint16_t) (u >> 16);
+                // cualquier forma que el host sepa leer (F32 o un cuantizado) se pasa a bits BF16,
+                // redondeando al mas cercano par.  Q8_0, cuyo dequantizado tiene 8 bits de mantisa, sale
+                // igual que con un truncamiento; los demas tipos necesitan el redondeo.
+                std::vector<float> f32;
+                if (!host_floats(t, n, f32)) {
+                    err = "the tensor's type " + std::to_string(t.type) + " cannot be read on the host (" +
+                          std::to_string(n) + " values)";
+                    cudaFree(out);
+                    return nullptr;
                 }
+                std::vector<uint16_t> bits;
+                bits_of(f32, kTypeBF16, bits);
                 if (cudaMemcpy(out, bits.data(), (size_t) n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
                     cudaFree(out);
                     return nullptr;
@@ -175,22 +203,16 @@ struct Loader {
                 }
                 return out;
             }
-            // un tensor CUANTIZADO: se dequantiza en el host y se guardan bits BF16 (como hace kMatBF16)
-            const int bv = k::block_values((int) t.type);
-            if (bv <= 0 || n % (uint64_t) bv) {
-                err = "the tensor's width is not a whole number of blocks (" + std::to_string(n) + " values)";
+            // F32 o un cuantizado: se pasa por el host y se guardan bits BF16 (como hace kMatBF16)
+            std::vector<float> f32;
+            if (!host_floats(t, n, f32)) {
+                err = "the tensor's type " + std::to_string(t.type) + " cannot be read on the host (" +
+                      std::to_string(n) + " values)";
                 cudaFree(out);
                 return nullptr;
             }
-            std::vector<float> f32((size_t) n);
-            k::decode_host((int) t.type, t.data, (size_t) n, f32.data());
-            std::vector<uint16_t> bits((size_t) n);
-            for (uint64_t i = 0; i < n; ++i) {
-                uint32_t u;
-                std::memcpy(&u, f32.data() + i, 4);
-                u += 0x7FFFu + ((u >> 16) & 1u);
-                bits[i] = (uint16_t) (u >> 16);
-            }
+            std::vector<uint16_t> bits;
+            bits_of(f32, kTypeBF16, bits);
             if (cudaMemcpy(out, bits.data(), (size_t) n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
                 cudaFree(out);
                 return nullptr;
@@ -205,7 +227,9 @@ struct Loader {
             }
             return out;
         }
-        // kMatF16: a plain F16 tensor is copied, a quantized one is DEQUANTIZED here, once, at load time
+        // kMatF16: a plain F16 tensor is copied, anything else (F32, BF16, a quantized block type) is
+        // converted here, once, at load time, to F16 bits.  `decode_f16` would answer 0 for F32 and for
+        // BF16 - neither is a block type - so this goes through host_floats like the BF16 branch.
         if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
         if (t.type == 1) {
             if (cudaMemcpy(out, t.data, n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
@@ -214,18 +238,21 @@ struct Loader {
             }
             return out;
         }
-        const uint8_t* p = upload(t, bytes, err);
-        if (!p) {
-            cudaFree(out);
-            return nullptr;
+        {
+            std::vector<float> f32;
+            if (!host_floats(t, n, f32)) {
+                err = "the tensor's type " + std::to_string(t.type) + " cannot be read on the host (" +
+                      std::to_string(n) + " values)";
+                cudaFree(out);
+                return nullptr;
+            }
+            std::vector<uint16_t> bits;
+            bits_of(f32, kTypeF16, bits);
+            if (cudaMemcpy(out, bits.data(), (size_t) n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                cudaFree(out);
+                return nullptr;
+            }
         }
-        const int bv = k::block_values((int) t.type);
-        if (bv <= 0 || n % (uint64_t) bv) {
-            err = "the tensor's width is not a whole number of blocks (" + std::to_string(n) + " values)";
-            cudaFree(out);
-            return nullptr;
-        }
-        k::decode_f16((int) t.type, p, (size_t) n, (uint16_t*) out, nullptr);
         return out;
     }
 

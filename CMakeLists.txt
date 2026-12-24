@@ -429,6 +429,13 @@ add_executable(ik2_qwen4_moe_combine_test tests/ik2_qwen4_moe_combine_test.cpp)
 target_include_directories(ik2_qwen4_moe_combine_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_moe_combine_test COMMAND ik2_qwen4_moe_combine_test)
 
+# la lectura host de las tres formas planas (F32 / F16 / BF16): F32 no es un tipo de bloque, y un F32 leido por
+# la tabla de bloques o revienta o carga ceros (que generan basura sin que nada falle)
+add_executable(ik2_qwen4_load_host_test tests/ik2_qwen4_load_host_test.cpp)
+target_include_directories(ik2_qwen4_load_host_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2"
+    "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include/strata")
+add_test(NAME ik2_qwen4_load_host_test COMMAND ik2_qwen4_load_host_test)
+
 # Todos los tests de host como UN solo target de compilacion, para que CI (y un
 # `cmake --build build --target ik2_host_tests` local) los compile sin construir el motor ni los kernels
 # CUDA: los tests son C++ de host, sin GPU, sin modelo y sin red.  `ctest` los ejecuta despues.
@@ -440,4 +447,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_qsa_batch_test ik2_qwen4_expert_pool_test ik2_qwen4_sample_test ik2_qwen4_mtp_test
   ik2_qwen4_proj_test ik2_qwen4_bind_test ik2_qwen4_guard_test ik2_version_test ik2_qwen4_state_test
   ik2_qwen4_qsa_test ik2_qwen4_moe_test ik2_qwen4_hc_test ik2_qwen4_moe_combine_test
-  ik2_qwen4_scratch_test)
+  ik2_qwen4_scratch_test ik2_qwen4_load_host_test)
