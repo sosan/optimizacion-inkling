@@ -109,4 +109,24 @@ inline void shared_expert(const float* gate, const float* up, const float* down_
 /// The sigmoid of the shared expert's scalar gate.
 inline float scalar_gate(float logit) { return 1.0f / (1.0f + std::exp(-logit)); }
 
+/// THE ROUTED EXPERTS' COMBINE - the step between an expert's output and the block's output:
+///
+///     acc[token[i] * ne + d] += weights[slot[i]] * y[i * ne + d]     for each row i of the group
+///
+/// `acc` is ADDED TO, never overwritten: a token that chose k experts has k rows in the pair list (one per
+/// expert, the group's own order) and all k are SUMMED. Writing `=` keeps the last expert and drops the
+/// other k-1 - the classic way a MoE produces plausible-but-wrong numbers. The caller starts `acc` at zero.
+///
+/// `token` and `slot` are TWO columns: the row is written to `acc[token]` and weighted by `weights[slot]`.
+/// Swapping them is a silent wrong-weights bug, so they are separate arrays here. The reference is per-row.
+inline void combine(float* acc, const float* y, const float* weights, const int32_t* slot,
+                    const int32_t* token, int64_t n_rows, int64_t ne) {
+    for (int64_t r = 0; r < n_rows; ++r) {
+        const float w = weights[slot[r]];
+        float* dst = acc + (int64_t) token[r] * ne;
+        const float* src = y + r * ne;
+        for (int64_t d = 0; d < ne; ++d) dst[d] += w * src[d];
+    }
+}
+
 }  // namespace ik2::qwen4::moe
