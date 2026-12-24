@@ -619,10 +619,11 @@ serían 970 MiB)`).
   filas, gate/up, silu, down, combinar con el peso del router) tiene ahora tres de sus cuatro pasos fijados en
   host: el **router** (`moe_ref::route`), el **producto** `silu(gate)*up` y el **down** del experto
   compartido (`moe_ref::shared_expert`), y la **combinación** ruteada (`moe_ref::combine`: `acc[token] +=
-  w[slot]*y`, que acumula y no confunde `slot` con `token`). Lo que **no** tiene referencia de host es la
-  **recogida** (`gather_rows_kernel`: `xg[j] = x16[token[j]]`) y las tres proyecciones del experto ruteado
-  (que son matvecs cuantizados, cubiertos por los tests de IQ). La recogida es el hueco que queda: un índice
-  de fila equivocado ahí daría números plausibles sin que nada lo detecte.
+  w[slot]*y`, que acumula y no confunde `slot` con `token`). La **recogida** también está
+  (`moe_ref::gather_rows`: `xg[r] = x16[token[r]]`, con `token[r]` y no `r`). Lo único que no tiene
+  referencia de host son las **tres proyecciones** del experto ruteado, que son matvecs cuantizados ya
+  cubiertos por los tests de IQ (decode y geometría de bloque). El camino del MoE queda, por tanto, fijado
+  en host en todas las partes que no son un matvec cuantizado.
 - **El troceado del bind** (diferido a propósito): el motor exige el GGUF troceado por
   `qwen4_split_gguf_min.py`. Seppia no lo necesita porque lee el tensor fusionado entero y lo parte en
   vistas por rango de filas (`weights::slice_rows`), cero copia. Aceptar el layout fusionado

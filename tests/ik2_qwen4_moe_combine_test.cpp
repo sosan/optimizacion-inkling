@@ -38,6 +38,7 @@ void check(bool ok, const char* what) {
 bool near(double a, double b) { return std::fabs(a - b) < 1e-4; }
 
 using ik2::qwen4::moe::combine;
+using ik2::qwen4::moe::gather_rows;
 
 // ---- 1: the combine accumulates (two experts of one token) -----------------------------------------
 void test_combine_accumulates() {
@@ -66,7 +67,23 @@ void test_combine_adds_to_existing() {
     check(near(acc[1], 1.0f), "combine += on a non-zero acc");
 }
 
-// ---- 3: slot and token are two different columns ---------------------------------------------------
+// ---- 3: the gather indexes by token, not by row ---------------------------------------------------
+void test_gather_is_by_token() {
+    // x16: 4 rows of 2. The group's token column picks rows 2,0,3 (in that order). The gathered xg must
+    // be those rows in that order - if the code used r (0,1,2) it would copy rows 0,1,2 instead.
+    const uint16_t x16[] = {100, 101,   /* row 0 */
+                            200, 201,   /* row 1 */
+                            300, 301,   /* row 2 */
+                            400, 401};  /* row 3 */
+    const int32_t token[] = {2, 0, 3};
+    uint16_t xg[3 * 2] = {0};
+    gather_rows(x16, token, xg, 2, 3);
+    check(xg[0] == 300 && xg[1] == 301, "xg[0] = x16[token[0]=2]");
+    check(xg[2] == 100 && xg[3] == 101, "xg[1] = x16[token[1]=0]");
+    check(xg[4] == 400 && xg[5] == 401, "xg[2] = x16[token[2]=3]");
+}
+
+// ---- 4: slot and token are two different columns ---------------------------------------------------
 void test_slot_is_not_token() {
     // token=2, slot=0. weights[0]=0.9, weights[2]=0.1. Weighting by weights[token] would use 0.1; the
     // correct is 0.9. And the row goes to acc[token=2], not acc[slot=0].
@@ -85,6 +102,7 @@ void test_slot_is_not_token() {
 
 int main() {
     test_combine_accumulates();
+    test_gather_is_by_token();
     test_combine_adds_to_existing();
     test_slot_is_not_token();
     if (g_fail) {

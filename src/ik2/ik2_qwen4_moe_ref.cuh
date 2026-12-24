@@ -109,6 +109,18 @@ inline void shared_expert(const float* gate, const float* up, const float* down_
 /// The sigmoid of the shared expert's scalar gate.
 inline float scalar_gate(float logit) { return 1.0f / (1.0f + std::exp(-logit)); }
 
+/// THE GROUP'S ROWS, gathered by token: `xg[r] = x16[token[r]]` - the group's `n_rows` rows, contiguous,
+/// so the group's gate/up/down projections can be ONE GEMM with as many rows as the group has tokens.
+///
+/// `token[r]` is the pair list's token column, in pair order. THE INDEX IS `token[r]`, NOT `r`: the group
+/// is one expert, and its rows are the tokens that chose it, in the group's order. Using `r` would copy
+/// the first `n_rows` tokens of the chunk whatever the router picked - the classic wrong-gather that
+/// gives plausible-but-wrong numbers.
+inline void gather_rows(const uint16_t* x16, const int32_t* token, uint16_t* xg, int64_t ne, int64_t rows) {
+    for (int64_t r = 0; r < rows; ++r)
+        for (int64_t d = 0; d < ne; ++d) xg[r * ne + d] = x16[(int64_t) token[r] * ne + d];
+}
+
 /// THE ROUTED EXPERTS' COMBINE - the step between an expert's output and the block's output:
 ///
 ///     acc[token[i] * ne + d] += weights[slot[i]] * y[i * ne + d]     for each row i of the group
