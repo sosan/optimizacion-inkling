@@ -237,6 +237,27 @@ jobs:
         with:
           fetch-depth: 0
 
+      # Un workflow_dispatch con `tag` publica sobre un tag ya existente. Si ese tag apunta a
+      # otro commit que el que se construyó (p. ej. despachado desde `main` con un tag de otra
+      # rama), se pisaría un release bueno con un binario que no es suyo. Se comprueba antes de
+      # tocar nada: el tag tiene que apuntar a este mismo commit (github.sha).
+      - name: Comprobar que el tag apunta a este commit
+        id: guard
+        shell: bash
+        run: |
+          BASE="${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
+          [ -n "$BASE" ] || { echo "No tag (dispatch without input?)" >&2; exit 1; }
+          if git rev-parse -q --verify "refs/tags/${BASE}" >/dev/null; then
+            TAGGED=$(git rev-list -n1 "refs/tags/${BASE}")
+            if [ "$TAGGED" != "${{ github.sha }}" ]; then
+              echo "::error::El tag ${BASE} apunta a ${TAGGED}, pero este build es de ${{ github.sha }} (${GITHUB_REF_NAME}). No se publica para no pisar el release de otro commit; despacha el workflow desde la rama del tag."
+              exit 1
+            fi
+            echo "tag_commit=${TAGGED}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag_commit=${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download Linux artifact
         uses: actions/download-artifact@v4
         with:
@@ -269,7 +290,7 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.release_tag.outputs.tag }}
-          target_commitish: ${{ github.sha }}
+          target_commitish: ${{ steps.guard.outputs.tag_commit }}
           name: Inkling 2 Mini engine ${{ steps.release_tag.outputs.tag }}
           prerelease: ${{ steps.flavor.outputs.nightly == 'true' }}
           generate_release_notes: true
