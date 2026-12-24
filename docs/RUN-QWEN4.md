@@ -114,15 +114,20 @@ Si falla, el mensaje es el mismo que daría la carga, pero llega antes de gastar
 
 ```bash
 ./inkling-custom-engine --model trunk40.gguf \
+  --ctx 4096 \
   --prompt "Escribe una funcion en Python que devuelva los primos hasta 50." \
   --gen 128 --temp 0
 ```
+
+`--ctx 4096` reserva 88 MiB de KV. Sin el, `--ctx` vale 262144 y la KV pide ~5 GiB
+para 128 tokens: sube `--ctx` solo si el prompt y la generacion no caben juntos.
 
 Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la tabla queda en
 `models/ngram/`):
 
 ```bash
 ./inkling-custom-engine --model trunk40.gguf \
+  --ctx 4096 \
   --ple-gguf models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
   --prompt "Escribe una funcion en Python que devuelva los primos hasta 50." \
   --gen 128 --temp 0
