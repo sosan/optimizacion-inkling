@@ -615,6 +615,12 @@ serían 970 MiB)`).
 - **wide64 y QFUSE**: no portados. Viven dentro de `engine/src/kernels/cuda/fused_gr.cu` (7699 líneas) y
   exigen el contrato q8_1 de ese fichero; `wide64` además es de Blackwell, así que en una 3090 no aplica.
 - **STRATA_MOE_SH9**: no portado. Sólo existe en `engine/src/core/verify.cpp`.
+- **El MoE agrupado sin referencia de host**: `ik2_qwen4_experts.cu` (el camino de grupo: recoger las filas
+  por experto, gate/up, silu, down, combinar con el peso del router) no tiene un `*_ref.cuh` como lo tienen
+  qsa, gdn, moe-router, ple, mtp y hc. `tests/ik2_qwen4_moe_test.cpp` cubre el **router** (top-k y pesos), no
+  la recogida ni el producto. Es el hueco más grande que queda del lado de host: un error ahí daría números
+  plausibles sin que nada lo detecte. Comparar contra `ik2_qwen4_moe_group_test.cpp` (que ya fija el
+  agrupamiento) es el sitio natural para añadirlo.
 - **El troceado del bind** (diferido a propósito): el motor exige el GGUF troceado por
   `qwen4_split_gguf_min.py`. Seppia no lo necesita porque lee el tensor fusionado entero y lo parte en
   vistas por rango de filas (`weights::slice_rows`), cero copia. Aceptar el layout fusionado
