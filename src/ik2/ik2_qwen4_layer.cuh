@@ -42,6 +42,8 @@ typedef struct cublasContext* cublasHandle_t;
 #include "ik2_qwen4_state.cuh"
 #include "strata/kernels/gr.hpp"
 
+#include <array>
+
 #pragma once
 
 namespace ik2::qwen4 {
@@ -105,6 +107,24 @@ struct LayerScratch {
     int layer_index = 0;
 };
 
+/// The five regions of `gr_read`'s workspace, 16-byte aligned, in the order `gr_workspace_init` assigns
+/// them: xn, xq, lq, gated, lo.
+///
+/// In its own function so a host test can check each region's SIZE, not just the total: with hc_dim 8192
+/// and hc_lr 256, swapping xq (hc_dim*2) and lq (hc_lr*2) leaves the SUM identical and the partition
+/// wrong - the bug `gr_workspace_init` documents.  A total-only comparison cannot see it.
+inline std::array<uint64_t, 5> gr_ws_regions(const Geometry& g) {
+    const uint64_t hc_dim = (uint64_t) g.hc * (uint64_t) g.n_embd;
+    const uint64_t sz[5] = {hc_dim * 4,                    // xn   (float)
+                            hc_dim * 2,                    // xq   (bf16)
+                            (uint64_t) g.hc_lr * 2,        // lq   (bf16)
+                            hc_dim * 4,                    // gated(float)
+                            (uint64_t) g.hc_lr * 4};       // lo   (float)
+    std::array<uint64_t, 5> al;
+    for (int k = 0; k < 5; ++k) al[k] = (sz[k] + 15) & ~15ull;
+    return al;
+}
+
 /// The bytes one layer's scratch needs on the device.
 ///
 /// INLINE, and not in the .cu, so a host test can check it: the formula and the carve that has to agree with
@@ -137,13 +157,7 @@ inline uint64_t layer_scratch_bytes(const Geometry& g) {
     // header sin necesidad de los kernels CUDA.
     if (g.hc > 0) {
         total += (uint64_t) g.hc * 4;
-        const uint64_t hc_dim = (uint64_t) g.hc * (uint64_t) g.n_embd;
-        const uint64_t al[5] = {(hc_dim * 4 + 15) & ~15ull,          // xn
-                                (hc_dim * 2 + 15) & ~15ull,          // xq
-                                ((uint64_t) g.hc_lr * 2 + 15) & ~15ull,  // lq
-                                (hc_dim * 4 + 15) & ~15ull,          // gated
-                                ((uint64_t) g.hc_lr * 4 + 15) & ~15ull};  // lo
-        for (uint64_t a : al) total += a;
+        for (uint64_t a : gr_ws_regions(g)) total += a;
     }
     return total;
 }
