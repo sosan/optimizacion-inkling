@@ -308,6 +308,11 @@ static void fill_gdn_layer(MapTensors& t, const Geometry& g, int64_t layer) {
     t.put(tensor_name(layer, "ffn_gate_shexp.weight"), {g.n_embd, g.n_ff}, q);
     t.put(tensor_name(layer, "ffn_up_shexp.weight"), {g.n_embd, g.n_ff}, q);
     t.put(tensor_name(layer, "ffn_down_shexp.weight"), {g.n_ff, g.n_embd}, q);
+    // los tres expertos ruteados: 3-D [n_embd, n_ff, n_expert], cuantizados por bloques.  La carga los
+    // exige; el --check tambien (antes no los veia y un fichero sin ellos pasaba y moria al cargar).
+    t.put(tensor_name(layer, "ffn_gate_exps.weight"), {g.n_embd, g.n_ff, g.n_expert}, q);
+    t.put(tensor_name(layer, "ffn_up_exps.weight"), {g.n_embd, g.n_ff, g.n_expert}, q);
+    t.put(tensor_name(layer, "ffn_down_exps.weight"), {g.n_ff, g.n_embd, g.n_expert}, q);
     t.put(tensor_name(layer, "ffn_gate_inp_shexp.weight"), {g.n_embd}, kTypeBF16);
     t.put(tensor_name(layer, "attn_norm.weight"), {g.n_embd}, kTypeF32);
     t.put(tensor_name(layer, "ffn_norm.weight"), {g.n_embd}, kTypeF32);
@@ -338,6 +343,11 @@ static void fill_qsa_layer(MapTensors& t, const Geometry& g, int64_t layer) {
     t.put(tensor_name(layer, "ffn_gate_shexp.weight"), {g.n_embd, g.n_ff}, q);
     t.put(tensor_name(layer, "ffn_up_shexp.weight"), {g.n_embd, g.n_ff}, q);
     t.put(tensor_name(layer, "ffn_down_shexp.weight"), {g.n_ff, g.n_embd}, q);
+    // los tres expertos ruteados: 3-D [n_embd, n_ff, n_expert], cuantizados por bloques.  La carga los
+    // exige; el --check tambien (antes no los veia y un fichero sin ellos pasaba y moria al cargar).
+    t.put(tensor_name(layer, "ffn_gate_exps.weight"), {g.n_embd, g.n_ff, g.n_expert}, q);
+    t.put(tensor_name(layer, "ffn_up_exps.weight"), {g.n_embd, g.n_ff, g.n_expert}, q);
+    t.put(tensor_name(layer, "ffn_down_exps.weight"), {g.n_ff, g.n_embd, g.n_expert}, q);
     t.put(tensor_name(layer, "ffn_gate_inp_shexp.weight"), {g.n_embd}, kTypeBF16);
     t.put(tensor_name(layer, "attn_norm.weight"), {g.n_embd}, kTypeF32);
     t.put(tensor_name(layer, "ffn_norm.weight"), {g.n_embd}, kTypeF32);

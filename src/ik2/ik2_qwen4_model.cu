@@ -322,9 +322,15 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
     want("ffn_gate_exps.weight");
     want("ffn_up_exps.weight");
     want("ffn_down_exps.weight");
-    // ---- the two norms
-    want("attn_norm.weight");
-    want("ffn_norm.weight");
+    // ---- las dos normas, SOLO cuando no hay hiper-conexiones.  Con hc la norma la lleva el mixer
+    // (`gr_read` normaliza cada stream con `hc_attn_norm` y colapsa la pila) y el fichero NO trae
+    // `attn_norm`/`ffn_norm`: pedirlas aqui hacia fallar la carga con un tensor que el modelo no
+    // tiene, aunque el bind (`wants_for`) ya las saltaba.  Sin hc el forward las usa de verdad
+    // (`rms_norm_weighted(h_norm, w.attn_norm, ...)`).
+    if (g.hc == 0) {
+        want("attn_norm.weight");
+        want("ffn_norm.weight");
+    }
     // ---- the attention half, whichever it is.  `qsa_override` es el bloque MTP: es una capa de
     // atencion completa, pero su indice no cae en el patron del tronco (40 % 4 != 3).
     const bool qsa_layer = qsa_override || g.is_qsa(l);
@@ -337,6 +343,12 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         want("indexer.k_proj.weight");
         want("attn_q_norm.weight");
         want("attn_k_norm.weight");
+        // los kernels del indexer NORMALIZAN sus claves (`indexer_key_append`) y sus consultas
+        // (`rms_norm_weighted(s.q_idx, w.idxq_norm, ...)`) con estos dos gammas.  El bind los pedia y el
+        // fichero los trae, pero la carga no los leia: quedaban nulos y el indexer leia por un puntero
+        // nulo en cuanto corria en GPU.  F32, [idx_key_dim].
+        want("indexer.q_norm.weight");
+        want("indexer.k_norm.weight");
     } else {
         want("attn_qkv.weight");
         want("attn_gate.weight");
@@ -376,8 +388,10 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
     const TensorView* e_gate = t[i++];
     const TensorView* e_up = t[i++];
     const TensorView* e_down = t[i++];
-    const TensorView* attn_norm = t[i++];
-    const TensorView* ffn_norm = t[i++];
+    // (con hc NO se pidieron, asi que no se consumen dos indices: los punteros quedan nulos y el
+    //  forward con hc nunca los lee - la norma la hace `gr_read`)
+    const TensorView* attn_norm = g.hc == 0 ? t[i++] : nullptr;
+    const TensorView* ffn_norm = g.hc == 0 ? t[i++] : nullptr;
 
     // the routed experts stay in the FILE's bytes: they are brought over one expert at a time, when the
     // router picks them.  Loading them would be 38 GB of FP16.
@@ -417,15 +431,15 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
     out.w.moe.w_gate_shexp = (const uint16_t*) ld.read(*s_gate, Read::kMatF16, g.n_ff_shexp, g.n_embd, err);
     out.w.moe.w_up_shexp = (const uint16_t*) ld.read(*s_up, Read::kMatF16, g.n_ff_shexp, g.n_embd, err);
     out.w.moe.w_down_shexp = (const uint16_t*) ld.read(*s_down, Read::kMatF16, g.n_embd, g.n_ff_shexp, err);
-    // the two norms
-    out.w.attn_norm = (const float*) ld.read(*attn_norm, Read::kVecF32, g.n_embd, 1, err);
-    out.w.ffn_norm = (const float*) ld.read(*ffn_norm, Read::kVecF32, g.n_embd, 1, err);
+    // the two norms (nulas con hc: el fichero no las trae)
+    out.w.attn_norm =
+        attn_norm ? (const float*) ld.read(*attn_norm, Read::kVecF32, g.n_embd, 1, err) : nullptr;
+    out.w.ffn_norm = ffn_norm ? (const float*) ld.read(*ffn_norm, Read::kVecF32, g.n_embd, 1, err) : nullptr;
 
     bool ok = true;
     for (const void* w : {(const void*) out.w.moe.w_router, (const void*) out.w.moe.w_gate_inp_shexp,
                           (const void*) out.w.moe.w_gate_shexp, (const void*) out.w.moe.w_up_shexp,
-                          (const void*) out.w.moe.w_down_shexp, (const void*) out.w.attn_norm,
-                          (const void*) out.w.ffn_norm}) {
+                          (const void*) out.w.moe.w_down_shexp}) {
         if (!w) ok = false;
         else out.owned.push_back((void*) w);
     }
@@ -445,6 +459,8 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         const TensorView* ik = t[i++];
         const TensorView* qn = t[i++];
         const TensorView* kn = t[i++];
+        const TensorView* iqn = t[i++];
+        const TensorView* ikn = t[i++];
         out.w.qsa.w_q = (const uint16_t*) ld.read(*q, Read::kMatF16, 2 * g.n_head * g.head_dim, g.n_embd, err);
         out.w.qsa.w_k = (const uint16_t*) ld.read(*k, Read::kMatF16, g.n_head_kv * g.head_dim, g.n_embd, err);
         out.w.qsa.w_v = (const uint16_t*) ld.read(*v, Read::kMatF16, g.n_head_kv * g.head_dim, g.n_embd, err);
@@ -453,10 +469,13 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         out.w.qsa.w_idxk = (const uint16_t*) ld.read(*ik, Read::kMatBF16, g.idx_key_dim, g.n_embd, err);
         out.w.qsa.q_norm = (const float*) ld.read(*qn, Read::kVecF32, g.head_dim, 1, err);
         out.w.qsa.k_norm = (const float*) ld.read(*kn, Read::kVecF32, g.head_dim, 1, err);
+        out.w.qsa.idxq_norm = (const float*) ld.read(*iqn, Read::kVecF32, g.idx_key_dim, 1, err);
+        out.w.qsa.idxk_norm = (const float*) ld.read(*ikn, Read::kVecF32, g.idx_key_dim, 1, err);
         for (const void* w : {(const void*) out.w.qsa.w_q, (const void*) out.w.qsa.w_k, (const void*) out.w.qsa.w_v,
                               (const void*) out.w.qsa.w_o, (const void*) out.w.qsa.w_idxq,
                               (const void*) out.w.qsa.w_idxk, (const void*) out.w.qsa.q_norm,
-                              (const void*) out.w.qsa.k_norm}) {
+                              (const void*) out.w.qsa.k_norm, (const void*) out.w.qsa.idxq_norm,
+                              (const void*) out.w.qsa.idxk_norm}) {
             if (!w) ok = false;
             else out.owned.push_back((void*) w);
         }

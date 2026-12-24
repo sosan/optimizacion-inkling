@@ -78,6 +78,7 @@ struct Want {
     int64_t n_out;         ///< the other dimension (GGUF shape[1]); 0 for a 1-D tensor
     bool gdn_only;         ///< present on a GDN layer only
     bool qsa_only;         ///< present on a QSA layer only
+    int64_t n_expert = 0;  ///< > 0: a 3-D routed-expert tensor, GGUF shape [n_in, n_out, n_expert]
 };
 
 /// Every tensor a layer of the given kind needs, in a stable order.

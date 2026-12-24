@@ -1,6 +1,7 @@
 // src/ik2/ik2_qwen4_bind.cu - the qwen4exp layer binding: the tensor set of each layer kind, and the checks
 // that a file satisfies it.
 #include "ik2_qwen4_bind.cuh"
+#include "ik2_qwen4_experts.cuh"
 #include "ik2_block_geom.hpp"
 
 #include <cstdio>
@@ -43,6 +44,17 @@ std::vector<Want> wants_for(bool qsa, const Geometry& g) {
     mat("ffn_gate_shexp.weight", g.n_embd, g.n_ff, Read::kMatF16);
     mat("ffn_up_shexp.weight", g.n_embd, g.n_ff, Read::kMatF16);
     mat("ffn_down_shexp.weight", g.n_ff, g.n_embd, Read::kMatF16);
+    // los tres expertos ruteados: [n_embd, n_ff, n_expert], tipo cuantizado por bloques.  La carga los
+    // lee como bytes del fichero; el chequeo tiene que verlos igual que el bind de la carga.
+    {
+        Want e{"ffn_gate_exps.weight", Read::kMatF16, g.n_embd, g.n_ff, false, false, g.n_expert};
+        w.push_back(e);
+        e.suffix = "ffn_up_exps.weight";
+        w.push_back(e);
+        e.suffix = "ffn_down_exps.weight";
+        e.n_in = g.n_ff; e.n_out = g.n_embd;
+        w.push_back(e);
+    }
 
     // ---- the shared expert's scalar gate: BF16, and the only 1-D tensor that is not F32.
     vec("ffn_gate_inp_shexp.weight", g.n_embd, Read::kVecBF16);
@@ -103,6 +115,9 @@ std::string shape_text(const std::vector<int64_t>& s) {
 }
 
 std::string shape_text(int64_t a, int64_t b) { return "[" + std::to_string(a) + ", " + std::to_string(b) + "]"; }
+std::string shape_text(int64_t a, int64_t b, int64_t c) {
+    return "[" + std::to_string(a) + ", " + std::to_string(b) + ", " + std::to_string(c) + "]";
+}
 
 }  // namespace
 
@@ -145,7 +160,23 @@ bool check_want(const TensorSource& src, const std::string& name, const Want& w,
         return false;
     }
     const bool one_d = w.read == Read::kVecF32 || w.read == Read::kVecBF16;
-    if (one_d) {
+    if (w.n_expert > 0) {
+        // los expertos ruteados: 3-D [n_embd, n_ff, n_expert], cuantizados por bloques.  La carga los lee
+        // como bytes del fichero (uno por experto) y exige ese tipo; sin esta rama un fichero sin ellos
+        // pasaba el --check y moria en la carga.
+        if (t->shape.size() != 3 || (int64_t) t->shape[0] != w.n_in || (int64_t) t->shape[1] != w.n_out ||
+            (int64_t) t->shape[2] != w.n_expert) {
+            err = name + " has shape " + shape_text(t->shape) + ", the kernels require " +
+                  shape_text(w.n_in, w.n_out, w.n_expert);
+            return false;
+        }
+        // la MISMA lista que la carga (`expert_type_supported`), no una parecida: si el chequeo aceptara un
+        // tipo que el cargador rechaza, el fichero pasaria el --check y moriria al cargar.
+        if (!ik2::qwen4::expert_type_supported(t->type)) {
+            err = name + " is type " + std::to_string(t->type) + ", which the expert kernels do not know";
+            return false;
+        }
+    } else if (one_d) {
         if (t->shape.size() != 1 || (int64_t) t->shape[0] != w.n_out) {
             err = name + " has shape " + shape_text(t->shape) + ", the kernels require [" +
                   std::to_string(w.n_out) + "]";
