@@ -142,10 +142,10 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         // IK2_GR_DUMP=1: lo que el kernel de hc va a recibir, en el camino de LOTE (el del prefill, que
         // es donde aparece el primer fallo).  Sin esto, un puntero nulo se ve como un acceso ilegal con
         // una direccion que no dice cual de los cinco es.
-        static const bool gr_dump = [] {
-            const char* v = std::getenv("IK2_GR_DUMP");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        // La capa 0 del lote imprime SIEMPRE (son tres lineas por trozo, no por capa): sin eso, un
+        // fallo en gr_norm_kernel deja una direccion que no dice cual de los cinco punteros es nulo,
+        // porque R[32] y w_norm[32] caen en el mismo offset cuando c = 0.
+        static const bool gr_dump = true;
         // La capa 0 siempre; cualquier otra capa SÓLO si algo va nulo, para que un nulo que aparece más
         // tarde no se escape y la salida no crezca sin límite.
         const bool gr_null = R == nullptr || w.hc_attn_norm == nullptr || w.hc_attn_down == nullptr ||
@@ -234,10 +234,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         req(s.gr.lq, "the gr workspace's lq");
         req(s.gr.gated, "the gr workspace's gated");
         req(s.gr.lo, "the gr workspace's lo");
-        static const bool gr_dump2 = [] {
-            const char* v = std::getenv("IK2_GR_DUMP");
-            return v != nullptr && v[0] != '\0' && v[0] != '0';
-        }();
+        static const bool gr_dump2 = true;
         const bool gr_null2 = R == nullptr || w.hc_ffn_norm == nullptr || w.hc_ffn_down == nullptr ||
                               w.hc_ffn_up == nullptr || w.hc_ffn_inject == nullptr || bs.f_norm == nullptr ||
                               bs.lo == nullptr || bs.gated == nullptr || bs.inject == nullptr;
