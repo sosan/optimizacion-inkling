@@ -16,6 +16,7 @@ mkdir -p bin models
 wget -q -O bin/inkling-custom-engine   "$BASE/inkling-custom-engine-$TAG-linux"
 wget -q -O qwen4_split_gguf_min.py     "$BASE/qwen4_split_gguf_min.py"
 wget -q -O qwen4_merged.py             "$BASE/qwen4_merged.py"
+wget -q -O build-info.txt              "$BASE/build-info.txt"
 wget -q -O RUN-QWEN4.md                "$BASE/RUN-QWEN4.md"
 chmod +x bin/inkling-custom-engine
 
@@ -31,8 +32,11 @@ python3 qwen4_split_gguf_min.py \
 Tres cosas que fallan si se saltan:
 
 - `qwen4_merged.py` va **en el mismo directorio** que el troceador: el troceador lo importa.
+- `build-info.txt` va **junto al troceador**: de ahi saca la revision del motor que acompana
+  (`--version` dice `engine unknown` si falta), que es lo que permite ver que motor y troceador son
+  del mismo release.
 - El troceador **lee** 15,5 GB y **escribe** ~14,5 GB: hacen falta ~30 GB libres.
-- Todas las rutas son relativas al directorio que tiene `models/`, `bin/` y los dos `.py`.  Si lo
+- Todas las rutas son relativas al directorio que tiene `models/`, `bin/`, los dos `.py` y `build-info.txt`.  Si lo
   corres desde otro sitio, `models/...` cambia (`../models/...` en el `bin/` de antes).
 
 ## 1. El motor
