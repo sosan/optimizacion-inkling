@@ -9,7 +9,7 @@ secuencia va del contenedor vacio a la primera generacion.  Fija el tag y no lo 
 troceador tienen que ser del mismo commit.
 
 ```bash
-TAG=v0.4.3-qwen4-port-b620b1019
+TAG=v0.4.4-qwen4-port-c7847e00f
 BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$TAG
 
 mkdir -p bin models
@@ -49,10 +49,10 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  b620b101 trae --check y el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH).
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.3-qwen4-port-b620b1019
+# Tag fijo: reproducible.  c7847e0 trae --check y el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH).
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.4-qwen4-port-c7847e00f
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.3-qwen4-port-b620b1019-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.4-qwen4-port-c7847e00f-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
