@@ -6699,6 +6699,14 @@ int main(int argc, char** argv) {
                 if (!t.open(ple_gguf, cerr)) die("PLE: " + cerr);
                 std::printf("maya-ik2: PLE: tabla %s (%llu filas de %d), capa %d\n", ple_gguf.c_str(),
                             (unsigned long long) t.rows(), t.head_dim(), (int) g.ple_layer);
+                // el mismo cruce que hace `qwen4_ple_open`: un --check que diga OK y una carga que falle es
+                // peor que no tener --check.  `gather` escribe `ple_n_heads * head_dim` floats en un buffer
+                // de `n_embd`, y sin esto el desbordamiento se ve en la generacion, no aqui.
+                const int64_t gathered = g.ple_n_heads() * g.ple_head_dim;
+                if (gathered != g.n_embd)
+                    die("PLE: the hash gathers " + std::to_string(g.ple_n_heads()) + " heads of " +
+                        std::to_string(g.ple_head_dim) + " values = " + std::to_string(gathered) +
+                        ", and n_embd is " + std::to_string(g.n_embd));
             }
             std::printf("maya-ik2: --check OK: los %d tensores que el cargador lee estan, con su forma y un tipo "
                         "legible; el fichero cargara en GPU\n", (int) g.n_layers);

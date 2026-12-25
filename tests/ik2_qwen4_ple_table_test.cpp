@@ -210,6 +210,9 @@ int main() {
         CHECK(g.ple_conv_kernel == 4);
         CHECK(g.ple_n_heads() == 16);
         CHECK(g.ple_n_hist() == 9);
+        // EL INVARIANTE QUE `qwen4_ple_open` VALIDA: `gather` escribe `ple_n_heads * head_dim` floats y el
+        // buffer de host mide `n_embd`.  Las filas recogidas tienen que llenar el vector exactly.
+        CHECK(g.ple_n_heads() * g.ple_head_dim == g.n_embd);
         CHECK(g.ple_layer == 1);
         CHECK(g.ple_eos_token_id == 248044);
         for (int i = 0; i < 3; ++i) CHECK(g.ple_mult[i] == mult[i]);
@@ -234,6 +237,38 @@ int main() {
         CHECK(read_geometry(meta, g, err));
         CHECK(g.ple_mult[0] == 0);   // sin multiplicadores no hay hash
         CHECK(g.ple_layer == 1);
+    }
+
+    // ---- Y el caso por el que existe la guarda: un fichero con el bloque PLE pero SIN
+    // `embedding_length_per_layer_input` deja `ple_head_dim` en su default (160), y 16 cabezas de 160 son
+    // 2560 floats en un buffer de 2048.  `read_geometry` NO lo rechaza - el default es usable - asi que el
+    // cruce lo hace `qwen4_ple_open`, y este bloque fija que el producto es el que ahi se compara.
+    {
+        MapMeta meta;
+        meta.num("qwen4exp.block_count", 41);
+        meta.num("qwen4exp.embedding_length", 2048);
+        meta.num("qwen4exp.expert_count", 256);
+        meta.num("qwen4exp.expert_used_count", 8);
+        meta.num("qwen4exp.attention.head_count", 16);
+        meta.num("qwen4exp.attention.head_count_kv", 2);
+        meta.num("qwen4exp.hyper_connection.count", 4);
+        meta.num("qwen4exp.hyper_connection.low_rank", 256);
+        // embedding_length_per_layer_input AUSENTE: el default es 160
+        meta.num("qwen4exp.ple.ngram_size", 3);
+        meta.num("qwen4exp.ple.heads_per_ngram", 8);
+        meta.num("qwen4exp.ple.conv_kernel", 4);
+        meta.arr("qwen4exp.ple.layer_multipliers",
+                 std::vector<uint64_t>{23703573157769ull, 20109073645365ull, 8052911324071ull});
+        std::vector<uint64_t> offs(16, 0), voc(16, 1);
+        meta.arr("qwen4exp.ple.head_offsets", offs);
+        meta.arr("qwen4exp.ple.head_vocab_sizes", voc);
+        meta.arr("qwen4exp.ple.layers", {1});
+
+        Geometry g;
+        std::string err;
+        CHECK(read_geometry(meta, g, err));
+        CHECK(g.ple_head_dim == 160);   // el default, no lo que el fichero declara
+        CHECK(g.ple_n_heads() * g.ple_head_dim != g.n_embd);   // 2560 != 2048: la guarda lo rechaza
     }
 
     std::printf("all OK\n");

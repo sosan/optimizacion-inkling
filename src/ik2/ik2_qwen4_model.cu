@@ -1160,6 +1160,21 @@ bool qwen4_ple_open(Qwen4Model& m, const std::string& path, std::string& err) {
         m.ple.table.close();
         return false;
     }
+    // EL DESBORDAMIENTO: `gather` escribe `ple_n_heads * head_dim` floats y el buffer de host mide
+    // `n_embd`.  Nada mas arriba la geometría exige que las cabezas quepan (<= 16) y que cada fila sea
+    // multiplo de 32, pero NINGUNA comprueba el producto: con el default de `embedding_length_per_layer_input`
+    // (160) y 16 cabezas eso son 2560 floats en un buffer de 2048 - un desbordamiento del heap de host,
+    // silencioso hasta que corrompe algo.  Se valida aqui, que es el unico punto donde se sabe que el PLE
+    // esta en juego (un fichero sin bloque PLE no tiene por que cuadrar y no debe rechazar).
+    const int64_t gathered = m.g.ple_n_heads() * m.g.ple_head_dim;
+    if (gathered != m.g.n_embd) {
+        err = "the PLE: the hash gathers " + std::to_string(m.g.ple_n_heads()) + " heads of " +
+              std::to_string(m.g.ple_head_dim) + " values = " + std::to_string(gathered) +
+              ", and the model's n_embd is " + std::to_string(m.g.n_embd) +
+              " - the gathered rows would not fit the block's buffer";
+        m.ple.table.close();
+        return false;
+    }
     m.ple.enabled = true;
     return true;
 }
