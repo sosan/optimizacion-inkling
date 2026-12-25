@@ -125,13 +125,17 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
         const char* v = std::getenv("IK2_GR_DUMP");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
-    if (gr_dump) {
-        std::fprintf(stderr, "ik2: layer %d gr: R=%p norm=%p down=%p up=%p inject=%p | gated=%p lo=%p xn=%p xq=%p lq=%p ws.bytes=%zu need=%zu\n",
+    const bool gr_null = R == nullptr || w.hc_attn_norm == nullptr || w.hc_attn_down == nullptr ||
+                        w.hc_attn_up == nullptr || w.hc_attn_inject == nullptr || s.h_norm == nullptr ||
+                        s.inject == nullptr || s.gr.xn == nullptr || s.gr.xq == nullptr;
+    if (gr_dump || gr_null) {
+        std::fprintf(stderr, "ik2: layer %d gr: R=%p norm=%p down=%p up=%p inject=%p | gated=%p lo=%p xn=%p xq=%p lq=%p ws.bytes=%zu need=%zu%s\n",
                      (int) s.layer_index, (const void*) R, (const void*) w.hc_attn_norm,
                      (const void*) w.hc_attn_down, (const void*) w.hc_attn_up, (const void*) w.hc_attn_inject,
                      (const void*) s.gr.gated, (const void*) s.gr.lo, (const void*) s.gr.xn,
                      (const void*) s.gr.xq, (const void*) s.gr.lq, s.gr.bytes,
-                     strata::kernels::gr_workspace_bytes(strata::kernels::GrShapes{g.n_embd, g.hc, g.hc_lr}));
+                     strata::kernels::gr_workspace_bytes(strata::kernels::GrShapes{g.n_embd, g.hc, g.hc_lr}),
+                     gr_null ? "   <-- NULO" : "");
         std::fprintf(stderr, "ik2: layer %d gr: n_embd=%lld hc=%lld hc_lr=%lld\n", (int) s.layer_index,
                      (long long) g.n_embd, (long long) g.hc, (long long) g.hc_lr);
     }
