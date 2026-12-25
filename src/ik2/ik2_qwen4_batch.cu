@@ -11,6 +11,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "ik2_kernels.cuh"
 #include "ik2_qwen4_prefill.cuh"
 #include "strata/kernels/bf16_gemv.hpp"
@@ -113,6 +116,28 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
 
     // ---- la mitad de atención: el mixer colapsa cada pila a su vector
     if (hc) {
+        // IK2_GR_DUMP=1: lo que el kernel de hc va a recibir, en el camino de LOTE (el del prefill, que
+        // es donde aparece el primer fallo).  Sin esto, un puntero nulo se ve como un acceso ilegal con
+        // una direccion que no dice cual de los cinco es.
+        static const bool gr_dump = [] {
+            const char* v = std::getenv("IK2_GR_DUMP");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        // La capa 0 siempre; cualquier otra capa SÓLO si algo va nulo, para que un nulo que aparece más
+        // tarde no se escape y la salida no crezca sin límite.
+        const bool gr_null = R == nullptr || w.hc_attn_norm == nullptr || w.hc_attn_down == nullptr ||
+                             w.hc_attn_up == nullptr || w.hc_attn_inject == nullptr || bs.h_norm == nullptr ||
+                             bs.lo == nullptr || bs.gated == nullptr || bs.inject == nullptr;
+        if (gr_dump && (s.layer_index == 0 || gr_null)) {
+            std::fprintf(stderr,
+                         "ik2: batch layer %lld gr: R=%p norm=%p down=%p up=%p inject=%p | mixed=%p lo=%p "
+                         "gated=%p in=%p | ws.bytes=%zu need=%zu B=%lld n_embd=%lld hc=%lld hc_lr=%lld%s\n",
+                         (long long) s.layer_index, (const void*) R, (const void*) w.hc_attn_norm,
+                         (const void*) w.hc_attn_down, (const void*) w.hc_attn_up, (const void*) w.hc_attn_inject,
+                         (void*) bs.h_norm, (void*) bs.lo, (void*) bs.gated, (void*) bs.inject, s.gr.bytes,
+                         strata::kernels::gr_workspace_bytes({ne, g.hc, g.hc_lr}), (long long) B, (long long) ne,
+                         (long long) g.hc, (long long) g.hc_lr, gr_null ? "   <-- NULO" : "");
+        }
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
         strata::kernels::gr_read_multi(R, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, w.hc_attn_inject, eps, gs,
                                        s.gr, bs.xn, bs.lo, bs.gated, bs.h_norm, bs.inject, (int) B, stream);
@@ -174,6 +199,20 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
 
     // ---- la mitad MoE: la segunda lectura del mixer (o la norma plana)
     if (hc) {
+        static const bool gr_dump2 = [] {
+            const char* v = std::getenv("IK2_GR_DUMP");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const bool gr_null2 = R == nullptr || w.hc_ffn_norm == nullptr || w.hc_ffn_down == nullptr ||
+                              w.hc_ffn_up == nullptr || w.hc_ffn_inject == nullptr || bs.f_norm == nullptr ||
+                              bs.lo == nullptr || bs.gated == nullptr || bs.inject == nullptr;
+        if (gr_dump2 && (s.layer_index == 0 || gr_null2)) {
+            std::fprintf(stderr,
+                         "ik2: batch layer %lld gr ffn: R=%p norm=%p down=%p up=%p inject=%p | mixed=%p%s\n",
+                         (long long) s.layer_index, (const void*) R, (const void*) w.hc_ffn_norm,
+                         (const void*) w.hc_ffn_down, (const void*) w.hc_ffn_up, (const void*) w.hc_ffn_inject,
+                         (void*) bs.f_norm, gr_null2 ? "   <-- NULO" : "");
+        }
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
         strata::kernels::gr_read_multi(R, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, w.hc_ffn_inject, eps, gs,
                                        s.gr, bs.xn, bs.lo, bs.gated, bs.f_norm, bs.inject, (int) B, stream);
