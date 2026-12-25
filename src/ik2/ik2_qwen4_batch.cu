@@ -114,8 +114,29 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
     const int64_t blocks = (ne + threads - 1) / threads;
     if (B <= 0) return;
 
+    // Un peso de hc nulo no se ve: `gr_norm_kernel` lo desreferencia y CUDA devuelve un acceso ilegal
+    // con una direccion (0x80 = elemento 32 de un puntero nulo) que no dice CUAL de los cinco es.  Esta
+    // guarda lo convierte en un mensaje con el nombre del tensor.  Un `if (!p)` por capa y por mitad es
+    // nada frente a los cientos de lanzamientos que vienen detras.
+    auto req = [&](const void* p, const char* what) {
+        if (p != nullptr) return;
+        std::fprintf(stderr, "maya-ik2: layer %lld: %s is null (the load reported success, so this is a bug)\n",
+                     (long long) s.layer_index, what);
+        std::exit(1);
+    };
+
     // ---- la mitad de atención: el mixer colapsa cada pila a su vector
     if (hc) {
+        req(R, "R (the batch residual stack)");
+        req(w.hc_attn_norm, "hc_attn_norm");
+        req(w.hc_attn_down, "hc_attn_down");
+        req(w.hc_attn_up, "hc_attn_up");
+        req(w.hc_attn_inject, "hc_attn_inject");
+        req(bs.h_norm, "the batch scratch's h_norm");
+        req(bs.inject, "the batch scratch's inject");
+        req(s.gr.xn, "the gr workspace's xn");
+        req(s.gr.xq, "the gr workspace's xq");
+        req(s.gr.lq, "the gr workspace's lq");
         // IK2_GR_DUMP=1: lo que el kernel de hc va a recibir, en el camino de LOTE (el del prefill, que
         // es donde aparece el primer fallo).  Sin esto, un puntero nulo se ve como un acceso ilegal con
         // una direccion que no dice cual de los cinco es.
@@ -199,6 +220,16 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
 
     // ---- la mitad MoE: la segunda lectura del mixer (o la norma plana)
     if (hc) {
+        req(R, "R (the batch residual stack)");
+        req(w.hc_ffn_norm, "hc_ffn_norm");
+        req(w.hc_ffn_down, "hc_ffn_down");
+        req(w.hc_ffn_up, "hc_ffn_up");
+        req(w.hc_ffn_inject, "hc_ffn_inject");
+        req(bs.f_norm, "the batch scratch's f_norm");
+        req(bs.inject, "the batch scratch's inject");
+        req(s.gr.xn, "the gr workspace's xn");
+        req(s.gr.xq, "the gr workspace's xq");
+        req(s.gr.lq, "the gr workspace's lq");
         static const bool gr_dump2 = [] {
             const char* v = std::getenv("IK2_GR_DUMP");
             return v != nullptr && v[0] != '\0' && v[0] != '0';
