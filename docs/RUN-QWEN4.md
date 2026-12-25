@@ -9,7 +9,7 @@ secuencia va del contenedor vacio a la primera generacion.  Fija el tag y no lo 
 troceador tienen que ser del mismo commit.
 
 ```bash
-TAG=v0.4.0-qwen4-port-4c8b248e1
+TAG=v0.4.2-qwen4-port-ff3a6089d
 BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$TAG
 
 mkdir -p bin models
@@ -49,10 +49,10 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  4c8b248e trae --check y el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH).
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.0-qwen4-port-4c8b248e1
+# Tag fijo: reproducible.  ff3a6089 trae --check y el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH).
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.2-qwen4-port-ff3a6089d
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.0-qwen4-port-4c8b248e1-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.2-qwen4-port-ff3a6089d-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
@@ -168,17 +168,30 @@ maya-ik2: layer 0: gr_read (atencion): an illegal memory access was encountered
 Las etapas son `gr_read (atencion)`, `qsa_layer_step`, `gdn_layer_step`, `gr_write (atencion)`,
 `gr_read (ffn)`, `moe (ruta + compartido + ruteados)`, `gr_write (ffn)` y `residuo (atencion)`.
 
-**`IK2_GR_DUMP=1`** — imprime en la capa 0 los punteros que recibe el kernel de hiper-conexiones y el
-tamano del workspace:
+**`IK2_GR_DUMP=1`** — imprime los punteros que recibe el kernel de hiper-conexiones y el tamano del
+workspace.  Lo hace en **los dos caminos**, porque son kernels distintos y fallan por su cuenta:
+
+- el de un token (`ik2: layer N gr:`), que es el del decode;
+- el del **lote** (`ik2: batch layer N gr:` y `... gr ffn:`), que es el del **prefill** — el primero
+  que corre, y por tanto el primero que puede fallar.
 
 ```
-ik2: layer 0 gr: R=0x... norm=0x... down=0x... up=0x... inject=0x... | gated=... lo=... xn=... xq=... lq=...
-ik2: layer 0 gr: ws.bytes=83456 need=83456  n_embd=2048 hc=4 hc_lr=256
+ik2: batch layer 0 gr: R=0x... norm=0x... down=0x... up=0x... inject=0x... | mixed=... lo=... gated=... in=... | ws.bytes=83456 need=83456 B=8 n_embd=2048 hc=4 hc_lr=256
+ik2: batch layer 0 gr ffn: R=0x... norm=0x... down=0x... up=0x... inject=0x... | mixed=0x...
 ```
 
-Si un puntero sale `(nil)`, ese peso no se cargo.  Si `ws.bytes` es menor que `need`, el workspace no
-se tallo.  Si todo sale con direccion valida y los bytes cuadran, el fallo esta en un indice dentro del
-kernel, y entonces si hace falta `compute-sanitizer --tool memcheck`.
+En el lote imprime la capa 0 siempre, y **cualquier** capa en la que alguno de los punteros sea nulo
+(marcada con `<-- NULO`), para que un nulo que aparece mas tarde no se escape.
+
+Si un puntero sale `(nil)` o `0x0`, ese peso no se cargo: el mensaje dice cual por su nombre en la
+linea.  Si `ws.bytes` es menor que `need`, el workspace no se tallo.  Si todo sale con direccion valida
+y los bytes cuadran, el fallo esta en un indice dentro del kernel, y entonces si hace falta
+`compute-sanitizer --tool memcheck`.
+
+**`--no-mtp`** — apaga el bloque MTP.  El MTP corre **por defecto** siempre que el fichero lo trae
+(`trunk40.gguf` con `--keep-mtp`), y su ronda va en el mismo bucle que el decode del target: un fallo
+ahi no se puede atribuir a uno u otro.  Con `--no-mtp` el bucle se queda con el target solo; si asi
+genera y con el MTP encendido no, el fallo esta en el bloque MTP o en el verificador.
 
 Las dos variables cuestan nada cuando no se usan: sin ellas el motor no imprime ni sincroniza nada
 extra.
