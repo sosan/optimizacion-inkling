@@ -6,6 +6,9 @@
 // weights, both of which the host reference pins down.
 #include "ik2_qwen4_mtp.cuh"
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "ik2_head_proj.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_qwen4_layer.cuh"
@@ -160,6 +163,13 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* strea
 
     // ---- la cabeza del bloque: su propio mixer sobre la pila, y la matriz de salida del TARGET
     {
+        if (!m.mtp_R || !m.mtp_w.hc_head_norm || !m.mtp_w.hc_head_down || !m.mtp_w.hc_head_up || !m.mtp_h ||
+            !m.scratch.gr.xn) {
+            std::fprintf(stderr, "maya-ik2: MTP head: R=%p norm=%p down=%p up=%p h=%p xn=%p\n", (const void*) m.mtp_R,
+                         (const void*) m.mtp_w.hc_head_norm, (const void*) m.mtp_w.hc_head_down,
+                         (const void*) m.mtp_w.hc_head_up, (void*) m.mtp_h, (void*) m.scratch.gr.xn);
+            std::exit(1);
+        }
         const strata::kernels::GrShapes gs{ne, hc, g.hc_lr};
         strata::kernels::gr_read(m.mtp_R, m.mtp_w.hc_head_norm, m.mtp_w.hc_head_down, m.mtp_w.hc_head_up, nullptr,
                                  (float) g.rms_eps, gs, m.scratch.gr, m.mtp_h, nullptr, st);

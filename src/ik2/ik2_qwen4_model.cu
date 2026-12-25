@@ -1478,6 +1478,12 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
     if (hc) {
         // el mixer final: gr_read con los output_hc_* y w_inject NULL (no hay write-back que portear),
         // y su `mixed` es lo que lee la matriz de salida.  Sustituye a la norma final final.
+        if (!m.R || !m.out_hc_norm || !m.out_hc_down || !m.out_hc_up || !m.h || !m.scratch.gr.xn) {
+            std::fprintf(stderr, "maya-ik2: final mixer (un token): R=%p norm=%p down=%p up=%p h=%p xn=%p\n",
+                         (const void*) m.R, (const void*) m.out_hc_norm, (const void*) m.out_hc_down,
+                         (const void*) m.out_hc_up, (void*) m.h, (void*) m.scratch.gr.xn);
+            std::exit(1);
+        }
         const strata::kernels::GrShapes gs{m.g.n_embd, m.g.hc, m.g.hc_lr};
         strata::kernels::gr_read(m.R, m.out_hc_norm, m.out_hc_down, m.out_hc_up, nullptr,
                                  (float) m.g.rms_eps, gs, m.scratch.gr, m.h, nullptr, stream);
@@ -1606,6 +1612,13 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
     // ---- la cabeza: el mixer final (o la norma final) y la matriz de salida, en lote
     if (hc) {
         // el mixer final lee la pila del token y no escribe de vuelta (no hay write-back que portear)
+        if (!m.batch.R || !m.out_hc_norm || !m.out_hc_down || !m.out_hc_up || !m.batch.h ||
+            !m.scratch.gr.xn) {
+            std::fprintf(stderr, "maya-ik2: final mixer (lote): R=%p norm=%p down=%p up=%p h=%p xn=%p\n",
+                         (const void*) m.batch.R, (const void*) m.out_hc_norm, (const void*) m.out_hc_down,
+                         (const void*) m.out_hc_up, (void*) m.batch.h, (void*) m.scratch.gr.xn);
+            std::exit(1);
+        }
         const strata::kernels::GrShapes gs{ne, m.g.hc, m.g.hc_lr};
         for (int t = 0; t < B; ++t)
             strata::kernels::gr_read(m.batch.R + (size_t) t * m.g.hc * ne, m.out_hc_norm, m.out_hc_down, m.out_hc_up,
