@@ -137,6 +137,8 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         req(s.gr.xn, "the gr workspace's xn");
         req(s.gr.xq, "the gr workspace's xq");
         req(s.gr.lq, "the gr workspace's lq");
+        req(s.gr.gated, "the gr workspace's gated");
+        req(s.gr.lo, "the gr workspace's lo");
         // IK2_GR_DUMP=1: lo que el kernel de hc va a recibir, en el camino de LOTE (el del prefill, que
         // es donde aparece el primer fallo).  Sin esto, un puntero nulo se ve como un acceso ilegal con
         // una direccion que no dice cual de los cinco es.
@@ -230,6 +232,8 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         req(s.gr.xn, "the gr workspace's xn");
         req(s.gr.xq, "the gr workspace's xq");
         req(s.gr.lq, "the gr workspace's lq");
+        req(s.gr.gated, "the gr workspace's gated");
+        req(s.gr.lo, "the gr workspace's lo");
         static const bool gr_dump2 = [] {
             const char* v = std::getenv("IK2_GR_DUMP");
             return v != nullptr && v[0] != '\0' && v[0] != '0';

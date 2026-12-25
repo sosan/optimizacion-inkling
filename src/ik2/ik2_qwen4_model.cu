@@ -1572,7 +1572,11 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
     cudaMemcpyAsync(m.batch.h, rows.data(), (size_t) B * (size_t) ne * 4, cudaMemcpyHostToDevice,
                     (cudaStream_t) stream);
 
-    const bool hc = m.g.hc > 0 && m.R != nullptr;
+    // `m.batch.R`, no `m.R`: este camino usa la pila del LOTE.  Con `m.R` la condicion podia salir falsa
+    // y entonces el `else` de mas abajo usaba `m.out_norm`, que con hiper-conexiones es nulo (el loader no
+    // lo lee: el papel de la norma final lo hace `gr_read`).  Los dos buffers se reservan juntos, asi que
+    // hoy las dos condiciones dan lo mismo; la que se lee aqui es la del buffer que se usa.
+    const bool hc = m.g.hc > 0 && m.batch.R != nullptr;
 
     // ---- la pila de cada token: SU embedding, difundido a cada stream (la referencia: repeat_4d)
     if (hc) broadcast_streams(m.batch.h, m.batch.R, ne, m.g.hc, B, stream);
