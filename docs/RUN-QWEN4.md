@@ -2,6 +2,39 @@
 
 Esto es el camino completo, desde cero, con lo que hay en este repositorio.
 
+## Arranque en frio (todo de una vez)
+
+En un contenedor nuevo no hay nada: ni el binario, ni el troceador, ni el `trunk40.gguf`.  Esta
+secuencia va del contenedor vacio a la primera generacion.  Fija el tag y no lo cambies: motor y
+troceador tienen que ser del mismo commit.
+
+```bash
+TAG=v0.4.0-qwen4-port-4c8b248e1
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$TAG
+
+mkdir -p bin models
+wget -q -O bin/inkling-custom-engine   "$BASE/inkling-custom-engine-$TAG-linux"
+wget -q -O qwen4_split_gguf_min.py     "$BASE/qwen4_split_gguf_min.py"
+wget -q -O qwen4_merged.py             "$BASE/qwen4_merged.py"
+wget -q -O RUN-QWEN4.md                "$BASE/RUN-QWEN4.md"
+chmod +x bin/inkling-custom-engine
+
+hf download hf://ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf --local-dir models
+
+python3 qwen4_split_gguf_min.py \
+  --gguf models/Qwen4-35B-A3B-GSQ-RCO-IQ3_XXS-00001-of-00002.gguf \
+  --out trunk40.gguf --keep-mtp
+
+./bin/inkling-custom-engine --model trunk40.gguf --check
+```
+
+Tres cosas que fallan si se saltan:
+
+- `qwen4_merged.py` va **en el mismo directorio** que el troceador: el troceador lo importa.
+- El troceador **lee** 15,5 GB y **escribe** ~14,5 GB: hacen falta ~30 GB libres.
+- Todas las rutas son relativas al directorio que tiene `models/`, `bin/` y los dos `.py`.  Si lo
+  corres desde otro sitio, `models/...` cambia (`../models/...` en el `bin/` de antes).
+
 ## 1. El motor
 
 El binario está en un *release* (los *assets* de un release se descargan sin token; los de un run de
@@ -12,10 +45,10 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  def1b9438 trae --check.
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.3.2-qwen4-port-bf207b290
+# Tag fijo: reproducible.  4c8b248e trae --check y el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH).
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.0-qwen4-port-4c8b248e1
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.3.2-qwen4-port-bf207b290-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.0-qwen4-port-4c8b248e1-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
@@ -110,7 +143,43 @@ fichero truncado abre bien (la cabecera cabe) y revienta a mitad de carga; `--ch
 
 Si falla, el mensaje es el mismo que daría la carga, pero llega antes de gastar un `cudaMalloc`.
 
-## 6. Correr
+## 6. Cuando algo falla: el diagnostico por etapa
+
+Un `an illegal memory access was encountered` en un kernel no dice **que** kernel faulta: CUDA lo
+reporta en la primera llamada que sincroniza, que suele ser otra.  El motor tiene dos variables de
+entorno que lo resuelven sin sanitizer:
+
+```bash
+IK2_GR_DUMP=1 IK2_SYNC_EACH=1 ./inkling-custom-engine --model trunk40.gguf \
+  --ctx 4096 --prompt "hola" --gen 1 --temp 0
+```
+
+**`IK2_SYNC_EACH=1`** — sincroniza y comprueba `cudaGetLastError()` tras **cada** etapa de la capa, y
+la nombra:
+
+```
+maya-ik2: layer 0: gr_read (atencion): an illegal memory access was encountered
+```
+
+Las etapas son `gr_read (atencion)`, `qsa_layer_step`, `gdn_layer_step`, `gr_write (atencion)`,
+`gr_read (ffn)`, `moe (ruta + compartido + ruteados)`, `gr_write (ffn)` y `residuo (atencion)`.
+
+**`IK2_GR_DUMP=1`** — imprime en la capa 0 los punteros que recibe el kernel de hiper-conexiones y el
+tamano del workspace:
+
+```
+ik2: layer 0 gr: R=0x... norm=0x... down=0x... up=0x... inject=0x... | gated=... lo=... xn=... xq=... lq=...
+ik2: layer 0 gr: ws.bytes=83456 need=83456  n_embd=2048 hc=4 hc_lr=256
+```
+
+Si un puntero sale `(nil)`, ese peso no se cargo.  Si `ws.bytes` es menor que `need`, el workspace no
+se tallo.  Si todo sale con direccion valida y los bytes cuadran, el fallo esta en un indice dentro del
+kernel, y entonces si hace falta `compute-sanitizer --tool memcheck`.
+
+Las dos variables cuestan nada cuando no se usan: sin ellas el motor no imprime ni sincroniza nada
+extra.
+
+## 7. Correr
 
 ```bash
 ./inkling-custom-engine --model trunk40.gguf \
@@ -150,7 +219,7 @@ Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la t
 | `--dflash2` | el pack del drafter DFlash2 (`dflash2-q4_0-sel4.pack`) |
 | `--user`, `--system` | el chat (aplica la plantilla del GGUF) |
 
-## 7. Qué mirar
+## 8. Qué mirar
 
 El motor imprime su revisión y su geometría al arrancar.  Estas son las líneas reales del build actual:
 
