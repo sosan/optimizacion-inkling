@@ -119,6 +119,22 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
     const int64_t ne = g.n_embd;
     const int threads = 256;
     const int64_t blocks = (ne + threads - 1) / threads;
+    // IK2_GR_DUMP=1: los punteros que `gr_read` va a recibir.  Un `gr_read: an illegal memory access` en la
+    // primera capa es indistinguible de un peso que no se cargo: esto lo separa sin sanitizer.
+    static const bool gr_dump = [] {
+        const char* v = std::getenv("IK2_GR_DUMP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    if (gr_dump) {
+        std::fprintf(stderr, "ik2: layer %d gr: R=%p norm=%p down=%p up=%p inject=%p | gated=%p lo=%p xn=%p xq=%p lq=%p ws.bytes=%zu need=%zu\n",
+                     (int) s.layer_index, (const void*) R, (const void*) w.hc_attn_norm,
+                     (const void*) w.hc_attn_down, (const void*) w.hc_attn_up, (const void*) w.hc_attn_inject,
+                     (const void*) s.gr.gated, (const void*) s.gr.lo, (const void*) s.gr.xn,
+                     (const void*) s.gr.xq, (const void*) s.gr.lq, s.gr.bytes,
+                     strata::kernels::gr_workspace_bytes(strata::kernels::GrShapes{g.n_embd, g.hc, g.hc_lr}));
+        std::fprintf(stderr, "ik2: layer %d gr: n_embd=%lld hc=%lld hc_lr=%lld\n", (int) s.layer_index,
+                     (long long) g.n_embd, (long long) g.hc, (long long) g.hc_lr);
+    }
     const strata::kernels::GrShapes gs{g.n_embd, g.hc, g.hc_lr};
     using strata::kernels::gr_read;
     using strata::kernels::gr_write;
