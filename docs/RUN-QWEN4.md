@@ -180,8 +180,10 @@ ik2: batch layer 0 gr: R=0x... norm=0x... down=0x... up=0x... inject=0x... | mix
 ik2: batch layer 0 gr ffn: R=0x... norm=0x... down=0x... up=0x... inject=0x... | mixed=0x...
 ```
 
-En el lote imprime la capa 0 siempre, y **cualquier** capa en la que alguno de los punteros sea nulo
-(marcada con `<-- NULO`), para que un nulo que aparece mas tarde no se escape.
+En el lote la capa 0 imprime **siempre**, sin variable de entorno: son dos lineas por trozo (no por
+capa), y es lo que distingue `R` de `w_norm` cuando el kernel falla con una direccion que no dice cual
+de los dos es.  Ademas imprime **cualquier** capa en la que alguno de los punteros sea nulo (marcada con
+`<-- NULO`), para que un nulo que aparece mas tarde no se escape.
 
 Si un puntero sale `(nil)` o `0x0`, ese peso no se cargo: el mensaje dice cual por su nombre en la
 linea.  Si `ws.bytes` es menor que `need`, el workspace no se tallo.  Si todo sale con direccion valida
