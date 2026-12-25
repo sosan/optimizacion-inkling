@@ -3,6 +3,9 @@
 
 #include <cuda_runtime.h>
 
+#include <cstdio>
+#include <cstdlib>
+
 #include "ik2_kernels.cuh"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -24,6 +27,36 @@ __global__ void add_kernel(const float* __restrict__ a, const float* __restrict_
 }
 
 }  // namespace
+
+/// Whether every stage is checked against the stream it went to.
+///
+/// An illegal access inside a kernel is reported by the FIRST call that synchronizes, not by the launch that
+/// faulted: without this, a bad index in the conv of layer 3 is reported as "gr_read" on layer 0, and the name
+/// in the error is a lie that costs an hour. With `IK2_SYNC_EACH=1` the layer syncs after every stage and names
+/// the one that broke. Off by default, because a sync per stage is a stall per stage.
+bool sync_each() {
+    static const bool on = [] {
+        const char* v = std::getenv("IK2_SYNC_EACH");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+/// Checks the launches since the last stage and, when `sync_each()`, waits for them.
+void stage_ok(int64_t layer, const char* what, void* stream) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "maya-ik2: layer %lld: %s: %s\n", (long long) layer, what, cudaGetErrorString(e));
+        std::exit(1);
+    }
+    if (sync_each() && stream == nullptr) {
+        const cudaError_t se = cudaDeviceSynchronize();
+        if (se != cudaSuccess) {
+            std::fprintf(stderr, "maya-ik2: layer %lld: %s: %s\n", (long long) layer, what, cudaGetErrorString(se));
+            std::exit(1);
+        }
+    }
+}
 
 
 void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, bool is_qsa, GdnState* gdn_st,
@@ -59,6 +92,7 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
 
     // ---- the first residual
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(h_in, s.attn_out, s.h_mid, ne);
+    stage_ok(s.layer_index, "residuo (atencion)", stream);
 
     // ---- the MoE half's input: the stream, normalised
     cudaMemcpyAsync(s.f_norm, s.h_mid, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
@@ -94,6 +128,7 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
     // distingue - lee una activación normalizada, y aquí la normalización la hizo gr_read.
     gr_read(R, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, w.hc_attn_inject, (float) eps, gs, s.gr, s.h_norm,
             s.inject, stream);
+    stage_ok(s.layer_index, "gr_read (atencion)", stream);
     strata::kernels::f32_to_f16_bulk(s.h_norm, s.h_norm16, ne, stream);
 
     if (is_qsa) {
@@ -111,13 +146,16 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
         gdn_project_out(blas, p, w.gdn, s.gdn.y, s.proj16, s.proj, stream);
         cudaMemcpyAsync(s.attn_out, s.proj, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     }
+    stage_ok(s.layer_index, is_qsa ? "qsa_layer_step" : "gdn_layer_step", stream);
 
     // ---- el write-back de la atención: R[c] += attn_out * 2*sigmoid(inject[c]/hc), in place
     gr_write(R, s.attn_out, s.inject, gs, R, stream);
+    stage_ok(s.layer_index, "gr_write (atencion)", stream);
 
     // ---- la mitad MoE: el segundo gr_read sobreescribe mixed e inject con los del conector ffn
     gr_read(R, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, w.hc_ffn_inject, (float) eps, gs, s.gr, s.h_norm,
             s.inject, stream);
+    stage_ok(s.layer_index, "gr_read (ffn)", stream);
     strata::kernels::f32_to_f16_bulk(s.h_norm, s.h_norm16, ne, stream);
 
     // ---- el MoE: enrutador, experto compartido y los ruteados (lo que NO cambia: lee h_norm como siempre)
@@ -127,9 +165,11 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
     experts_run(blas, g, w.experts, s.moe.ids, s.moe.weights, g.n_expert_used, s.h_norm, s.h_norm16, s.experts,
                 s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
+    stage_ok(s.layer_index, "moe (ruta + compartido + ruteados)", stream);
 
     // ---- el write-back del MoE
     gr_write(R, s.moe_out, s.inject, gs, R, stream);
+    stage_ok(s.layer_index, "gr_write (ffn)", stream);
 
     // ---- el vector de control: DESPUES del write del FFN (la referencia: build_cvec, justo detras del
     // segundo build_hc_combine).  Sin vector cargado, `covers` es falso y no se toca la pila.

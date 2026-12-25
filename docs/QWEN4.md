@@ -533,8 +533,18 @@ BF16 (que es lo que el kernel del mixer multiplica), con redondeo al **más cerc
 empaquetador del motor. Para Q8_0 eso da el mismo resultado que un truncamiento (su dequantizado tiene 8
 bits de mantisa y BF16 tiene 8), así que el camino del tronco no cambia ni un bit.
 
-El `bind` acepta un tensor cuantizado para una lectura BF16, pero **no** un F32 ni un F16: sus bytes no
-son un float del ancho que el kernel lee.
+El `bind` acepta un tensor cuantizado para una lectura BF16, y también **F32**: el paquete GSQ-RCO trae en
+F32 los sesgos del router (`ffn_gate_inp_shexp.weight`) y `nextn.enorm`, y el `Loader` los ensancha a bits
+BF16 al cargar (`host_widen`, en `src/ik2/ik2_qwen4_load_host.hpp`).  **F16 no**: tiene 10 bits de mantisa
+contra los 7 de BF16, así que convertirlo perdería tres bits en silencio, y se rechaza en el `bind` **y** en
+la carga.
+
+**F32 NO ES UN TIPO DE BLOQUE**, y de ahí salió un fallo real: la tabla de bloques contesta *0 valores por
+bloque* para F32 y el dequantizador contesta `0.0f`.  Un `Loader` que mandara todo lo que no es BF16 por la
+tabla de bloques tenía sólo dos salidas para un tensor F32 — un error ruidoso (`not a whole number of
+blocks`) o, saltándose la comprobación, **ceros**, que se cargan sin queja y generan basura.  Las tres formas
+planas (F32, F16, BF16) se leen ahora fuera de la tabla, y el camino de bloques sólo lo pisa un tipo de
+bloque de verdad.
 
 ### Los expertos de una capa NO traen el mismo tipo los tres
 
