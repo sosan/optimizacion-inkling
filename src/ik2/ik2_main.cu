@@ -6160,7 +6160,7 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
                            const std::string& df2_pack, const std::string& cvec_path, int cvec_mode, int cvec_first,
                            int cvec_last, int batch_tokens, double temp, double top_p, int top_k,
-                           unsigned long long seed, const std::string& ple_gguf, bool head_fp16) {
+                           unsigned long long seed, const std::string& ple_gguf, bool head_fp16, bool no_mtp) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6287,7 +6287,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     // ---- el bloque MTP como drafter: una CADENA de propuestas (una por paso del bloque), que el target
     // verifica en un solo lote.  El bloque necesita la pila del target en la posicion del token que
     // procesa, asi que su ronda va DESPUES del decode del target (el final del bucle).
-    const bool use_mtp = M.has_mtp;
+    const bool use_mtp = M.has_mtp && !no_mtp;
     int mtp_total = 0, mtp_accepted = 0;
 
     // los sesenta mayores logits de una fila, ya en el host.  Es lo que la distribucion necesita, y lo que
@@ -6528,6 +6528,7 @@ int main(int argc, char** argv) {
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
     bool q4_head_fp16 = false;  // --head-fp16: la cabeza entera en FP16 (970 MiB) en vez de por franjas (414 MiB)
     bool q4_check = false;      // --check: guard + geometria + bind, sin tocar CUDA (dice si el fichero cargara)
+    bool q4_no_mtp = false;     // --no-mtp: apaga el bloque MTP (aisla el target del drafter)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -6575,6 +6576,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") ple_gguf = next();  // la tabla n-gram del PLE (un GGUF con un tensor)
         else if (a == "--head-fp16") q4_head_fp16 = true;   // la cabeza entera dequantizada, no por franjas
         else if (a == "--check") q4_check = true;           // guard + geometria + bind, sin CUDA
+        else if (a == "--no-mtp") q4_no_mtp = true;          // el target solo: aislar el MTP del drafter
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
         else if (a == "--cvec-layers") {                 // el rango de capas que sigue
             cvec_first = std::atoi(next().c_str());
@@ -6643,7 +6645,7 @@ int main(int argc, char** argv) {
     }
     if (model.empty() || (toks.empty() && q4_prompt.empty() && !serve))
         die("usage: maya-ik2 --model FIRST.gguf (--prompt TEXT [--user TEXT]... | --tokens 1,2,3 [--gen N] "
-            "| --serve) [--chunk 2048] [--ctx N] ... [--version]");
+            "| --serve) [--chunk 2048] [--ctx N] ... [--version] [--no-mtp]");
     // the chat template of the GGUF, in its simple form: system (optional, one), the turns in order, and the
     // generation prompt with the reasoning opened.  Tools and media are not part of it.
     std::string chat;
@@ -6703,7 +6705,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,
-                      q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf, q4_head_fp16);
+                      q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf, q4_head_fp16, q4_no_mtp);
         return 0;
     }
     const std::string a = "inkling2.";
