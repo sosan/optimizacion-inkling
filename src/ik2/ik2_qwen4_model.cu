@@ -274,7 +274,9 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
     m.qsa_max_cells = st.max_cells;
     m.qsa_cap = st.cap;
     const uint64_t kv = (uint64_t) opt.max_cells * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2;
-    const uint64_t pooled = (uint64_t) ((opt.max_cells / g.idx_block) + 1) * (uint64_t) g.idx_key_dim * 4;
+    // +2, como el engine (engine/src/core/layer.cpp:753): la fila del repuesto es la `n_bid` y el bloque que
+    // se acaba de completar escribe en la suya, asi que hace falta una mas alla del ultimo bloque completo.
+    const uint64_t pooled = (uint64_t) ((opt.max_cells / g.idx_block) + 2) * (uint64_t) g.idx_key_dim * 4;
     bool ok = true;
     ok &= cudaMalloc(&st.k_pool, kv) == cudaSuccess;
     ok &= cudaMalloc(&st.v_pool, kv) == cudaSuccess;
@@ -1363,7 +1365,7 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
         cudaMemsetAsync(st.indexer.tail, 0, (uint64_t) (m.g.idx_block - 1) * (size_t) m.g.idx_key_dim * 4,
                         (cudaStream_t) stream);
         cudaMemsetAsync(st.indexer.pooled, 0,
-                        (uint64_t) ((st.max_cells / m.g.idx_block) + 1) * (size_t) m.g.idx_key_dim * 4,
+                        (uint64_t) ((st.max_cells / m.g.idx_block) + 2) * (size_t) m.g.idx_key_dim * 4,
                         (cudaStream_t) stream);
     };
     for (Qwen4Layer& Ly : m.layers) reset_qsa(Ly);
