@@ -298,3 +298,13 @@ Todo lo de arriba compila y enlaza, y la aritmética de cada pieza está fijada 
 con un test de host. Pero **ningún kernel se ha ejecutado todavía**: no hay GPU en la máquina donde se
 desarrolló esto. El primer run es el que dirá si el camino completo (el forward en lote, la residual
 conectora, el PLE, el bloque MTP, el muestreo) da lo que debe.
+
+Lo que **sí** está verificado, con datos del fichero real del modelo (el `IQ3_XXS` de GSQ-RCO):
+
+* el **split**: 1053 tensores, y el bind los encuentra todos con su forma y un tipo legible;
+* la **geometría**: 41 capas (40 + el bloque MTP), 2048 de ancho, 16 cabezas, 4 de KV, 256 expertos
+  (8 por token), hc 4×256, el PLE con 3 n-gramas y 16 cabezas de 128 valores;
+* la **tabla del PLE**: las dos del repo (Q8_0 y BF16) tienen la misma forma y caben en lo que la
+  metadata pide;
+* el **hash**: idéntico a llama.cpp, incluido el corte por EOS y el orden del `prev`;
+* el **pack del drafter**: valida presencia, tipo y forma de cada tensor antes de usarlo.
