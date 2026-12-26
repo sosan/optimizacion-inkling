@@ -226,6 +226,33 @@ Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la t
   --gen 128 --temp 0
 ```
 
+### El orden: un fallo tapa a los demas
+
+Un `illegal memory access` **envenena el contexto de CUDA**: todo lo que se lance despues falla tambien.
+Por eso los tres subsistemas se prueban **por separado**, del mas simple al mas compuesto — y cada
+prueba tiene su forma de apagarlo:
+
+```bash
+# 1. EL MODELO SOLO (ni PLE, ni drafter, ni MTP)
+./inkling-custom-engine --model trunk40.gguf --ctx 4096 --no-mtp \
+  --prompt "hola" --gen 8 --temp 0
+
+# 2. + EL PLE (con la tabla real)
+./inkling-custom-engine --model trunk40.gguf --ctx 4096 --no-mtp \
+  --ple-gguf models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf \
+  --prompt "hola" --gen 8 --temp 0
+
+# 3. + EL DRAFTER (el pack y el MTP)
+./inkling-custom-engine --model trunk40.gguf --ctx 4096 \
+  --dflash2 dflash2-q4_0-sel4.pack \
+  --prompt "hola" --gen 8 --temp 0
+```
+
+El **MTP corre por defecto** si el fichero trae el bloque (`--no-mtp` lo apaga): sin esa bandera, un
+fallo del MTP aparece **antes** que el texto del modelo y tapa lo que estabas mirando.
+
+Si el paso 1 falla, los otros dos no dicen nada: arregla ese primero.
+
 ### Las banderas que importan
 
 | Bandera | Qué hace |
@@ -241,6 +268,7 @@ Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la t
 | `--ple-gguf` | la tabla n-gram del PLE |
 | `--cvec` | el vector de control (el seam 5.6 del README) |
 | `--dflash2` | el pack del drafter DFlash2 (`dflash2-q4_0-sel4.pack`) |
+| `--no-mtp` | apaga el bloque MTP (corre por defecto si el fichero lo trae) |
 | `--user`, `--system` | el chat (aplica la plantilla del GGUF) |
 
 ## 8. Qué mirar
