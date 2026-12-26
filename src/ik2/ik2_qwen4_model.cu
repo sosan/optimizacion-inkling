@@ -360,6 +360,10 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
     }
     // ---- the attention half, whichever it is.  `qsa_override` es el bloque MTP: es una capa de
     // atencion completa, pero su indice no cae en el patron del tronco (40 % 4 != 3).
+    //
+    // La rama QSA NO puede volver antes de la residual conectora: era lo que hacia que las diez capas
+    // QSA salieran con sus ocho pesos de hc a null, con la carga habiendo "triunfado".  Las que
+    // fallaban primero eran las de attn (las 3), que es la primera que corre en GPU.
     const bool qsa_layer = qsa_override || g.is_qsa(l);
     if (qsa_layer) {
         want("attn_q.weight");
@@ -510,40 +514,40 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
             if (err.empty()) err = "a QSA weight could not be read";
             return false;
         }
-        return true;
+    } else {
+        // the linear attention: the five projections, the closing one and the four scalars
+        const TensorView* qkv = t[i++];
+        const TensorView* gate = t[i++];
+        const TensorView* out_w = t[i++];
+        const TensorView* alpha = t[i++];
+        const TensorView* beta = t[i++];
+        const TensorView* conv = t[i++];
+        const TensorView* norm = t[i++];
+        const TensorView* dt = t[i++];
+        const TensorView* a = t[i++];
+        out.w.gdn.w_qkv = (const uint16_t*) ld.read(*qkv, Read::kMatF16, g.ssm_conv_channels, g.n_embd, err);
+        out.w.gdn.w_gate = (const uint16_t*) ld.read(*gate, Read::kMatF16, g.ssm_value_dim, g.n_embd, err);
+        out.w.gdn.w_out = (const uint16_t*) ld.read(*out_w, Read::kMatF16, g.n_embd, g.ssm_value_dim, err);
+        out.w.gdn.w_alpha = (const uint16_t*) ld.read(*alpha, Read::kMatBF16, g.ssm_v_heads, g.n_embd, err);
+        out.w.gdn.w_beta = (const uint16_t*) ld.read(*beta, Read::kMatBF16, g.ssm_v_heads, g.n_embd, err);
+        out.w.ssm_conv = (const float*) ld.read(*conv, Read::kMatF32, g.ssm_conv_channels, g.ssm_d_conv, err);
+        out.w.ssm_norm = (const float*) ld.read(*norm, Read::kVecF32, g.ssm_value_dim, 1, err);
+        out.w.ssm_dt = (const float*) ld.read(*dt, Read::kVecF32, g.ssm_v_heads, 1, err);
+        out.w.ssm_a = (const float*) ld.read(*a, Read::kVecF32, g.ssm_v_heads, 1, err);
+        for (const void* w : {(const void*) out.w.gdn.w_qkv, (const void*) out.w.gdn.w_gate, (const void*) out.w.gdn.w_out,
+                              (const void*) out.w.gdn.w_alpha, (const void*) out.w.gdn.w_beta,
+                              (const void*) out.w.ssm_conv, (const void*) out.w.ssm_norm, (const void*) out.w.ssm_dt,
+                              (const void*) out.w.ssm_a}) {
+            if (!w) ok = false;
+            else out.owned.push_back((void*) w);
+        }
+        if (!ok) {
+            if (err.empty()) err = "a GDN weight could not be read";
+            return false;
+        }
     }
 
-    // the linear attention: the five projections, the closing one and the four scalars
-    const TensorView* qkv = t[i++];
-    const TensorView* gate = t[i++];
-    const TensorView* out_w = t[i++];
-    const TensorView* alpha = t[i++];
-    const TensorView* beta = t[i++];
-    const TensorView* conv = t[i++];
-    const TensorView* norm = t[i++];
-    const TensorView* dt = t[i++];
-    const TensorView* a = t[i++];
-    out.w.gdn.w_qkv = (const uint16_t*) ld.read(*qkv, Read::kMatF16, g.ssm_conv_channels, g.n_embd, err);
-    out.w.gdn.w_gate = (const uint16_t*) ld.read(*gate, Read::kMatF16, g.ssm_value_dim, g.n_embd, err);
-    out.w.gdn.w_out = (const uint16_t*) ld.read(*out_w, Read::kMatF16, g.n_embd, g.ssm_value_dim, err);
-    out.w.gdn.w_alpha = (const uint16_t*) ld.read(*alpha, Read::kMatBF16, g.ssm_v_heads, g.n_embd, err);
-    out.w.gdn.w_beta = (const uint16_t*) ld.read(*beta, Read::kMatBF16, g.ssm_v_heads, g.n_embd, err);
-    out.w.ssm_conv = (const float*) ld.read(*conv, Read::kMatF32, g.ssm_conv_channels, g.ssm_d_conv, err);
-    out.w.ssm_norm = (const float*) ld.read(*norm, Read::kVecF32, g.ssm_value_dim, 1, err);
-    out.w.ssm_dt = (const float*) ld.read(*dt, Read::kVecF32, g.ssm_v_heads, 1, err);
-    out.w.ssm_a = (const float*) ld.read(*a, Read::kVecF32, g.ssm_v_heads, 1, err);
-    for (const void* w : {(const void*) out.w.gdn.w_qkv, (const void*) out.w.gdn.w_gate, (const void*) out.w.gdn.w_out,
-                          (const void*) out.w.gdn.w_alpha, (const void*) out.w.gdn.w_beta,
-                          (const void*) out.w.ssm_conv, (const void*) out.w.ssm_norm, (const void*) out.w.ssm_dt,
-                          (const void*) out.w.ssm_a}) {
-        if (!w) ok = false;
-        else out.owned.push_back((void*) w);
-    }
-    if (!ok) {
-        if (err.empty()) err = "a GDN weight could not be read";
-        return false;
-    }
-
+    // La residual conectora vive fuera del if/else: las dos clases de capa la traen.
     if (hc) {
         // los ocho de la residual conectora: norm F32 verbatim, down/up/inject como BITS BF16 (gr_read los
         // multiplica BF16×F32; re-redondearlos a FP16 cambiaría la aritmética).
@@ -577,6 +581,7 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
     }
     return true;
 }
+
 
 /// Carves one layer's scratch out of one arena.
 bool alloc_scratch(Qwen4Model& m, std::string& err) {
