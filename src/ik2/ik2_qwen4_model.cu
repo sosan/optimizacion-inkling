@@ -340,69 +340,18 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
         t.push_back(nullptr);
     };
 
-    // ---- the MoE half: every layer has one
-    want("ffn_gate_inp.weight");
-    want("ffn_gate_inp_shexp.weight");
-    want("ffn_gate_shexp.weight");
-    want("ffn_up_shexp.weight");
-    want("ffn_down_shexp.weight");
-    want("ffn_gate_exps.weight");
-    want("ffn_up_exps.weight");
-    want("ffn_down_exps.weight");
-    // ---- las dos normas, SOLO cuando no hay hiper-conexiones.  Con hc la norma la lleva el mixer
-    // (`gr_read` normaliza cada stream con `hc_attn_norm` y colapsa la pila) y el fichero NO trae
-    // `attn_norm`/`ffn_norm`: pedirlas aqui hacia fallar la carga con un tensor que el modelo no
-    // tiene, aunque el bind (`wants_for`) ya las saltaba.  Sin hc el forward las usa de verdad
-    // (`rms_norm_weighted(h_norm, w.attn_norm, ...)`).
-    if (g.hc == 0) {
-        want("attn_norm.weight");
-        want("ffn_norm.weight");
-    }
-    // ---- the attention half, whichever it is.  `qsa_override` es el bloque MTP: es una capa de
-    // atencion completa, pero su indice no cae en el patron del tronco (40 % 4 != 3).
+    // El conjunto y el orden de los tensores de esta capa viven en `load_names_for`
+    // (ik2_qwen4_bind.cpp), NO aqui.  Esta lista y la del check (`wants_for`) divergieron una vez:
+    // la rama QSA volvia antes del bloque de hiper-conexiones y las diez capas QSA salian con sus
+    // ocho pesos a null, con la carga habiendo "triunfado".  El test de `ik2_qwen4_bind_test` es lo
+    // que mantiene las dos iguales, y lo hace sin hacer falta una GPU.
     //
-    // La rama QSA NO puede volver antes de la residual conectora: era lo que hacia que las diez capas
-    // QSA salieran con sus ocho pesos de hc a null, con la carga habiendo "triunfado".  Las que
-    // fallaban primero eran las de attn (las 3), que es la primera que corre en GPU.
+    // `qsa_override` es el bloque MTP: es una capa de atencion completa, pero su indice no cae en el
+    // patron del tronco (40 % 4 != 3).  El orden de `load_names_for` ES contrato: abajo se consume
+    // por posicion, con `t[i++]`.
     const bool qsa_layer = qsa_override || g.is_qsa(l);
-    if (qsa_layer) {
-        want("attn_q.weight");
-        want("attn_k.weight");
-        want("attn_v.weight");
-        want("attn_output.weight");
-        want("indexer.q_proj.weight");
-        want("indexer.k_proj.weight");
-        want("attn_q_norm.weight");
-        want("attn_k_norm.weight");
-        // los kernels del indexer NORMALIZAN sus claves (`indexer_key_append`) y sus consultas
-        // (`rms_norm_weighted(s.q_idx, w.idxq_norm, ...)`) con estos dos gammas.  El bind los pedia y el
-        // fichero los trae, pero la carga no los leia: quedaban nulos y el indexer leia por un puntero
-        // nulo en cuanto corria en GPU.  F32, [idx_key_dim].
-        want("indexer.q_norm.weight");
-        want("indexer.k_norm.weight");
-    } else {
-        want("attn_qkv.weight");
-        want("attn_gate.weight");
-        want("ssm_out.weight");
-        want("ssm_alpha.weight");
-        want("ssm_beta.weight");
-        want("ssm_conv1d.weight");
-        want("ssm_norm.weight");
-        want("ssm_dt.bias");
-        want("ssm_a");
-    }
-    // ---- la residual conectora: ocho tensores más, sólo cuando la geometría la declares
+    for (const char* s : load_names_for(qsa_layer, g)) want(s);
     const bool hc = g.hc > 0;
-    if (hc) {
-        want("hc_attn_norm.weight");
-        want("hc_attn_down.weight");
-        want("hc_attn_up.weight");
-        want("hc_attn_inject.weight");
-        want("hc_ffn_norm.weight");
-        want("hc_ffn_down.weight");
-        want("hc_ffn_up.weight");
-        want("hc_ffn_inject.weight");
-    }
     for (size_t i = 0; i < t.size(); ++i) {
         t[i] = src.find((p + names[i]).c_str());
         if (!t[i]) {

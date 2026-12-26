@@ -123,6 +123,67 @@ std::string shape_text(int64_t a, int64_t b, int64_t c) {
 
 std::vector<Want> layer_wants_for(const Geometry& g, bool qsa) { return wants_for(qsa, g); }
 
+std::vector<const char*> load_names_for(bool qsa, const Geometry& g) {
+    std::vector<const char*> n;
+    auto add = [&n](const char* s) { n.push_back(s); };
+
+    // the MoE half: every layer has one.  This is the order `bind_layer` consumes them in.
+    add("ffn_gate_inp.weight");
+    add("ffn_gate_inp_shexp.weight");
+    add("ffn_gate_shexp.weight");
+    add("ffn_up_shexp.weight");
+    add("ffn_down_shexp.weight");
+    add("ffn_gate_exps.weight");
+    add("ffn_up_exps.weight");
+    add("ffn_down_exps.weight");
+
+    // the two norms, ONLY when there are no hyper-connections: with hc the mixer owns the norm and the
+    // file does not carry these two, so asking for them fails the load on tensors the model never had.
+    if (g.hc == 0) {
+        add("attn_norm.weight");
+        add("ffn_norm.weight");
+    }
+
+    // the attention half, whichever it is.  NO branch may return before the hyper-connection block:
+    // that is what left the ten QSA layers with their eight hc weights null, the load having
+    // "succeeded".
+    if (qsa) {
+        add("attn_q.weight");
+        add("attn_k.weight");
+        add("attn_v.weight");
+        add("attn_output.weight");
+        add("indexer.q_proj.weight");
+        add("indexer.k_proj.weight");
+        add("attn_q_norm.weight");
+        add("attn_k_norm.weight");
+        add("indexer.q_norm.weight");
+        add("indexer.k_norm.weight");
+    } else {
+        add("attn_qkv.weight");
+        add("attn_gate.weight");
+        add("ssm_out.weight");
+        add("ssm_alpha.weight");
+        add("ssm_beta.weight");
+        add("ssm_conv1d.weight");
+        add("ssm_norm.weight");
+        add("ssm_dt.bias");
+        add("ssm_a");
+    }
+
+    // the gated residual: eight more, only when the geometry declares them.
+    if (g.hc > 0) {
+        add("hc_attn_norm.weight");
+        add("hc_attn_down.weight");
+        add("hc_attn_up.weight");
+        add("hc_attn_inject.weight");
+        add("hc_ffn_norm.weight");
+        add("hc_ffn_down.weight");
+        add("hc_ffn_up.weight");
+        add("hc_ffn_inject.weight");
+    }
+    return n;
+}
+
 std::vector<Want> ple_wants_for(const Geometry& g) {
     // The shapes are in GGUF ORDER, and the file's shape is [n_in, n_out] (dim 0 varies fastest):
     //   ple_key    [n_embd, hc_dim]   the key's projection of the gathered rows

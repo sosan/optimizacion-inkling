@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -665,6 +666,48 @@ static void test_check_model_composes_globals_layers_mtp_and_ple() {
     CHECK(err.find("output.weight") != std::string::npos);
 }
 
+/// The two lists that name a layer's tensors diverged once: the load's QSA branch returned before the
+/// hyper-connection block, so the ten QSA layers got their eight hc weights null while the load
+/// reported success — and it took a GPU to find out.  Both lists are host-callable now, so the check
+/// holds them together.  They are compared as SETS: each side has its own order, and only the load's
+/// order is a contract (it consumes by position).
+static void test_load_and_check_agree_on_the_layer_tensors() {
+    // Only geometries the reader will accept: `read_int` refuses 0, so `hyper_connection.count = 0`
+    // cannot be built, and the `g.hc == 0` branches are unreachable today.
+    MapMeta s;
+    flash_next_meta(s);
+    Geometry g;
+    std::string err;
+    if (!read_geometry(s, g, err)) {
+        g_fails++;
+        std::printf("FAIL: read_geometry refused the geometry: %s\n", err.c_str());
+        return;
+    }
+    CHECK(g.hc > 0);
+    {
+        for (int qsa = 0; qsa < 2; ++qsa) {
+            const bool is_qsa = qsa != 0;
+            std::set<std::string> load;
+            for (const char* n : load_names_for(is_qsa, g)) load.insert(n);
+            std::set<std::string> check;
+            for (const Want& w : layer_wants_for(g, is_qsa)) check.insert(w.suffix);
+
+            const std::string what = std::string(is_qsa ? "qsa" : "gdn");
+            if (load != check) {
+                g_fails++;
+                std::printf("FAIL: the load and the check disagree on %s\n", what.c_str());
+                for (const std::string& n : load)
+                    if (!check.count(n)) std::printf("  only the load asks for %s\n", n.c_str());
+                for (const std::string& n : check)
+                    if (!load.count(n)) std::printf("  only the check asks for %s\n", n.c_str());
+            }
+            // the case that actually broke: a QSA layer must carry the hyper-connection set.
+            CHECK(load.count("hc_attn_norm.weight"));
+            CHECK(load.count("hc_ffn_inject.weight"));
+        }
+    }
+}
+
 int main() {
     test_geometry_reads_and_derives();
     test_geometry_requires_the_identity_keys();
@@ -682,6 +725,7 @@ int main() {
     test_mtp_block_is_checked_as_a_layer_plus_its_six();
     test_check_model_checks_block_alignment_and_bounds();
     test_check_model_composes_globals_layers_mtp_and_ple();
+    test_load_and_check_agree_on_the_layer_tensors();
     if (g_fails) {
         std::printf("%d checks failed\n", g_fails);
         return 1;

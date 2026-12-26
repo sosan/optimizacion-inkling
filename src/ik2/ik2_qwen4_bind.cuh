@@ -84,6 +84,13 @@ struct Want {
 /// Every tensor a layer of the given kind needs, in a stable order.
 std::vector<Want> layer_wants_for(const Geometry& g, bool qsa);
 
+/// El conjunto de tensores que la CARGA pide por capa, en SU orden.  Es la lista que `bind_layer`
+/// usaba, extraida a un sitio host para que un test pueda compararla con `layer_wants_for`: las dos
+/// divergieron una vez (la rama QSA volvia antes del bloque de hiper-conexiones, y las diez capas
+/// QSA salian con sus ocho pesos a null con la carga habiendo "triunfado").  Ese test lo habria
+/// cazado sin hacer falta una GPU.  El orden SI importa aca: `bind_layer` consume por posicion.
+std::vector<const char*> load_names_for(bool qsa, const Geometry& g);
+
 /// The PLE block's own tensors.  They live in the layer `ple.layers` names (the artifact says 1) but they are
 /// NOT part of that layer's GDN or QSA set: the block is an EXTRA read of the residual, not one of its two
 /// halves.
