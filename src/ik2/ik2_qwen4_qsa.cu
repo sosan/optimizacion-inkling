@@ -3,6 +3,8 @@
 #include "ik2_qwen4_qsa.cuh"
 
 #include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "ik2_kernels.cuh"
@@ -42,6 +44,17 @@ void qsa_layer_step_batch(cublasHandle_t blas, const Geometry& g, const QsaWeigh
     const int64_t idx_dim = g.idx_key_dim, idx_nh = g.idx_q_heads;
     const int64_t nt = B;
     if (nt <= 0) return;
+
+    // LA ROTACION LEE LA FILA `pos_base + pos` DE LA TABLA, Y LA TABLA TIENE `max_cells` FILAS.  El engine
+    // comprueba exactamente esto al entrar en la capa (engine/src/core/layer.cpp:1166).  Sin la comprobacion,
+    // generar mas tokens que el contexto lee fuera de la tabla: una rotacion falsa, no un fallo.
+    if (pos_base < 0 || (int64_t) pos_base + pos0 + nt > st.max_cells) {
+        std::fprintf(stderr,
+                     "qsa_layer_step_batch: position %lld is outside the RoPE table (%lld rows); the context is "
+                     "full - raise --ctx or stop generating\n",
+                     (long long) ((int64_t) pos_base + pos0 + nt), (long long) st.max_cells);
+        std::exit(1);
+    }
 
     // ---- the per-token counts and the rows' positions, uploaded BEFORE anything that reads them.
     //      The chunk's tokens are CONSECUTIVE cells, so token t's counts are the ones of cell pos0+t.
@@ -147,6 +160,16 @@ void qsa_layer_step(cublasHandle_t blas, const Geometry& g, const QsaWeights& w,
                     const float* x, const uint16_t* x16, float* out, int64_t pos, int32_t pos_base, void* stream) {
     const QsaShapes sh = qsa_shapes_of(g);
     const int64_t hd = g.head_dim, nh = g.n_head, nkv = g.n_head_kv;
+
+    // LA ROTACION LEE LA FILA `pos_base + pos` DE LA TABLA, Y LA TABLA TIENE `max_cells` FILAS.  El engine
+    // comprueba exactamente esto al entrar en la capa (engine/src/core/layer.cpp:1166).
+    if (pos_base < 0 || (int64_t) pos_base + pos >= st.max_cells) {
+        std::fprintf(stderr,
+                     "qsa_layer_step: position %lld is outside the RoPE table (%lld rows); the context is full - "
+                     "raise --ctx or stop generating\n",
+                     (long long) ((int64_t) pos_base + pos), (long long) st.max_cells);
+        std::exit(1);
+    }
 
     // ---- the per-token counts and the rows' positions, uploaded BEFORE anything that reads them: the kernels
     //      take them as device pointers (a CUDA graph bakes the arguments in at capture time).
