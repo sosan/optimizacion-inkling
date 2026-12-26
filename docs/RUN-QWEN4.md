@@ -142,6 +142,10 @@ legible), sin necesitar una GPU ni compilar un kernel.  Es lo primero que correr
 ./inkling-custom-engine --model trunk40.gguf --check --ple-gguf models/ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf
 ```
 
+Las dos tablas que publica el repo del modelo valen: la **Q8_0** (21,8 GB, la mitad) y la **BF16**
+(41 GB), con la misma forma `[128, 160003584]`.  El lector acepta las dos; la de Q8_0 es la que
+compensa en RAM.
+
 También comprueba el **tamaño** de cada tensor: que su número de elementos sea un número entero de
 bloques del tipo (si no, el lector no sabe recorrerlo) y que sus bytes quepan en el fichero — un
 fichero truncado abre bien (la cabecera cabe) y revienta a mitad de carga; `--check` lo dice antes.

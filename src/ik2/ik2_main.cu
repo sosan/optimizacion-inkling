@@ -6707,6 +6707,16 @@ int main(int argc, char** argv) {
                     die("PLE: the hash gathers " + std::to_string(g.ple_n_heads()) + " heads of " +
                         std::to_string(g.ple_head_dim) + " values = " + std::to_string(gathered) +
                         ", and n_embd is " + std::to_string(g.n_embd));
+                // el mismo cruce que hace `qwen4_ple_open`: la tabla tiene que tener las filas que la
+                // metadata pide, o la lectura cae fuera del fichero mapeado
+                {
+                    uint64_t need = 0;
+                    for (int h = 0; h < g.ple_n_heads(); ++h)
+                        need = std::max(need, g.ple_head_offset[h] + g.ple_head_vocab[h]);
+                    if (need > (uint64_t) t.rows())
+                        die("PLE: the metadata's last head ends at row " + std::to_string((long long) need) +
+                            " and the table has " + std::to_string((long long) t.rows()) + " rows");
+                }
             }
             std::printf("maya-ik2: --check OK: los %d tensores que el cargador lee estan, con su forma y un tipo "
                         "legible; el fichero cargara en GPU\n", (int) g.n_layers);

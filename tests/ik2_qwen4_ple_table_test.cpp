@@ -14,6 +14,7 @@
 
 #include "ik2_qwen4_geom.cuh"
 
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <cstdio>
@@ -50,14 +51,20 @@ void put_u16le(std::string& s, uint16_t v) {
     s.push_back((char) ((v >> 8) & 0xff));
 }
 
-/// Writes a table with `n_rows` rows of `head_dim` values, Q8_0.  The row r's block b has the scale
-/// `1 + r` and the codes `(i * 7 + r) % 127 - 63`.
-void write_table(const std::string& path, int head_dim, int n_rows) {
+/// Writes a table with `n_rows` rows of `head_dim` values, in the encoding `type` (8 = Q8_0, 30 = BF16).
+/// The Q8_0 row r's block b has the scale `1 + r` and the codes `(i * 7 + r) % 127 - 63`; the BF16 row r's
+/// value j is the f32 whose 16 high bits are `j + r`.
+void write_table_typed(const std::string& path, int head_dim, int n_rows, int type) {
     const size_t blocks = (size_t) (head_dim / 32);
-    const size_t row_bytes = blocks * 34;
+    const size_t row_bytes = (type == 30) ? (size_t) head_dim * 2 : blocks * 34;
     std::string data;
     data.reserve((size_t) n_rows * row_bytes);
     for (int r = 0; r < n_rows; ++r) {
+        if (type == 30) {
+            for (int j = 0; j < head_dim; ++j)
+                put_u16le(data, (uint16_t) (j + r));
+            continue;
+        }
         for (size_t b = 0; b < blocks; ++b) {
             put_f16(data, (float) (1 + r));
             for (int j = 0; j < 32; ++j) {
@@ -75,12 +82,24 @@ void write_table(const std::string& path, int head_dim, int n_rows) {
     put_u32(head, 2);          // n_dims
     put_u64(head, (uint64_t) head_dim);
     put_u64(head, (uint64_t) n_rows);
-    put_u32(head, 8);          // Q8_0
+    put_u32(head, (uint32_t) type);
     put_u64(head, 0);          // the offset, relative to the data section
     while ((head.size() % 32) != 0) head.push_back('\0');
     std::ofstream f(path, std::ios::binary);
     f.write(head.data(), (std::streamsize) head.size());
     f.write(data.data(), (std::streamsize) data.size());
+}
+
+/// Writes a table with `n_rows` rows of `head_dim` values, Q8_0.  The row r's block b has the scale
+/// `1 + r` and the codes `(i * 7 + r) % 127 - 63`.
+void write_table(const std::string& path, int head_dim, int n_rows) {
+    write_table_typed(path, head_dim, n_rows, 8);
+}
+
+/// The same table in BF16: one row's value j is `f32_from_bf16(bits[j])`, with `bits[j]` the 16 bits of
+/// `(j + row)`.  The Q8_0 and the BF16 tables have the SAME shape; only the encoding differs.
+void write_table_bf16(const std::string& path, int head_dim, int n_rows) {
+    write_table_typed(path, head_dim, n_rows, 30);
 }
 
 /// The metadata source the geometry reads.
@@ -148,6 +167,36 @@ int main() {
         std::memset(zero, 0x7f, sizeof(zero));
         t.gather(past, 2, zero);
         for (int i = 0; i < 2 * head_dim; ++i) CHECK(zero[i] == 0.0f);
+        t.close();
+        CHECK(!t.is_open());
+    }
+
+    // ---- THE SAME TABLE IN BF16: the model repo ships both (Q8_0 at 21.8 GB and BF16 at 41 GB) with the
+    //      same shape, and the reader has to take either.  The gathered value is the f32 whose 16 high bits
+    //      are the stored word - a shift, no rounding.
+    {
+        const int head_dim = 128, n_rows = 37;
+        const std::string path = "/tmp/ik2_ple_table_bf16_test.gguf";
+        write_table_bf16(path, head_dim, n_rows);
+        PleTable t;
+        std::string err;
+        CHECK(t.open(path, err));
+        CHECK(t.rows() == (uint64_t) n_rows);
+        CHECK(t.head_dim() == head_dim);
+        const uint32_t ids[3] = {0, 5, 36};
+        float out[3 * 128] = {0};
+        t.gather(ids, 3, out);
+        for (int h = 0; h < 3; ++h) {
+            const int r = (int) ids[h];
+            for (int j = 0; j < head_dim; ++j) {
+                const float want = strata::kernels::f32_from_bf16((uint16_t) (j + r));
+                const float got = out[h * head_dim + j];
+                if (want != got) {
+                    std::fprintf(stderr, "FAIL bf16 row %d value %d: %g != %g\n", r, j, got, want);
+                    return 1;
+                }
+            }
+        }
         t.close();
         CHECK(!t.is_open());
     }

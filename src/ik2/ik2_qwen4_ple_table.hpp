@@ -56,6 +56,9 @@ private:
     uint64_t rows_ = 0;
     int head_dim_ = 0;
     uint64_t row_bytes_ = 0;
+    /// The tensor's type: 8 (Q8_0) or 30 (BF16).  The two tables the model repo ships have the SAME shape
+    /// ([128, 160003584]) and differ only in the encoding; the Q8_0 one is half the size.
+    int type_ = 0;
 };
 
 }   // namespace ik2::qwen4

@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "strata/kernels/bf16_bits.hpp"
+
 namespace ik2::qwen4 {
 
 namespace {
@@ -62,12 +64,15 @@ bool PleTable::open(const std::string& path, std::string& err) {
         close();
         return false;
     }
-    if (tensor_->type != 8) {   // Q8_0
+    // LOS DOS TIPOS QUE PUBLICA EL REPO DEL MODELO: Q8_0 (8) y BF16 (30).  Las dos tablas tienen la MISMA
+    // forma ([128, 160003584]) y solo cambia la codificacion; la de Q8_0 ocupa la mitad.
+    if (tensor_->type != 8 && tensor_->type != 30) {   // Q8_0, BF16
         err = std::string("PLE table: per_layer_token_embd.weight is ") + tensor_->type_name() +
-              ", only Q8_0 is read here";
+              ", only Q8_0 and BF16 are read here";
         close();
         return false;
     }
+    type_ = (int) tensor_->type;
     head_dim_ = (int) tensor_->shape[0];
     rows_ = tensor_->shape[1];
     if (head_dim_ <= 0 || head_dim_ % 32 != 0) {
@@ -75,7 +80,8 @@ bool PleTable::open(const std::string& path, std::string& err) {
         close();
         return false;
     }
-    row_bytes_ = (uint64_t) (head_dim_ / 32) * 34;
+    // Q8_0: 32 valores por bloque de 34 B.  BF16: dos bytes por valor.
+    row_bytes_ = (type_ == 30) ? (uint64_t) head_dim_ * 2 : (uint64_t) (head_dim_ / 32) * 34;
     // the tensor must fit in the file, or the gather would read past the mapping
     const uint64_t need = (uint64_t) tensor_->offset + rows_ * row_bytes_;
     if (need > file_->file_size() - file_->data_start()) {
@@ -99,6 +105,13 @@ void PleTable::gather(const uint32_t* rows, int n_heads, float* out) const {
             continue;
         }
         const uint8_t* row = base + (size_t) r * row_bytes_;
+        if (type_ == 30) {
+            // BF16: los 16 bits altos de un f32, uno por valor.  `f32_from_bf16` es un desplazamiento, sin
+            // redondeo (include/strata/kernels/bf16_bits.hpp).
+            const uint16_t* bits = (const uint16_t*) row;
+            for (int j = 0; j < head_dim_; ++j) dst[j] = strata::kernels::f32_from_bf16(bits[j]);
+            continue;
+        }
         for (int b = 0; b < blocks; ++b) {
             const uint8_t* blk = row + (size_t) b * 34;
             const float d = half_to_float((uint16_t) (blk[0] | (blk[1] << 8)));

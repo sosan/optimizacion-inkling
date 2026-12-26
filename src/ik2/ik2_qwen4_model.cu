@@ -1181,6 +1181,21 @@ bool qwen4_ple_open(Qwen4Model& m, const std::string& path, std::string& err) {
         m.ple.table.close();
         return false;
     }
+    // LA TABLA TIENE QUE TENER LAS FILAS QUE LA METADATA PIDE.  El hash produce `mixed % vocab[h]` y lee la
+    // fila `offset[h] + mixed % vocab[h]`: si la tabla tiene menos filas de las que pide la metadata, la
+    // lectura cae fuera del fichero mapeado - una fila falsa, o un SIGBUS al final del mapeo.  Este es el
+    // unico punto donde se conocen las dos cosas (la geometria y la tabla).
+    {
+        uint64_t need = 0;
+        for (int h = 0; h < m.g.ple_n_heads(); ++h)
+            need = std::max(need, m.g.ple_head_offset[h] + m.g.ple_head_vocab[h]);
+        if (need > (uint64_t) m.ple.table.rows()) {
+            err = "the PLE: the metadata's last head ends at row " + std::to_string((long long) need) +
+                  " and the table has " + std::to_string((long long) m.ple.table.rows()) + " rows";
+            m.ple.table.close();
+            return false;
+        }
+    }
     m.ple.enabled = true;
     return true;
 }
