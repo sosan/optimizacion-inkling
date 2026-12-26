@@ -49,10 +49,11 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  c7847e0 trae --check y el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH).
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.4-qwen4-port-c7847e00f
+# Tag fijo: reproducible.  41d2881 trae --check, el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH),
+# el volcado de la capa 0 del lote SIEMPRE (sin variable) y la guarda del desbordamiento del PLE.
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.4-qwen4-port-41d288170
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.4-qwen4-port-c7847e00f-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.4-qwen4-port-41d288170-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
