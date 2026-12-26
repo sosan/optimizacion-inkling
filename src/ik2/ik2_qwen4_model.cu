@@ -266,7 +266,8 @@ struct Loader {
 ///
 /// Its own function because the MTP block has one too - a full-attention layer with its own KV, because
 /// the drafter runs its own sequence.
-bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const LoadOptions& opt, std::string& err) {
+bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const LoadOptions& opt, std::string& err,
+                     const QsaLayerState* share_rope) {
     QsaLayerState& st = Ly.qsa;
     st.max_cells = opt.max_cells;
     st.n_pages = (opt.max_cells + k::kKvPageSize - 1) / k::kKvPageSize;
@@ -321,7 +322,14 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
     // later, at whatever kernel happens to synchronize first.  The engine builds it the same way
     // (engine/src/core/layer.cpp:976): the reference computes its frequencies in float64, and reproducing
     // that on device means double-precision pow/cos that need not agree with the host's libm.
-    {
+    if (share_rope && share_rope->cos_tab && share_rope->sin_tab) {
+        // LA TABLA ES LA MISMA EN TODAS LAS CAPAS: la construye la primera y las demas la piden prestada, como
+        // hace el engine (engine/src/core/session.cpp:140).  Una por capa serian once copias de lo mismo - con
+        // el contexto por defecto, 64 MiB cada una.
+        st.cos_tab = share_rope->cos_tab;
+        st.sin_tab = share_rope->sin_tab;
+        st.owns_rope = false;
+    } else {
         const int half = (int) (g.n_rot / 2);
         const size_t tab_n = (size_t) st.max_cells * (size_t) half;
         if (tab_n > 0) {
@@ -333,6 +341,7 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
                                                   (int) st.max_cells, hc.data(), hs.data());
                 ok &= cudaMemcpy(st.cos_tab, hc.data(), tab_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
                 ok &= cudaMemcpy(st.sin_tab, hs.data(), tab_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                st.owns_rope = true;
             }
         }
     }
@@ -347,9 +356,13 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
 
     for (void* p : {(void*) st.k_pool, (void*) st.v_pool, (void*) st.page_table, (void*) st.step,
                     (void*) st.pos_dev, (void*) st.indexer.tail, (void*) st.indexer.dead,
-                    (void*) st.indexer.pooled, (void*) st.indexer.block_pos, (void*) st.cos_tab,
-                    (void*) st.sin_tab})
+                    (void*) st.indexer.pooled, (void*) st.indexer.block_pos})
         m.owned.push_back(p);
+    // la tabla de rope solo la libera quien la construyo: las demas la tienen prestada
+    if (st.owns_rope) {
+        m.owned.push_back((void*) st.cos_tab);
+        m.owned.push_back((void*) st.sin_tab);
+    }
     return true;
 }
 
@@ -1019,17 +1032,24 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     }
 
     // ---- the QSA layers' KV caches
-    for (int64_t l = 0; l < g.n_layers; ++l) {
-        if (!g.is_qsa(l)) continue;
-        if (!alloc_qsa_state(m, m.layers[(size_t) l], g, opt, err)) {
-            err = "layer " + std::to_string(l) + ": " + err;
+    {
+        // LA TABLA DE ROPE ES UNA SOLA PARA TODAS: la construye la primera capa QSA y las demas la piden
+        // prestada (engine/src/core/session.cpp:140).  El bloque MTP tiene la suya propia, porque corre su
+        // propia secuencia - pero la tabla SOLO depende de la geometria, asi que tambien puede tomarla.
+        const QsaLayerState* rope_owner = nullptr;
+        for (int64_t l = 0; l < g.n_layers; ++l) {
+            if (!g.is_qsa(l)) continue;
+            if (!alloc_qsa_state(m, m.layers[(size_t) l], g, opt, err, rope_owner)) {
+                err = "layer " + std::to_string(l) + ": " + err;
+                return false;
+            }
+            if (!rope_owner) rope_owner = &m.layers[(size_t) l].qsa;
+        }
+        // el bloque MTP: su propia KV y su propio indexer (el drafter corre su propia secuencia)
+        if (m.has_mtp && !alloc_qsa_state(m, m.mtp, g, opt, err, rope_owner)) {
+            err = "the MTP block: " + err;
             return false;
         }
-    }
-    // el bloque MTP: su propia KV y su propio indexer (el drafter corre su propia secuencia)
-    if (m.has_mtp && !alloc_qsa_state(m, m.mtp, g, opt, err)) {
-        err = "the MTP block: " + err;
-        return false;
     }
 
     // ---- the sequence's buffers and the scratch

@@ -74,6 +74,7 @@ struct QsaLayerState {
     // the rope table and the per-token counts
     float* cos_tab = nullptr;           ///< [max_cells, n_rot/2]
     float* sin_tab = nullptr;
+    bool owns_rope = false;             ///< this state built the table (the others borrow it)
     int32_t* step = nullptr;            ///< [kStepCount] device: this token's counts
     int32_t* host_step = nullptr;       ///< the mapped host copy of `step`
     int32_t* pos_dev = nullptr;         ///< [n_head] device: the rows' positions
