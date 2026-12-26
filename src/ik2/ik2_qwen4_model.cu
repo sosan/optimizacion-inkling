@@ -21,6 +21,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/rope.hpp"
 
 namespace ik2::qwen4 {
 
@@ -312,11 +313,40 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
         return false;
     }
     st.idx_bias = nullptr;
-    st.cos_tab = nullptr;   // (no table: the kernels compute the angle, the default path)
-    st.sin_tab = nullptr;
+
+    // THE ROPE TABLE, built on the host in float64 and uploaded once.  The rotation kernel READS it - it
+    // does not compute the angle - so a null table is an illegal access at the first RoPE, and it surfaces
+    // later, at whatever kernel happens to synchronize first.  The engine builds it the same way
+    // (engine/src/core/layer.cpp:976): the reference computes its frequencies in float64, and reproducing
+    // that on device means double-precision pow/cos that need not agree with the host's libm.
+    {
+        const int half = (int) (g.n_rot / 2);
+        const size_t tab_n = (size_t) st.max_cells * (size_t) half;
+        if (tab_n > 0) {
+            ok &= cudaMalloc(&st.cos_tab, tab_n * 4) == cudaSuccess;
+            ok &= cudaMalloc(&st.sin_tab, tab_n * 4) == cudaSuccess;
+            if (st.cos_tab && st.sin_tab) {
+                std::vector<float> hc(tab_n), hs(tab_n);
+                strata::kernels::build_rope_table((int) g.n_rot, strata::kernels::rope_scaling(),
+                                                  (int) st.max_cells, hc.data(), hs.data());
+                ok &= cudaMemcpy(st.cos_tab, hc.data(), tab_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+                ok &= cudaMemcpy(st.sin_tab, hs.data(), tab_n * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+            }
+        }
+    }
+
+    // THE PAGE TABLE STARTS AS THE IDENTITY: logical page -> itself.  Zeroed, every cell would land in the
+    // first eight rows of the pool - no crash, but all the tokens sharing the same cells.
+    {
+        std::vector<int32_t> tab((size_t) st.n_pages);
+        for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) i;
+        ok &= cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice) == cudaSuccess;
+    }
+
     for (void* p : {(void*) st.k_pool, (void*) st.v_pool, (void*) st.page_table, (void*) st.step,
                     (void*) st.pos_dev, (void*) st.indexer.tail, (void*) st.indexer.dead,
-                    (void*) st.indexer.pooled, (void*) st.indexer.block_pos})
+                    (void*) st.indexer.pooled, (void*) st.indexer.block_pos, (void*) st.cos_tab,
+                    (void*) st.sin_tab})
         m.owned.push_back(p);
     return true;
 }
@@ -1320,7 +1350,13 @@ void qwen4_reset(Qwen4Model& m, void* stream) {
         const uint64_t kv = (uint64_t) st.max_cells * (size_t) m.g.n_head_kv * (size_t) m.g.head_dim * 2;
         cudaMemsetAsync(st.k_pool, 0, kv, (cudaStream_t) stream);
         cudaMemsetAsync(st.v_pool, 0, kv, (cudaStream_t) stream);
-        cudaMemsetAsync(st.page_table, 0, (uint64_t) st.n_pages * 4, (cudaStream_t) stream);
+        // LA TABLA DE PAGINAS VUELVE A SER LA IDENTIDAD: logica -> fisica.  A cero, todas las celdas
+        // caerian en las ocho primeras filas del pool - sin crash, pero todos los tokens compartiendo celdas.
+        {
+            std::vector<int32_t> tab((size_t) st.n_pages);
+            for (int64_t i = 0; i < st.n_pages; ++i) tab[(size_t) i] = (int32_t) i;
+            cudaMemcpyAsync(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+        }
         // el slot de repuesto también: es la clave que el lote usa para el bloque de la cola, y sin
         // inicializar sería basura donde la ruta de un token leería ceros
         cudaMemsetAsync(st.indexer.dead, 0, (uint64_t) m.g.idx_key_dim * 4, (cudaStream_t) stream);
