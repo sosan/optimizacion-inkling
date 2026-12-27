@@ -158,7 +158,6 @@ void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWei
         // y `blockDim.x` valia el numero de filas (el elemento se contava a saltos de filas: 64 de 2048).
         axpy_group_kernel<<<dim3((unsigned) oblocks, (unsigned) n), (unsigned) threads, 0, (cudaStream_t) stream>>>(
             s.y, weights, pair_token + start, pair_slot + start, acc, n, ne, ne);
-@@
     }
 }
 
