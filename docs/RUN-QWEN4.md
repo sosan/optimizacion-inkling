@@ -9,7 +9,7 @@ secuencia va del contenedor vacio a la primera generacion.  Fija el tag y no lo 
 troceador tienen que ser del mismo commit.
 
 ```bash
-TAG=v0.4.4-qwen4-port-c7847e00f
+TAG=v0.5.0-qwen4-port-15cf2070c
 BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$TAG
 
 mkdir -p bin models
@@ -49,11 +49,12 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  41d2881 trae --check, el diagnostico por etapa (IK2_GR_DUMP, IK2_SYNC_EACH),
-# el volcado de la capa 0 del lote SIEMPRE (sin variable) y la guarda del desbordamiento del PLE.
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.4.5-qwen4-port-95d2b4eaf
+# Tag fijo: reproducible.  15cf2070c trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
+# IK2_SYNC_EACH), el volcado de la capa 0 del lote SIEMPRE (sin variable) y la copia de los pesos a
+# device corregida (HostToDevice).
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.5.0-qwen4-port-15cf2070c
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.4.5-qwen4-port-95d2b4eaf-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.5.0-qwen4-port-15cf2070c-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
@@ -291,6 +292,23 @@ estás corriendo no es el del release.
 **Pega el log entero** si algo va mal: la línea que nombra el kernel que falla es lo que hace falta para
 saber dónde está. Y si la salida sale rara pero no falla, dilo también: hay fallos silenciosos (un peso
 leído con el ancho equivocado, por ejemplo) que dan números plausibles y equivocados.
+
+## Los fallos que ya están corregidos (y cómo se ضربieron)
+
+Cada uno de estos salió de un run real en una GPU.  La lección que los une: **el `--check` no los
+puede ver**, porque son trabajo de device o de una lista que se había quedado atrás.
+
+| Síntoma | Causa | Dónde |
+|---|---|---|
+| `illegal memory access` en `gr_read` | la rama QSA del bind hacía `return` **antes** del bloque de pesos hc, así que las capas 3, 7, 11… se quedaron sin ellos | `bind.cpp` |
+| `illegal memory access` en `kv_append_steps` | el kernel lee la tabla de RoPE, y el estado la tenía a `nullptr` con un comentario que decía que no hacía falta | `model.cu` (`alloc_qsa_state`) |
+| `the PLE block: its weights could not be read` | la copia de los pesos a device usaba `cudaMemcpyDeviceToDevice` sobre el mmap del GGUF (memoria de host) | `model.cu` (`Loader::read`) |
+| `layer 0: the file does not carry blk.0.attn_norm.weight` | con hiper-conexiones no hay norma plana: la norma la hace el mixer, y el bind la pedía igual | `bind.cpp` |
+| `the tensor's width is not a whole number of blocks` | un tensor F32 de 2048 valores pasado por la comprobación de bloques | `model.cu` (`Loader::read`) |
+
+Dos de ellos eran **listas duplicadas** que se habían separado: la del bind y la de la carga. Ahora
+hay un test (`ik2_qwen4_bind_test`) que las compara nombre a nombre, para que la próxima divergencia
+salta en el host y no en la GPU.
 
 ## Lo que aún no está probado en una GPU
 
