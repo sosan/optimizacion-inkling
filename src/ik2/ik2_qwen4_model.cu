@@ -155,7 +155,10 @@ struct Loader {
         if (how == Read::kMatBF16 || how == Read::kVecBF16) {
             // the bits, verbatim: a BF16 weight is read by a GEMV that takes it as 2 B/elem over an F32
             // activation, and re-rounding it to FP16 would change the arithmetic
-            if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
+            if (cudaMalloc(&out, n * 2) != cudaSuccess) {
+                err = "the device could not hold " + std::to_string(n * 2) + " bytes for a BF16 tensor";
+                return nullptr;
+            }
             // UN TENSOR CUANTIZADO: los GGUF de GSQ-RCO traen los hc_* del tronco en Q8_0 y la cabeza del
             // bloque MTP en Q4_K.  Se dequantizan en el HOST, una vez, al load (el mismo `decode_host` que
             // usa la ruta F16), y se guardan en bits BF16 - la forma que el mixer lee.
@@ -196,9 +199,17 @@ struct Loader {
         if (how == Read::kMatHalf) {
             // Bits de media, TAL CUAL: F16 o BF16.  El consumidor pregunta cual (el conv del PLE lee los dos
             // distinto), y convertir entre ellos seria un redondeo que la referencia no hace.
-            if (cudaMalloc(&out, n * 2) != cudaSuccess) return nullptr;
+            if (cudaMalloc(&out, n * 2) != cudaSuccess) {
+                err = "the device could not hold " + std::to_string(n * 2) + " bytes for a half tensor";
+                return nullptr;
+            }
             if (t.type == 1 || t.type == kTypeBF16) {
-                if (cudaMemcpy(out, t.data, n * 2, cudaMemcpyDeviceToDevice) != cudaSuccess) {
+                // `t.data` points into the MMAP of the GGUF: it is HOST memory.  Copying it as
+                // DeviceToDevice reads from a pointer the driver does not own; the copy fails and the
+                // caller reports a generic "the PLE block: its weights could not be read".  The two
+                // branches below copy the same pointer as HostToDevice.
+                if (cudaMemcpy(out, t.data, n * 2, cudaMemcpyHostToDevice) != cudaSuccess) {
+                    err = "the tensor's bytes could not be copied to the device";
                     cudaFree(out);
                     return nullptr;
                 }

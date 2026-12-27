@@ -425,6 +425,12 @@ target_include_directories(ik2_qwen4_scratch_test PRIVATE "${CMAKE_CURRENT_SOURC
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include/strata")
 target_sources(ik2_qwen4_scratch_test PRIVATE src/ik2/ik2_qwen4_geom.cpp)
 add_test(NAME ik2_qwen4_scratch_test COMMAND ik2_qwen4_scratch_test)
+
+# The loader copies tensors from the GGUF's mmap (HOST) to the device: every such copy must be
+# HostToDevice.  The test reads the loader's source - it cannot run the copy without a device.
+add_executable(ik2_qwen4_host_copy_test tests/ik2_qwen4_host_copy_test.cpp)
+add_test(NAME ik2_qwen4_host_copy_test COMMAND ik2_qwen4_host_copy_test)
+set_tests_properties(ik2_qwen4_host_copy_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 add_executable(ik2_qwen4_moe_combine_test tests/ik2_qwen4_moe_combine_test.cpp)
 target_include_directories(ik2_qwen4_moe_combine_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_moe_combine_test COMMAND ik2_qwen4_moe_combine_test)
@@ -447,4 +453,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_qsa_batch_test ik2_qwen4_expert_pool_test ik2_qwen4_sample_test ik2_qwen4_mtp_test
   ik2_qwen4_proj_test ik2_qwen4_bind_test ik2_qwen4_guard_test ik2_version_test ik2_qwen4_state_test
   ik2_qwen4_qsa_test ik2_qwen4_moe_test ik2_qwen4_hc_test ik2_qwen4_moe_combine_test
-  ik2_qwen4_scratch_test ik2_qwen4_load_host_test)
+  ik2_qwen4_scratch_test ik2_qwen4_load_host_test ik2_qwen4_host_copy_test)
