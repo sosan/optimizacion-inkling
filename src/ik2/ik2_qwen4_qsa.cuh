@@ -46,6 +46,19 @@ typedef struct cublasContext* cublasHandle_t;
 
 namespace ik2::qwen4 {
 
+/// The number of pages the QSA's cells are paged into.
+///
+/// THE PAGE SIZE IS THE INDEXER'S BLOCK (`idx_block`, 4 in the GSQ-RCO), NOT `kKvPageSize` (256, the
+/// other engine's).  The kernel finds the page of a cell with `table[pos / page_size]`, so the table has
+/// to have an entry for every page the cells can reach - with the wrong constant the table comes out 64
+/// times too small and the kernel reads out of bounds.
+///
+/// It lives here, and not in the loader, so that the loader and the test that pins it share ONE
+/// formula: the bug this fixes was a copy of the other engine's constant.
+inline int64_t qsa_pages(int64_t max_cells, int64_t page_size) {
+    return page_size > 0 ? (max_cells + page_size - 1) / page_size : 0;
+}
+
 /// One QSA layer's weights, as the caller loaded them (device pointers).
 struct QsaWeights {
     // the dense projections, FP16, [out][in] with `in` contiguous

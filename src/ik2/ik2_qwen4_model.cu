@@ -282,11 +282,23 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
                      const QsaLayerState* share_rope) {
     QsaLayerState& st = Ly.qsa;
     st.max_cells = opt.max_cells;
-    st.n_pages = (opt.max_cells + k::kKvPageSize - 1) / k::kKvPageSize;
+    // LAS PAGINAS SON DEL INDEXER, NO DEL INKLING2: la QSA pagina sus celdas de `idx_block` (4 en el
+    // GSQ-RCO), mientras `kKvPageSize` (256) es el page size del otro motor.  El kernel indexa la tabla
+    // con `pos / page_size`, asi que con la constante equivocada la tabla se tallaba 64 veces mas
+    // pequena de lo que hace falta: `table[pos/4]` se salia de sus 16 entradas (leia hasta la 1023) y
+    // eso era el `illegal memory access` de `kv_append_steps`.
+    //
+    // El motor de referencia hace lo mismo (engine/src/core/layer.cpp:495): `pages = ceil(max_cells /
+    // s.page_size)`, con el page size de la QSA.
+    st.n_pages = ik2::qwen4::qsa_pages(opt.max_cells, g.idx_block);
     st.cap = std::min<int64_t>(opt.max_cells, g.idx_top_k + g.idx_block - 1);
     m.qsa_max_cells = st.max_cells;
     m.qsa_cap = st.cap;
-    const uint64_t kv = (uint64_t) opt.max_cells * (uint64_t) g.n_head_kv * (uint64_t) g.head_dim * 2;
+    // las filas del pool: (pagina, cabeza, hueco), con `page_size` huecos por pagina - el motor de
+    // referencia las cuenta igual (layer.cpp:514).  Con `max_cells` a pelo salia corto cuando el
+    // contexto no es multiplo del page size.
+    const uint64_t kv_rows = (uint64_t) st.n_pages * (uint64_t) g.idx_block * (uint64_t) g.n_head_kv;
+    const uint64_t kv = kv_rows * (uint64_t) g.head_dim * 2;
     // +2, como el engine (engine/src/core/layer.cpp:753): la fila del repuesto es la `n_bid` y el bloque que
     // se acaba de completar escribe en la suya, asi que hace falta una mas alla del ultimo bloque completo.
     const uint64_t pooled = (uint64_t) ((opt.max_cells / g.idx_block) + 2) * (uint64_t) g.idx_key_dim * 4;

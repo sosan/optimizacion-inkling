@@ -448,6 +448,13 @@ add_executable(ik2_qwen4_stage_test tests/ik2_qwen4_stage_test.cpp)
 target_include_directories(ik2_qwen4_stage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_stage_test COMMAND ik2_qwen4_stage_test)
 
+# The QSA's page table has to cover every page the cells can reach, with the INDEXER's page size and not
+# the other engine's: with the wrong constant the kernel reads out of the table.
+add_executable(ik2_qwen4_qsa_pages_test tests/ik2_qwen4_qsa_pages_test.cpp)
+target_include_directories(ik2_qwen4_qsa_pages_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
+                                                        "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_qsa_pages_test COMMAND ik2_qwen4_qsa_pages_test)
+
 # The PLE hash with the GSQ-RCO model's real metadata: the rows it picks have to fall inside the head
 # that asked for them, and inside the table.
 add_executable(ik2_qwen4_ngram_golden_test tests/ik2_qwen4_ngram_golden_test.cpp)
@@ -474,4 +481,5 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_proj_test ik2_qwen4_bind_test ik2_qwen4_guard_test ik2_version_test ik2_qwen4_state_test
   ik2_qwen4_qsa_test ik2_qwen4_moe_test ik2_qwen4_hc_test ik2_qwen4_moe_combine_test
   ik2_qwen4_scratch_test ik2_qwen4_load_host_test ik2_qwen4_host_copy_test
-  ik2_qwen4_stage_test ik2_qwen4_launch_geom_test ik2_qwen4_ngram_golden_test)
+  ik2_qwen4_stage_test ik2_qwen4_launch_geom_test ik2_qwen4_ngram_golden_test
+  ik2_qwen4_qsa_pages_test)
