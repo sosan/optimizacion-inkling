@@ -6238,6 +6238,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     // forward en lote, en trozos de `batch_size`, y solo calcula la cabeza de la ultima fila.
     {
         const int64_t n = (int64_t) prompt.size();
+        strata::kernels::set_last_stage("prefill");
         const int64_t done = ik2::qwen4::qwen4_prefill(M, prompt.data(), n, 0, nullptr);
         pos = done;
         if (done < n)
@@ -6320,6 +6321,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 
     while (emitted < gen && pos < cap) {
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
+        strata::kernels::set_last_stage("muestreo");
         int best = pick_token(M.logits);
 
         // el drafter propone sobre los taps de la posicion que se acaba de decodear
@@ -6416,6 +6418,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                 }
             }
         }
+        strata::kernels::set_last_stage("decode (un token)");
         ik2::qwen4::qwen4_decode(M, best, pos++, nullptr);
         std::printf("%d ", best);
         ++emitted;

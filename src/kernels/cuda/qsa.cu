@@ -42,6 +42,7 @@
 //    argument in this file for keeping both.
 #include "strata/core/emulate.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/stage.hpp"
 
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/kv_stream.hpp"
@@ -67,9 +68,14 @@ void fail(const char* what) {
 }
 
 void check_launch(const char* what) {
+    // se registra la etapa: si un error asincrono aflora mas tarde (en el sync de otra capa), el mensaje
+    // dira de donde viene en vez de senalar al que sincronizo primero
+    strata::kernels::set_last_stage(what);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "qsa: %s launch: %s\n", what, cudaGetErrorString(e));
+        // el error puede venir de un lanzamiento anterior: la ultima etapa registrada dice de donde
+        std::fprintf(stderr, "qsa: %s launch: %s (la ultima etapa: %s)\n", what, cudaGetErrorString(e),
+                     strata::kernels::last_stage());
         std::exit(1);
     }
 }

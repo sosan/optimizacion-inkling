@@ -18,6 +18,7 @@
 
 #include "strata/kernels/dflash2.hpp"
 #include "strata/kernels/elementwise.hpp"
+#include "strata/kernels/stage.hpp"
 #include "ik2_kernels.cuh"
 
 namespace ik2::df2 {
@@ -30,7 +31,9 @@ constexpr int kDrafts = 7;        // the proposals a round makes (kRows - 1)
 
 void cu(cudaError_t e, const char* what) {
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "dflash2: %s: %s\n", what, cudaGetErrorString(e));
+        // el error puede venir de un lanzamiento anterior: la ultima etapa registrada dice de donde
+        std::fprintf(stderr, "dflash2: %s: %s (la ultima etapa: %s)\n", what, cudaGetErrorString(e),
+                     strata::kernels::last_stage());
         std::exit(1);
     }
 }
