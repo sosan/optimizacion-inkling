@@ -16,6 +16,7 @@
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/stage.hpp"
 
 #include <cuda_runtime.h>
 
@@ -145,8 +146,10 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* strea
         strata::kernels::f32_to_f16_bulk(tmp, m.mtp_h16, ne, st);
     }
     // ---- h_norm: the stack's norm, over the WHOLE stack (the reference's `h` is the flat [hc*n_embd])
+    strata::kernels::set_last_stage("mtp (norma de la pila)");
     mtp_stack_norm_kernel<<<1, 256, 0, st>>>(R, m.mtp_w.hnorm, (float) g.rms_eps, ne, hc, m.mtp_hnorm16);
     // ---- concat: [e_norm ; h_norm_c] per stream
+    strata::kernels::set_last_stage("mtp (concat)");
     mtp_concat_kernel<<<(unsigned) ((hc * 2 * ne + 255) / 256), 256, 0, st>>>(m.mtp_h16, m.mtp_hnorm16, ne, hc,
                                                                               m.mtp_concat);
     // ---- res = eh_proj @ concat: ONE GEMM with hc rows (one per stream).  The GEMM's output is F32 (that
@@ -158,6 +161,7 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* strea
     // suyos: el drafter corre su propia secuencia).
     m.scratch.pool = &m.pool;
     m.scratch.layer_index = (int) g.n_layers;
+    strata::kernels::set_last_stage("mtp (la capa del bloque)");
     layer_step_hc(m.blas, g, m.mtp.w, true, &m.mtp.gdn, &m.mtp.qsa, m.scratch, m.mtp_R, m.mtp_pos, 0,
                   (float) g.rms_eps, st);
 
@@ -174,6 +178,7 @@ void qwen4_mtp_propose(Qwen4Model& m, int token, const float* stack, void* strea
         strata::kernels::gr_read(m.mtp_R, m.mtp_w.hc_head_norm, m.mtp_w.hc_head_down, m.mtp_w.hc_head_up, nullptr,
                                  (float) g.rms_eps, gs, m.scratch.gr, m.mtp_h, nullptr, st);
         strata::kernels::f32_to_f16_bulk(m.mtp_h, m.mtp_h16, ne, st);
+        strata::kernels::set_last_stage("mtp (la cabeza)");
         head::project(m.head_view(), m.blas, m.mtp_h16, 1, m.mtp_logits, (int64_t) g.n_vocab, st);
     }
     // el bloque ha procesado un token: su propia secuencia avanza
@@ -203,6 +208,7 @@ void qwen4_mtp_chain(Qwen4Model& m, int token, const float* target_stack, int de
         const float* stack = (k == 0) ? target_stack : m.mtp_R;
         qwen4_mtp_propose(m, tok, stack, st);
         // el token propuesto: el argmax de los logits del bloque, en el device
+        strata::kernels::set_last_stage("mtp (argmax)");
         mtp_argmax_kernel<<<1, 256, 0, st>>>(m.mtp_logits, m.g.n_vocab, out + k);
         // el siguiente paso lo necesita en el host (la embedding se lee por id, en host)
         cudaMemcpyAsync(&host_tok, out + k, sizeof(int32_t), cudaMemcpyDeviceToHost, st);

@@ -194,6 +194,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
                                                    stream);
         // las puertas, la conv causal, la norma L2 y el recurrence: los kernels del PRE-FILL, que son la
         // misma aritmética sobre un trozo en vez de sobre un token.
+        strata::kernels::set_last_stage("gdn (puertas, lote)");
         gdn_gates(bs.ab, w.ssm_dt, w.ssm_a, bs.gate, bs.beta, B, hv, stream);
         gdn_conv(gdn_st->conv_state, bs.qkv, w.ssm_conv, bs.conv, B, cc, stream);
         GdnChunkGeom gg;
@@ -202,6 +203,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         gg.s = S;
         gg.c = cc;
         gdn_l2(bs.conv, B, gg, eps, stream);
+        strata::kernels::set_last_stage("gdn (recurrencia, lote)");
         gdn_recurrence(gdn_st->state, bs.conv, bs.gate, bs.beta, bs.oc, B, gg, stream);
         // el norm de cierre: y = rms_norm(o) * ssm_norm * sigmoid(z)
         {

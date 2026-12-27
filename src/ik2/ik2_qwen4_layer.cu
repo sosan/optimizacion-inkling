@@ -86,9 +86,12 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
         p.h_v = g.ssm_v_heads;
         p.d_conv = g.ssm_d_conv;
         p.n_embd = ne;
+        strata::kernels::set_last_stage("gdn (proyeccion)");
         gdn_project(blas, p, w.gdn, s.h_norm, s.h_norm16, s.gdn.qkv, s.gdn.alpha, s.gdn.beta, s.gdn.z, stream);
+        strata::kernels::set_last_stage("gdn (recurrencia)");
         gdn_layer_step(p, w.ssm_conv, w.ssm_norm, w.ssm_dt, w.ssm_a, s.gdn.qkv, s.gdn.alpha, s.gdn.beta, s.gdn.z,
                        *gdn_st, s.gdn, eps, stream);
+        strata::kernels::set_last_stage("gdn (proyeccion de salida)");
         gdn_project_out(blas, p, w.gdn, s.gdn.y, s.proj16, s.proj, stream);
         // and the projection's output is the layer's contribution
         cudaMemcpyAsync(s.attn_out, s.proj, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);

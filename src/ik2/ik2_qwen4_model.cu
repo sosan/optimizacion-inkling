@@ -21,6 +21,7 @@
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
 #include "strata/kernels/qsa.hpp"
+#include "strata/kernels/stage.hpp"
 #include "strata/kernels/rope.hpp"
 
 namespace ik2::qwen4 {
@@ -1475,6 +1476,7 @@ static void ple_step(Qwen4Model& m, int token, void* stream) {
     strata::kernels::PleOut out;
     // `normalized` NO puede vivir dentro del workspace: el bloque rechaza un output que lo solape.
     out.normalized = p.normalized;
+    strata::kernels::set_last_stage("ple (bloque)");
     strata::kernels::ple_block(p.rows, m.R, p.history, w, out, p.scratch, stream, ple_geom(g));
 
     // 4. la historia de la conv avanza con la fila normalizada de este token
@@ -1608,6 +1610,7 @@ static void ple_step_batch(Qwen4Model& m, const int* tokens, int B, void* stream
         cudaMemcpyAsync(p.rows, p.rows_host, (uint64_t) ne * 4, cudaMemcpyHostToDevice, (cudaStream_t) stream);
         strata::kernels::PleOut out;
         out.normalized = p.normalized;
+        strata::kernels::set_last_stage("ple (bloque, lote)");
         strata::kernels::ple_block(p.rows, m.batch.R + (size_t) t * (size_t) g.hc * (size_t) ne, p.history, w, out,
                                    p.scratch, stream, ple_geom(g));
         strata::kernels::ple_history_advance(p.history, p.normalized, stream, ple_geom(g));
