@@ -10,6 +10,7 @@
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/stage.hpp"
 
 namespace ik2::qwen4 {
 
@@ -44,6 +45,9 @@ bool sync_each() {
 
 /// Checks the launches since the last stage and, when `sync_each()`, waits for them.
 void stage_ok(int64_t layer, const char* what, void* stream) {
+    // se registra SIEMPRE (un store de un puntero): si un error aparece mas tarde, en el sync de otra
+    // etapa, el mensaje dira de donde viene en vez de senalar al que sincronizo primero.
+    strata::kernels::set_last_stage(what);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "maya-ik2: layer %lld: %s: %s\n", (long long) layer, what, cudaGetErrorString(e));

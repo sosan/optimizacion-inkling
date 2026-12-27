@@ -4,6 +4,7 @@
 #include "ik2_iq2_tables.h"
 #include "ik2_iq_decode.hpp"   // the IQ1_S / IQ3_S / IQ1_M decodes (also checked host-only by tests/ik2_iq_types_test.cpp)
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/stage.hpp"
 
 #include <vector>
 
@@ -27,7 +28,8 @@ namespace {
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
-        std::fprintf(stderr, "ik2::k::%s: launch failed: %s\n", what, cudaGetErrorString(e));
+        std::fprintf(stderr, "ik2::k::%s: launch failed: %s (la ultima etapa: %s)\n", what,
+                     cudaGetErrorString(e), strata::kernels::last_stage());
         std::abort();
     }
 }

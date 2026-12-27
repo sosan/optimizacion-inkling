@@ -30,6 +30,7 @@
 #include "ik2_turbo6.h"
 #endif  // STRATA_USE_HIP
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/stage.hpp"
 #include "ik2_qwen4.cuh"
 // the qwen4exp route: its geometry, its binding, and the model this file starts
 #include "ik2_qwen4_bind.cuh"
@@ -121,11 +122,14 @@ namespace {
 
 namespace k = ik2::k;
 
+// El sync drena la cola: un error que aparece aqui puede venir de CUALQUIER lanzamiento anterior, y
+// el runtime solo dice que hubo un fallo.  La ultima etapa registrada dice de donde.
 #define CU(x)                                                                                              \
     do {                                                                                                   \
         cudaError_t e_ = (x);                                                                              \
         if (e_ != cudaSuccess) {                                                                           \
-            std::fprintf(stderr, "maya-ik2: %s: %s (%s:%d)\n", #x, cudaGetErrorString(e_), __FILE__, __LINE__); \
+            std::fprintf(stderr, "maya-ik2: %s: %s (la ultima etapa: %s) (%s:%d)\n", #x,                \
+                         cudaGetErrorString(e_), strata::kernels::last_stage(), __FILE__, __LINE__);        \
             std::exit(1);                                                                                  \
         }                                                                                                  \
     } while (0)

@@ -22,6 +22,7 @@
 // [320, 10240] so it holds `w_up[i][k]` with k contiguous - `ref/gr.py`'s (hc*n_embd, hc_lr) row-major.  Both
 // index with no permutation at all.
 #include "strata/kernels/gr.hpp"
+#include "strata/kernels/stage.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
@@ -457,7 +458,10 @@ void gr_read(const float* R, const float* w_norm, const uint16_t* w_down, const 
     if (stream == nullptr) {
         const cudaError_t se = cudaDeviceSynchronize();
         if (se != cudaSuccess) {
-            std::fprintf(stderr, "gr_read: %s\n", cudaGetErrorString(se));
+            // el error puede venir de CUALQUIER lanzamiento anterior: la ultima etapa registrada dice
+            // de donde (el sync solo drains the queue; no sabe que kernel fallo).
+            std::fprintf(stderr, "gr_read: %s (la ultima etapa: %s)\n", cudaGetErrorString(se),
+                         strata::kernels::last_stage());
             std::exit(1);
         }
     }

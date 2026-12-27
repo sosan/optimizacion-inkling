@@ -442,6 +442,12 @@ target_include_directories(ik2_qwen4_load_host_test PRIVATE "${CMAKE_CURRENT_SOU
     "${CMAKE_CURRENT_SOURCE_DIR}/include" "${CMAKE_CURRENT_SOURCE_DIR}/include/strata")
 add_test(NAME ik2_qwen4_load_host_test COMMAND ik2_qwen4_load_host_test)
 
+# El registro de la ultima etapa: un error de CUDA que aflora en un sync puede venir de CUALQUIER
+# lanzamiento anterior, y el runtime solo dice que hubo un fallo.  La etapa dice de donde.
+add_executable(ik2_qwen4_stage_test tests/ik2_qwen4_stage_test.cpp)
+target_include_directories(ik2_qwen4_stage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_stage_test COMMAND ik2_qwen4_stage_test)
+
 # Todos los tests de host como UN solo target de compilacion, para que CI (y un
 # `cmake --build build --target ik2_host_tests` local) los compile sin construir el motor ni los kernels
 # CUDA: los tests son C++ de host, sin GPU, sin modelo y sin red.  `ctest` los ejecuta despues.
@@ -453,4 +459,5 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_qsa_batch_test ik2_qwen4_expert_pool_test ik2_qwen4_sample_test ik2_qwen4_mtp_test
   ik2_qwen4_proj_test ik2_qwen4_bind_test ik2_qwen4_guard_test ik2_version_test ik2_qwen4_state_test
   ik2_qwen4_qsa_test ik2_qwen4_moe_test ik2_qwen4_hc_test ik2_qwen4_moe_combine_test
-  ik2_qwen4_scratch_test ik2_qwen4_load_host_test ik2_qwen4_host_copy_test)
+  ik2_qwen4_scratch_test ik2_qwen4_load_host_test ik2_qwen4_host_copy_test
+  ik2_qwen4_stage_test)
