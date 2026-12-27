@@ -53,7 +53,10 @@ def parse_tests(text: str):
             for tok in re.findall(r'"([^"]+)"', at.group(1)):
                 tok = tok.replace("${CMAKE_CURRENT_SOURCE_DIR}", ROOT).replace("${IK2_BPE_GOLDEN}",
                                                                               os.path.join(ROOT, "tests/data/ik2_bpe_golden.txt"))
-                if tok.startswith(os.path.join(ROOT, "tests")) or tok.endswith(".txt"):
+                # un argumento de add_test: una ruta de test, un fichero de texto o un .cu (el chequeo
+                # de la geometria de lanzamiento recibe la lista de fuentes)
+                if (tok.startswith(os.path.join(ROOT, "tests")) or tok.endswith(".txt")
+                        or tok.endswith(".cu") or tok.endswith(".cpp")):
                     argv.append(tok)
         out.append((name, sources, incs, argv))
     return out

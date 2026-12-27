@@ -459,8 +459,7 @@ add_test(NAME ik2_qwen4_ngram_golden_test COMMAND ik2_qwen4_ngram_golden_test)
 # blockIdx.y computes only the first row, and says nothing.
 add_executable(ik2_qwen4_launch_geom_test tests/ik2_qwen4_launch_geom_test.cpp)
 target_include_directories(ik2_qwen4_launch_geom_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
-add_test(NAME ik2_qwen4_launch_geom_test COMMAND ik2_qwen4_launch_geom_test
-         "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_launch_geom_test COMMAND ik2_qwen4_launch_geom_test)
 set_tests_properties(ik2_qwen4_launch_geom_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 # Todos los tests de host como UN solo target de compilacion, para que CI (y un
