@@ -240,6 +240,23 @@ Con el PLE (ojo: `hf download` conserva el subdirectorio del repo, así que la t
   --gen 128 --temp 0
 ```
 
+### Los fallos que ya se han encontrado (y como se ven)
+
+Estos no son hipotesis: son bugs reales de este port, ya corregidos.  El patron que los comparten es
+**que nada los delata**: el motor carga bien, el kernel corre, y el resultado solo esta mal.
+
+| El fallo | Como se ve | Por que no lo decia nadie |
+|---|---|---|
+| La rejilla del `axpy` agrupado era 1-D | (nada: el MoE del prefill salia mal en un factor 32) | El kernel recorre `blockIdx.y` y se lanzaba sin segunda dimension: solo se acumulaba la primera fila del grupo, y 64 de sus 2048 elementos |
+| Los pesos de hc no se cargaban en las capas QSA | `layer 3: hc_attn_norm is null` | La rama de QSA hacia `return true` **antes** del bloque de hc: las capas 3, 7, ... se quedan sin pesos |
+| La tabla de RoPE no existia | `kv_append_steps: an illegal memory access` | El estado la tinha a `nullptr` y el kernel la leia sin condicion |
+| La copia del conv del PLE era `DeviceToDevice` desde memoria del host | `the PLE block: its weights could not be read` | La copia de un puntero del host con el tipo de copia equivocado: falla, y el `err` salia vacio |
+| El guard elegia el perfil por defecto | `qwen4exp.block_count = 41, expected 48` | Buscaba `Qwen4-35B-A3B` (con guiones) en `general.name`, que es `Qwen4 35B A3B GSQ-RCO` (con espacios) |
+
+El primero es el mas instructive: **una geometria de lanzamiento que no casa con el indexado del kernel
+no dice nada**.  El motor no la ve, el kernel no la ve, y el numero sale mal.  Por eso hay un test que
+comprueba el fuente (`ik2_qwen4_launch_geom_test`).
+
 ### El orden: un fallo tapa a los demas
 
 Un `illegal memory access` **envenena el contexto de CUDA**: todo lo que se lance despues falla tambien.
