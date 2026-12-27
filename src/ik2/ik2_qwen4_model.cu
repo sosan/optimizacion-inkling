@@ -1666,6 +1666,7 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
     }
 
     // ---- la cabeza: el mixer final (o la norma final) y la matriz de salida, en lote
+    strata::kernels::set_last_stage("mixer final (lote)");
     if (hc) {
         // el mixer final lee la pila del token y no escribe de vuelta (no hay write-back que portear)
         if (!m.batch.R || !m.out_hc_norm || !m.out_hc_down || !m.out_hc_up || !m.batch.h ||
@@ -1688,9 +1689,11 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
         // SOLO LA ULTIMA FILA: la del token que predice lo que sigue.  El GEMM de la cabeza es la matriz mas
         // grande del modelo, asi que multiplicarla por B filas para tirar B-1 es el trabajo mas caro que se
         // puede descartar.
+        strata::kernels::set_last_stage("cabeza (la ultima fila)");
         head::project(m.head_view(), m.blas, m.batch.h16 + (size_t) (B - 1) * (size_t) ne, 1, m.last_logits,
                       (int64_t) m.g.n_vocab, stream);
     } else {
+        strata::kernels::set_last_stage("cabeza (el lote entero)");
         head::project(m.head_view(), m.blas, m.batch.h16, B, m.logits_batch, (int64_t) m.g.n_vocab, stream);
     }
 }

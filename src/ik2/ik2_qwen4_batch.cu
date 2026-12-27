@@ -165,7 +165,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
         strata::kernels::gr_read_multi(R, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, w.hc_attn_inject, eps, gs,
                                        s.gr, bs.xn, bs.lo, bs.gated, bs.h_norm, bs.inject, (int) B, stream);
-        strata::kernels::set_last_stage("gr_read (atencion, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gr_read (atencion, lote)");
     } else {
         // la norma es IN PLACE: se copia primero, porque el stream mismo es la entrada de las dos mitades
         cudaMemcpyAsync(bs.h_norm, bs.h, (size_t) B * (size_t) ne * 4, cudaMemcpyDeviceToDevice,
@@ -178,14 +178,14 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         // la atención completa, EN LOTE.  El trozo es una SECUENCIA: cada token ve las celdas anteriores y
         // ninguna posterior, así que el indexer, la selección y la recogida leen los recuentos de cada token
         // de su propio step - y por eso el lanzamiento es uno para todo el trozo y no uno por token.
-        strata::kernels::set_last_stage("qsa (atencion, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "qsa (atencion, lote)");
         qsa_layer_step_batch(blas, g, w.qsa, *qsa_st, bs.qsa, bs.h_norm, bs.h_norm16, bs.attn_out, pos0, B, 0,
                               stream);
     } else {
         // la atención lineal: las proyecciones en lote y el recurrence en un kernel que camina el trozo.
         // Las dos puertas BF16 son matrices pequeñas (h_v columnas), y su GEMV multi es un bucle: no
         // importa.
-        strata::kernels::set_last_stage("gdn (atencion lineal, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gdn (atencion lineal, lote)");
         k::gemm16(blas, w.gdn.w_qkv, (int) cc, (int) ne, bs.h_norm16, (int) B, bs.qkv, (int) cc);
         k::gemm16(blas, w.gdn.w_gate, (int) vd, (int) ne, bs.h_norm16, (int) B, bs.z, (int) vd);
         strata::kernels::bf16_gemv_fp32_mmvf_multi(bs.h_norm, ne, w.gdn.w_alpha, bs.ab, 2 * hv, ne, hv, (int) B,
@@ -194,7 +194,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
                                                    stream);
         // las puertas, la conv causal, la norma L2 y el recurrence: los kernels del PRE-FILL, que son la
         // misma aritmética sobre un trozo en vez de sobre un token.
-        strata::kernels::set_last_stage("gdn (puertas, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gdn (puertas, lote)");
         gdn_gates(bs.ab, w.ssm_dt, w.ssm_a, bs.gate, bs.beta, B, hv, stream);
         gdn_conv(gdn_st->conv_state, bs.qkv, w.ssm_conv, bs.conv, B, cc, stream);
         GdnChunkGeom gg;
@@ -203,7 +203,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         gg.s = S;
         gg.c = cc;
         gdn_l2(bs.conv, B, gg, eps, stream);
-        strata::kernels::set_last_stage("gdn (recurrencia, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gdn (recurrencia, lote)");
         gdn_recurrence(gdn_st->state, bs.conv, bs.gate, bs.beta, bs.oc, B, gg, stream);
         // el norm de cierre: y = rms_norm(o) * ssm_norm * sigmoid(z)
         {
@@ -219,7 +219,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
     if (hc) {
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
         strata::kernels::gr_write_multi(R, bs.attn_out, bs.inject, gs, R, (int) B, stream);
-        strata::kernels::set_last_stage("gr_write (atencion, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gr_write (atencion, lote)");
     } else {
         // la residual plana: el stream más la contribución, fila a fila
         for (int64_t t = 0; t < B; ++t)
@@ -253,7 +253,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
                          (void*) bs.f_norm, gr_null2 ? "   <-- NULO" : "");
         }
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
-        strata::kernels::set_last_stage("gr_read (ffn, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gr_read (ffn, lote)");
         strata::kernels::gr_read_multi(R, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, w.hc_ffn_inject, eps, gs,
                                        s.gr, bs.xn, bs.lo, bs.gated, bs.f_norm, bs.inject, (int) B, stream);
     } else {
@@ -321,7 +321,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         cudaMemcpyAsync(s.experts.pair_slot, bs.host_slot.data(), np * 4, cudaMemcpyHostToDevice,
                         (cudaStream_t) stream);
         cudaMemsetAsync(s.experts.acc, 0, (size_t) B * (size_t) ne * 4, (cudaStream_t) stream);
-        strata::kernels::set_last_stage("moe (ruteados, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "moe (ruteados, lote)");
         experts_run_grouped(blas, g, w.experts, bs.host_pairs.data(), bs.host_groups.data(), n_groups,
                             s.experts.pair_token,
                             s.experts.pair_slot, bs.weights, bs.f_norm16, s.experts.xg,
@@ -339,7 +339,7 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
     if (hc) {
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
         strata::kernels::gr_write_multi(R, bs.moe_out, bs.inject, gs, R, (int) B, stream);
-        strata::kernels::set_last_stage("gr_write (ffn, lote)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gr_write (ffn, lote)");
         // el vector de control, sobre los B tokens del trozo (la pila es [B][hc][n_embd])
         if (strata::kernels::cvec().covers(s.layer_index)) {
             strata::kernels::cvec_apply(R, s.layer_index, B, (int64_t) g.hc * ne, nullptr, 0, nullptr, 0, false,

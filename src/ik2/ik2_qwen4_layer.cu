@@ -77,6 +77,7 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
 
     if (is_qsa) {
         // the full attention: it ends at the gated attention, and its output projection brings it to n_embd
+        strata::kernels::set_last_stage((int) s.layer_index, "qsa (atencion)");
         qsa_layer_step(blas, g, w.qsa, *qsa_st, s.qsa, s.h_norm, s.h_norm16, s.attn_out, pos, pos_base, stream);
     } else {
         // the linear attention: five projections, the recurrence, and the closing projection
@@ -86,12 +87,12 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
         p.h_v = g.ssm_v_heads;
         p.d_conv = g.ssm_d_conv;
         p.n_embd = ne;
-        strata::kernels::set_last_stage("gdn (proyeccion)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gdn (proyeccion)");
         gdn_project(blas, p, w.gdn, s.h_norm, s.h_norm16, s.gdn.qkv, s.gdn.alpha, s.gdn.beta, s.gdn.z, stream);
-        strata::kernels::set_last_stage("gdn (recurrencia)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gdn (recurrencia)");
         gdn_layer_step(p, w.ssm_conv, w.ssm_norm, w.ssm_dt, w.ssm_a, s.gdn.qkv, s.gdn.alpha, s.gdn.beta, s.gdn.z,
                        *gdn_st, s.gdn, eps, stream);
-        strata::kernels::set_last_stage("gdn (proyeccion de salida)");
+        strata::kernels::set_last_stage((int) s.layer_index, "gdn (proyeccion de salida)");
         gdn_project_out(blas, p, w.gdn, s.gdn.y, s.proj16, s.proj, stream);
         // and the projection's output is the layer's contribution
         cudaMemcpyAsync(s.attn_out, s.proj, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
@@ -107,11 +108,14 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
     strata::kernels::f32_to_f16_bulk(s.f_norm, s.f_norm16, ne, stream);
 
     // ---- the MoE: the routing, the shared expert and the routed ones
+    strata::kernels::set_last_stage((int) s.layer_index, "moe (enrutador)");
     moe_route(blas, g, w.moe, s.f_norm, s.moe, stream);
+    strata::kernels::set_last_stage((int) s.layer_index, "moe (experto compartido)");
     moe_shared_expert(blas, g, w.moe, s.f_norm, s.f_norm16, s.moe, s.moe_out, stream);
     // the routed experts' contribution is ADDED to the shared one's: the shared expert is not one of the
     // router's picks, it runs for every token.
     cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
+    strata::kernels::set_last_stage((int) s.layer_index, "moe (ruteados)");
     experts_run(blas, g, w.experts, s.moe.ids, s.moe.weights, g.n_expert_used, s.f_norm, s.f_norm16, s.experts,
                 s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
