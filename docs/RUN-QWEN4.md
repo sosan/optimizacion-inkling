@@ -9,7 +9,7 @@ secuencia va del contenedor vacio a la primera generacion.  Fija el tag y no lo 
 troceador tienen que ser del mismo commit.
 
 ```bash
-TAG=v0.5.2-qwen4-port-4134845dc
+TAG=v0.5.5-qwen4-port-da285ee37
 BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$TAG
 
 mkdir -p bin models
@@ -52,9 +52,9 @@ mkdir -p ~/ik2 && cd ~/ik2
 # Tag fijo: reproducible.  15cf2070c trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
 # IK2_SYNC_EACH), el volcado de la capa 0 del lote SIEMPRE (sin variable) y la copia de los pesos a
 # device corregida (HostToDevice).
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.5.2-qwen4-port-4134845dc
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.5.5-qwen4-port-da285ee37
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.5.2-qwen4-port-4134845dc-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.5.5-qwen4-port-da285ee37-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
