@@ -634,12 +634,33 @@ serían 970 MiB)`).
   referencia de host son las **tres proyecciones** del experto ruteado, que son matvecs cuantizados ya
   cubiertos por los tests de IQ (decode y geometría de bloque). El camino del MoE queda, por tanto, fijado
   en host en todas las partes que no son un matvec cuantizado.
-- **El troceado del bind** (diferido a propósito): el motor exige el GGUF troceado por
-  `qwen4_split_gguf_min.py`. Seppia no lo necesita porque lee el tensor fusionado entero y lo parte en
-  vistas por rango de filas (`weights::slice_rows`), cero copia. Aceptar el layout fusionado
-  (`attn_qkv_gate`, `ssm_beta_alpha`, `hc_*_down_inject`) quitaría el paso previo del todo. Ojo: las
-  matrices cuantizadas con `row_map`/swizzle (los expertos de Strata) NO admiten troceo de filas, así que
-  esto sólo alcanza a las matrices densas.
+- **El troceado del bind** (diferido a propósito, hasta que el camino de carga esté depurado): el motor
+  exige el GGUF troceado por `qwen4_split_gguf_min.py`. Seppia no lo necesita porque lee el tensor
+  fusionado entero y lo parte en vistas por rango de filas (`weights::slice_rows`), cero copia.
+  Aceptar el layout fusionado quitaría el paso previo, el fichero intermedio de 15 GiB y la trampa de
+  "motor y troceador de commits distintos".
+
+  **Cómo está medido**: un rango de filas del eje lento del GGUF es un **offset contiguo en los bytes**
+  (el GGUF guarda `ne0` como el eje más rápido, así que las filas del eje lento son contiguas), y el bloque
+  cuántico corre por `ne0`, así que el rango empieza en un bloque. Por eso la vista es trivial: mismo
+  `type`, `data + offset`, y la forma con `ne1` reducido. **El cambio entero cabe en
+  `TensorSource::find`**: que `find("blk.0.attn_gate.weight")` devuelva la vista del tensor fusionado
+  `attn_qkv_gate.weight`. Ni el cargador ni el bind se tocan.
+
+  Lo que hay que escribir: las reglas de fusión en C++ (las de `merged_splits` en Python, con la misma
+  aritmética de la geometría: `2*state*group+inner`, `inner//state`, `hc`, `low_rank`), y que
+  `find` sepa resolver un nombre partido a (fuente, rango). Las fusiones del fichero real:
+
+  | Capa | Fusionado | Partidas en |
+  |---|---|---|
+  | GDN (0, 4, 8…) | `attn_qkv_gate.weight` | `attn_qkv` + `attn_gate` |
+  | GDN | `ssm_beta_alpha.weight` | `ssm_beta` + `ssm_alpha` |
+  | todas | `hc_attn_down_inject.weight` | `hc_attn_down` + `hc_attn_inject` |
+  | todas | `hc_ffn_down_inject.weight` | `hc_ffn_down` + `hc_ffn_inject` |
+  | QSA (3, 7, 11…) | *(q/k/v ya vienen separados)* | — |
+
+  Ojo: las matrices cuantizadas con `row_map`/swizzle (los expertos de Strata) NO admiten troceo de
+  filas, así que esto sólo alcanza a las matrices densas.
 
 ### La invarianza del lote (auditado contra el commit `dae1fc1` de seppia)
 
