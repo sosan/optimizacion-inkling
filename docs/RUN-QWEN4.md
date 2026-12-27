@@ -174,6 +174,19 @@ maya-ik2: layer 0: gr_read (atencion): an illegal memory access was encountered
 Las etapas son `gr_read (atencion)`, `qsa_layer_step`, `gdn_layer_step`, `gr_write (atencion)`,
 `gr_read (ffn)`, `moe (ruta + compartido + ruteados)`, `gr_write (ffn)` y `residuo (atencion)`.
 
+**`IK2_STAGE_TRACE=1`** — imprime **cada etapa al entrar**, una linea por etapa.  Es lo que hace falta
+para un **crash de host** (un segfault): ese no pasa por `cudaGetLastError`, asi que el motor no se
+entera y el mensaje no dice nada.  Con el rastro, la ultima linea antes del crash es la culpable:
+
+```
+ik2: etapa: L0 gdn (atencion lineal, lote)
+ik2: etapa: L0 gdn (puertas, lote)
+ik2: etapa: L0 gdn (recurrencia, lote)
+```
+
+El `L0` es la capa.  Las etapas del lote y las del camino de un token llevan la capa delante, porque
+en un lote de 40 capas todas anuncian los mismos nombres.
+
 **`IK2_GR_DUMP=1`** — imprime los punteros que recibe el kernel de hiper-conexiones y el tamano del
 workspace.  Lo hace en **los dos caminos**, porque son kernels distintos y fallan por su cuenta:
 
