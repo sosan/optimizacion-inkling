@@ -448,6 +448,21 @@ add_executable(ik2_qwen4_stage_test tests/ik2_qwen4_stage_test.cpp)
 target_include_directories(ik2_qwen4_stage_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_stage_test COMMAND ik2_qwen4_stage_test)
 
+# The PLE hash with the GSQ-RCO model's real metadata: the rows it picks have to fall inside the head
+# that asked for them, and inside the table.
+add_executable(ik2_qwen4_ngram_golden_test tests/ik2_qwen4_ngram_golden_test.cpp)
+target_sources(ik2_qwen4_ngram_golden_test PRIVATE src/ik2/ik2_qwen4_ngram.cpp)
+target_include_directories(ik2_qwen4_ngram_golden_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_ngram_golden_test COMMAND ik2_qwen4_ngram_golden_test)
+
+# The launch geometry has to match the kernel's indexing: a 1-D launch of a kernel that walks
+# blockIdx.y computes only the first row, and says nothing.
+add_executable(ik2_qwen4_launch_geom_test tests/ik2_qwen4_launch_geom_test.cpp)
+target_include_directories(ik2_qwen4_launch_geom_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_launch_geom_test COMMAND ik2_qwen4_launch_geom_test
+         "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+set_tests_properties(ik2_qwen4_launch_geom_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # Todos los tests de host como UN solo target de compilacion, para que CI (y un
 # `cmake --build build --target ik2_host_tests` local) los compile sin construir el motor ni los kernels
 # CUDA: los tests son C++ de host, sin GPU, sin modelo y sin red.  `ctest` los ejecuta despues.
@@ -460,4 +475,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_proj_test ik2_qwen4_bind_test ik2_qwen4_guard_test ik2_version_test ik2_qwen4_state_test
   ik2_qwen4_qsa_test ik2_qwen4_moe_test ik2_qwen4_hc_test ik2_qwen4_moe_combine_test
   ik2_qwen4_scratch_test ik2_qwen4_load_host_test ik2_qwen4_host_copy_test
-  ik2_qwen4_stage_test)
+  ik2_qwen4_stage_test ik2_qwen4_launch_geom_test ik2_qwen4_ngram_golden_test)

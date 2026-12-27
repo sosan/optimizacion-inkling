@@ -153,8 +153,12 @@ void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWei
         k::gemm16(blas, s.w + 2 * elems, (int) ne, (int) nff, s.h16, n, s.y, (int) ne);
 
         // and the router's weight on the result, for the group's tokens: ONE launch for the whole group
-        axpy_group_kernel<<<(unsigned) oblocks, (unsigned) n, 0, (cudaStream_t) stream>>>(
+        // LA REJILLA ES 2D: el kernel recorre `blockIdx.x` para el ELEMENTO de la fila y `blockIdx.y` para
+        // la FILA del grupo.  Con una rejilla 1D, `blockIdx.y` valia 0 (solo se acumulaba la primera fila)
+        // y `blockDim.x` valia el numero de filas (el elemento se contava a saltos de filas: 64 de 2048).
+        axpy_group_kernel<<<dim3((unsigned) oblocks, (unsigned) n), (unsigned) threads, 0, (cudaStream_t) stream>>>(
             s.y, weights, pair_token + start, pair_slot + start, acc, n, ne, ne);
+@@
     }
 }
 
