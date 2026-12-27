@@ -250,6 +250,7 @@ Estos no son hipotesis: son bugs reales de este port, ya corregidos.  El patron 
 | La rejilla del `axpy` agrupado era 1-D | (nada: el MoE del prefill salia mal en un factor 32) | El kernel recorre `blockIdx.y` y se lanzaba sin segunda dimension: solo se acumulaba la primera fila del grupo, y 64 de sus 2048 elementos |
 | Los pesos de hc no se cargaban en las capas QSA | `layer 3: hc_attn_norm is null` | La rama de QSA hacia `return true` **antes** del bloque de hc: las capas 3, 7, ... se quedan sin pesos |
 | La tabla de RoPE no existia | `kv_append_steps: an illegal memory access` | El estado la tinha a `nullptr` y el kernel la leia sin condicion |
+| La tabla de paginas de la QSA era 64 veces corta | (el mismo `illegal memory access`, en otro kernel) | Se tallaba con el page size del OTRO motor (256) y el kernel divide por el del indexer (4): leia la entrada 1023 de una tabla de 16 |
 | La copia del conv del PLE era `DeviceToDevice` desde memoria del host | `the PLE block: its weights could not be read` | La copia de un puntero del host con el tipo de copia equivocado: falla, y el `err` salia vacio |
 | El guard elegia el perfil por defecto | `qwen4exp.block_count = 41, expected 48` | Buscaba `Qwen4-35B-A3B` (con guiones) en `general.name`, que es `Qwen4 35B A3B GSQ-RCO` (con espacios) |
 
