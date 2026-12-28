@@ -102,6 +102,7 @@ static inline cudaError_t memAdviseCompat(const void* devPtr, size_t count, cuda
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <memory>
@@ -6321,6 +6322,84 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 
     while (emitted < gen && pos < cap) {
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
+        if (emitted == 0) {
+            // DIAGNOSTICO DEL PRIMER PASO.  El argmax sale 0 cuando los logits son planos (todos iguales) o
+            // cuando son NaN: `logits[v] > logits[best]` es falso en los dos casos, y las dos cosas dan un
+            // texto basura DISTINTO.  Cuenta los no finitos y saca los ocho mayores para saber cual es.
+            size_t bad = 0;
+            for (float f : logits)
+                if (!std::isfinite(f)) ++bad;
+            std::vector<int> top;
+            for (size_t v = 0; v < logits.size(); ++v) {
+                if (top.size() < 8) {
+                    top.push_back((int) v);
+                    continue;
+                }
+                size_t worst = 0;
+                for (size_t j = 1; j < top.size(); ++j)
+                    if (logits[(size_t) top[j]] < logits[(size_t) top[worst]]) worst = j;
+                if (logits[v] > logits[(size_t) top[worst]]) top[worst] = (int) v;
+            }
+            std::printf("maya-ik2: el primer paso tiene %zu de %zu logits no finitos; los ocho mayores:", bad,
+                        logits.size());
+            for (int v : top) std::printf(" %d=%.4f", v, logits[(size_t) v]);
+            std::printf("\n");
+            // LOS ESTADOS QUE ALIMENTARON ESA CABEZA.  En este punto el prefill acaba de correr, asi que lo
+            // que hay que mirar es el LOTE (`M.batch`), no `M.h`: si el estado del lote ya esta plano o con
+            // NaN, el fallo esta en las capas; si esta bien y los logits no, la cabeza es la culpable.
+            // la ultima fila QUE EL PREFILL ESCRIBIO DE VERDAD: el prompt puede no llenar el trozo, y las
+            // filas que sobran no se escribieron.
+            const int64_t last = std::min<int64_t>(M.batch_size, (int64_t) prompt.size()) - 1;
+            {
+                std::vector<float> h((size_t) g.n_embd);
+                cudaMemcpy(h.data(), M.batch.h + (size_t) last * (size_t) g.n_embd, (size_t) g.n_embd * 4,
+                           cudaMemcpyDeviceToHost);
+                double lo = 1e300, hi = -1e300;
+                size_t badh = 0;
+                for (float f : h) {
+                    if (!std::isfinite(f)) {
+                        ++badh;
+                        continue;
+                    }
+                    lo = std::min(lo, (double) f);
+                    hi = std::max(hi, (double) f);
+                }
+                std::printf("maya-ik2: la ultima fila del lote (f32): [%g, %g], %zu de %zu no finitos\n", lo, hi,
+                            badh, h.size());
+            }
+            {
+                std::vector<uint16_t> h16((size_t) g.n_embd);
+                cudaMemcpy(h16.data(), M.batch.h16 + (size_t) last * (size_t) g.n_embd, (size_t) g.n_embd * 2,
+                           cudaMemcpyDeviceToHost);
+                double lo = 1e300, hi = -1e300;
+                size_t badh = 0;
+                for (uint16_t u : h16) {
+                    // FP16 -> F32 desde el host: las intrinsecas son de dispositivo.  El exponente pasa de un
+                    // sesgo de 15 a uno de 127.
+                    const uint32_t sign = (uint32_t) (u >> 15) << 31;
+                    const uint32_t exp = (u >> 10) & 0x1Fu;
+                    const uint32_t man = u & 0x3FFu;
+                    float f;
+                    if (exp == 0) {
+                        f = (man == 0) ? 0.0f : (float) std::ldexp((double) man / 1024.0, -14);
+                    } else if (exp == 31) {
+                        f = (man == 0) ? std::numeric_limits<float>::infinity()
+                                       : std::numeric_limits<float>::quiet_NaN();
+                    } else {
+                        const uint32_t bits = sign | ((exp + 112u) << 23) | (man << 13);
+                        std::memcpy(&f, &bits, sizeof f);
+                    }
+                    if (!std::isfinite(f)) {
+                        ++badh;
+                        continue;
+                    }
+                    lo = std::min(lo, (double) f);
+                    hi = std::max(hi, (double) f);
+                }
+                std::printf("maya-ik2: su imagen FP16: [%g, %g], %zu de %zu no finitos\n", lo, hi, badh,
+                            h16.size());
+            }
+        }
         strata::kernels::set_last_stage("muestreo");
         int best = pick_token(M.logits);
 
