@@ -30,6 +30,7 @@
 // replay the first token's value forever.  The position is therefore uploaded to `pos_dev` before the call.
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 // The matrix-product handle, DECLARED and not included: a host-only test includes this header, and it has
 // no CUDA toolkit.  A repeated typedef of the same type is legal in C++, so the real cublas_v2.h can still be
@@ -129,6 +130,32 @@ inline strata::kernels::QsaShapes qsa_shapes_of(const Geometry& g) {
     s.idx_top_k = g.idx_top_k;
     s.page_size = g.idx_block;   // one page = one indexer block
     return s;
+}
+
+/// The bytes the QSA scratch of ONE token needs on the device.
+///
+/// INLINE, so a host test can check it against the carve: the formula and the carve live in two files, and
+/// a carve that under-allocates is a heap overflow that only shows up when the cache is deep.
+///
+/// The sizes are the reference's (`engine/src/core/layer.cpp`, `qsa_buffers_init`): `q_full` is the query AND
+/// the gate, `cell_scores` is one score per cell of the cache, and the gathered cells are `cap` of them.
+inline uint64_t qsa_scratch_bytes(const Geometry& g, int64_t max_cells, int64_t cap) {
+    const uint64_t nh = (uint64_t) g.n_head, nkv = (uint64_t) g.n_head_kv, hd = (uint64_t) g.head_dim;
+    const uint64_t idx_dim = (uint64_t) g.idx_key_dim, idx_nh = (uint64_t) g.idx_q_heads;
+    const uint64_t cap_n = (uint64_t) cap, cells = (uint64_t) max_cells;
+    uint64_t f = 0;
+    f += nh * 2 * hd * 4;            // q_full: the query AND the gate
+    f += nh * hd * 4 * 2;            // q and out
+    f += nkv * hd * 4 * 2;           // k and v
+    f += idx_dim * 4;                // idx_raw
+    f += idx_nh * idx_dim * 4;       // q_idx
+    f += cells * 4;                  // cell_scores
+    f += cap_n * 4;                  // ids
+    f += cap_n * nkv * hd * 2 * 2;   // k_scratch and v_scratch
+    f += nh * hd * 4;                // attn
+    f += nh * cap_n * 4;             // attn_w: the softmax's weights, one per (head, selected cell)
+    f += nh * hd * 2;                // out16
+    return f;
 }
 
 /// The scratch a BATCHED QSA step needs.  ONE SET FOR ALL THE QSA LAYERS: they run one after another, so

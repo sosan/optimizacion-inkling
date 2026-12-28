@@ -171,6 +171,14 @@ plausible:
   `n_rot` canales);
 - el Relu del indexer es **por cabeza**: los dots no se pueden sumar antes.
 
+**Los dos scratches del QSA.** El paso en lote y el paso de un token usan scratches DISTINTOS:
+`BatchScratch::qsa` (`QsaBatchScratch`, B filas) y `LayerScratch::qsa` (`QsaScratch`, una fila). El del
+lote estaba carveado desde el principio; el de un token, no — y como sus punteros eran nulos, la primera
+capa QSA del decode escribía en `s.qsa.idx_raw` (nulo). El error salía en el GEMM **siguiente**, como
+`cuBLAS status 7` (`INTERNAL_ERROR`): el contexto ya estaba corrupto, no el puntero que lo corrompió, y
+por eso el crash parecía de la atención QSA y no del MoE. Los dos scratches tienen ahora la misma
+fórmula-por-campo (`qsa_scratch_bytes`) y el carve se cruza con ella al cargar.
+
 ### El MoE: el softmax es sobre TODOS los expertos
 
 La referencia (`src/ik2/ik2_qwen4_moe_ref.cuh`) fija el routing: softmax sobre **todos** los expertos (no

@@ -252,6 +252,7 @@ Estos no son hipotesis: son bugs reales de este port, ya corregidos.  El patron 
 | La tabla de RoPE no existia | `kv_append_steps: an illegal memory access` | El estado la tinha a `nullptr` y el kernel la leia sin condicion |
 | La tabla de paginas de la QSA era 64 veces corta | (el mismo `illegal memory access`, en otro kernel) | Se tallaba con el page size del OTRO motor (256) y el kernel divide por el del indexer (4): leia la entrada 1023 de una tabla de 16 |
 | Los ids del router se leian en el host desde memoria del dispositivo | `Segmentation fault` tras `etapa: gr_read (ffn)` en el primer token de decode | `experts_run` (camino simple) decidia que experto traer en el host y leia `ids[j]` ahi; el lote siempre copio los ids al host, el simple nunca |
+| El scratch QSA del token UNO no estaba reservado | `ik2::k::gemm16: cuBLAS status 7` en la primera capa QSA del decode | `alloc_scratch` carveaba solo el del lote: los punteros de `s.qsa` eran nulos, la capa escribia en `s.qsa.idx_raw` (nulo) y el GEMM siguiente veia el contexto corrupto |
 | La copia del conv del PLE era `DeviceToDevice` desde memoria del host | `the PLE block: its weights could not be read` | La copia de un puntero del host con el tipo de copia equivocado: falla, y el `err` salia vacio |
 | El guard elegia el perfil por defecto | `qwen4exp.block_count = 41, expected 48` | Buscaba `Qwen4-35B-A3B` (con guiones) en `general.name`, que es `Qwen4 35B A3B GSQ-RCO` (con espacios) |
 

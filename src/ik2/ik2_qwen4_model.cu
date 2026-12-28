@@ -663,6 +663,37 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
         !put(s.experts.xg, np * ne * 2) || !put(s.experts.pair_token, np * 4) ||
         !put(s.experts.pair_slot, np * 4))
         return false;
+    // LA MITAD QSA DEL CAMINO DE UN TOKEN.  Sin esto, `s.qsa` era un scratch de PUNTEROS NULOS: la primera
+    // capa QSA del decode escribía en `s.qsa.idx_raw` (nulo) y el siguiente GEMM de cuBLAS veía el contexto
+    // ya corrupto y devolvia status 7 (INTERNAL_ERROR) - que no dice nada del puntero nulo que lo provoco.
+    // Las celdas reunidas son las MAS GRANDES del scratch (cap celdas), asi que este bloque es el que
+    // multiplica la VRAM del decode: el de un token, no el del lote (que tiene B filas).
+    if (g.n_qsa_layers() > 0) {
+        QsaScratch& q = s.qsa;
+        const uint64_t nh = (uint64_t) g.n_head, nkv = (uint64_t) g.n_head_kv, hd = (uint64_t) g.head_dim;
+        const uint64_t idx_dim = (uint64_t) g.idx_key_dim, idx_nh = (uint64_t) g.idx_q_heads;
+        const uint64_t cap = (uint64_t) m.qsa_cap, cells = (uint64_t) m.qsa_max_cells;
+        // el total que este carve reserva, para cruzarlo con la formula de la cabecera (que es la que un
+        // test de host lee): si las dos se separan, el carve ha cambiado y la formula miente.
+        uint64_t carved = 0;
+        auto putq = [&]<class T>(T*& p, uint64_t bytes) {
+            carved += bytes;
+            return put(p, bytes);
+        };
+        if (!putq(q.q_full, nh * 2 * hd * 4) || !putq(q.q, nh * hd * 4) || !putq(q.k, nkv * hd * 4) ||
+            !putq(q.v, nkv * hd * 4) || !putq(q.idx_raw, idx_dim * 4) || !putq(q.q_idx, idx_nh * idx_dim * 4) ||
+            !putq(q.cell_scores, cells * 4) || !putq(q.ids, cap * 4) ||
+            !putq(q.k_scratch, cap * nkv * hd * 2) || !putq(q.v_scratch, cap * nkv * hd * 2) ||
+            !putq(q.attn, nh * hd * 4) || !putq(q.attn_w, nh * cap * 4) || !putq(q.out, nh * hd * 4) ||
+            !putq(q.out16, nh * hd * 2))
+            return false;
+        const uint64_t formula = ik2::qwen4::qsa_scratch_bytes(g, m.qsa_max_cells, m.qsa_cap);
+        if (formula != carved) {
+            err = "the single-token QSA scratch's carve (" + std::to_string(carved) +
+                  " B) and its formula (" + std::to_string(formula) + " B) disagree";
+            return false;
+        }
+    }
     // la residual conectora: la inyección y el workspace de gr_read (tallado una sola vez, en el load)
     if (g.hc > 0) {
         if (!put(s.inject, (uint64_t) g.hc * 4) || !put(s.gr_raw, layer_scratch_bytes(g)))
