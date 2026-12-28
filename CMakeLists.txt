@@ -454,6 +454,7 @@ add_test(NAME ik2_qwen4_stage_test COMMAND ik2_qwen4_stage_test)
 # buffer, never a cudaMalloc'd device field (that was a segfault at the first decoded token).
 add_executable(ik2_qwen4_router_ids_host_test tests/ik2_qwen4_router_ids_host_test.cpp)
 add_test(NAME ik2_qwen4_router_ids_host_test COMMAND ik2_qwen4_router_ids_host_test)
+set_tests_properties(ik2_qwen4_router_ids_host_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(ik2_qwen4_qsa_pages_test tests/ik2_qwen4_qsa_pages_test.cpp)
 target_include_directories(ik2_qwen4_qsa_pages_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
