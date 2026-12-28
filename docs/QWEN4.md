@@ -386,7 +386,12 @@ lo eligieron:
    host: el host tiene que saber qué experto viene. Se ordena por `(experto, token)`, que es un orden total
    y por tanto **determinista**;
 2. la copia de los ids del router al host se pide **antes** del experto compartido, para que el compartido
-   la rellene mientras viaja; el sincronismo sólo espera la copia;
+   la rellene mientras viaja; el sincronismo sólo espera la copia; **y lo mismo vale el camino de un token**:
+   `experts_run` decide en el host qué experto trae, así que lee `ids[j]` en el host. Pasarle
+   `s.moe.ids` — un `cudaMalloc` — era leer memoria del dispositivo desde el host: `Segmentation fault` en
+   el primer token de decode, justo detrás del prefill. Ahora `MoeScratch::host_ids` existe en los dos
+   caminos y `ik2_qwen4_router_ids_host_test` fija que ninguna llamada a `experts_run` reciba un campo del
+   dispositivo;
 3. una **recogida** por capa (`gather_rows_kernel`) pone las filas del chunk en orden de par, así que las
    filas de un grupo son contiguas y sus proyecciones son **un GEMM con tantas filas como tokens tenga el
    grupo**;

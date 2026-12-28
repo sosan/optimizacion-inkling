@@ -450,6 +450,11 @@ add_test(NAME ik2_qwen4_stage_test COMMAND ik2_qwen4_stage_test)
 
 # The QSA's page table has to cover every page the cells can reach, with the INDEXER's page size and not
 # the other engine's: with the wrong constant the kernel reads out of the table.
+# The single-token routed-expert path reads the router's ids ON THE HOST: they must come from a host
+# buffer, never a cudaMalloc'd device field (that was a segfault at the first decoded token).
+add_executable(ik2_qwen4_router_ids_host_test tests/ik2_qwen4_router_ids_host_test.cpp)
+add_test(NAME ik2_qwen4_router_ids_host_test COMMAND ik2_qwen4_router_ids_host_test)
+
 add_executable(ik2_qwen4_qsa_pages_test tests/ik2_qwen4_qsa_pages_test.cpp)
 target_include_directories(ik2_qwen4_qsa_pages_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
                                                         "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
@@ -482,4 +487,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_qsa_test ik2_qwen4_moe_test ik2_qwen4_hc_test ik2_qwen4_moe_combine_test
   ik2_qwen4_scratch_test ik2_qwen4_load_host_test ik2_qwen4_host_copy_test
   ik2_qwen4_stage_test ik2_qwen4_launch_geom_test ik2_qwen4_ngram_golden_test
-  ik2_qwen4_qsa_pages_test)
+  ik2_qwen4_qsa_pages_test ik2_qwen4_router_ids_host_test)

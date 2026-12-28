@@ -110,14 +110,20 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
     // ---- the MoE: the routing, the shared expert and the routed ones
     strata::kernels::set_last_stage((int) s.layer_index, "moe (enrutador)");
     moe_route(blas, g, w.moe, s.f_norm, s.moe, stream);
+    // LOS IDS AL HOST: `experts_run` los lee en el host (decide que experto trae), y `s.moe.ids` es del
+    // dispositivo - leerlo desde el host es un segfault.  La copia se pide aqui y el experto compartido
+    // la rellene mientras viaja (mismo reparto que el camino en lote y que `layer_step_hc`).
+    cudaMemcpyAsync(s.moe.host_ids.data(), s.moe.ids, (size_t) g.n_expert_used * 4, cudaMemcpyDeviceToHost,
+                    (cudaStream_t) stream);
     strata::kernels::set_last_stage((int) s.layer_index, "moe (experto compartido)");
     moe_shared_expert(blas, g, w.moe, s.f_norm, s.f_norm16, s.moe, s.moe_out, stream);
     // the routed experts' contribution is ADDED to the shared one's: the shared expert is not one of the
     // router's picks, it runs for every token.
+    cudaStreamSynchronize((cudaStream_t) stream);
     cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
     strata::kernels::set_last_stage((int) s.layer_index, "moe (ruteados)");
-    experts_run(blas, g, w.experts, s.moe.ids, s.moe.weights, g.n_expert_used, s.f_norm, s.f_norm16, s.experts,
-                s.pool, s.layer_index, stream);
+    experts_run(blas, g, w.experts, s.moe.host_ids.data(), s.moe.weights, g.n_expert_used, s.f_norm, s.f_norm16,
+                s.experts, s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
 
     // ---- the second residual
@@ -191,10 +197,19 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
 
     // ---- el MoE: enrutador, experto compartido y los ruteados (lo que NO cambia: lee h_norm como siempre)
     moe_route(blas, g, w.moe, s.h_norm, s.moe, stream);
+    // LOS IDS DEL ROUTER AL HOST.  `experts_run` decide en el HOST que experto trae (la copia de sus bytes
+    // la lanza el host), asi que lee `ids[j]` ALLI: con el puntero del DEVICE eso era una lectura de
+    // memoria de dispositivo desde el host - un segfault, no un numero malo.  La copia se pide aqui, antes
+    // del experto compartido, para que el compartido la rellene mientras viaja: el mismo reparto que el
+    // camino en lote.
+    cudaMemcpyAsync(s.moe.host_ids.data(), s.moe.ids, (size_t) g.n_expert_used * 4, cudaMemcpyDeviceToHost,
+                    (cudaStream_t) stream);
     moe_shared_expert(blas, g, w.moe, s.h_norm, s.h_norm16, s.moe, s.moe_out, stream);
+    // el sincronismo espera la copia de los ids (y lo que se hubiera encolado antes)
+    cudaStreamSynchronize((cudaStream_t) stream);
     cudaMemsetAsync(s.experts.acc, 0, (size_t) ne * 4, (cudaStream_t) stream);
-    experts_run(blas, g, w.experts, s.moe.ids, s.moe.weights, g.n_expert_used, s.h_norm, s.h_norm16, s.experts,
-                s.pool, s.layer_index, stream);
+    experts_run(blas, g, w.experts, s.moe.host_ids.data(), s.moe.weights, g.n_expert_used, s.h_norm, s.h_norm16,
+                s.experts, s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
     stage_ok(s.layer_index, "moe (ruta + compartido + ruteados)", stream);
 

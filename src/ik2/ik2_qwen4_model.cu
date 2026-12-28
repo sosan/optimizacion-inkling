@@ -637,6 +637,8 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
         !put(s.moe.up, (uint64_t) g.n_ff * 4) || !put(s.moe.h16, (uint64_t) g.n_ff * 2) ||
         !put(s.moe.gate_logit, 4))
         return false;
+    // la copia al host de los ids del router: `experts_run` los lee en el host
+    s.moe.host_ids.resize((size_t) g.n_expert_used);
     // los expertos ruteados: los bytes crudos de UN experto de cada una de sus tres matrices, su imagen
     // FP16 y las salidas de las proyecciones.  Las TRES matrices pueden ser de TIPOS DISTINTOS (el artifact
     // real trae gate y up de un tipo y down de otro), así que el crudo se talla con la rebanada MAS ANCHA de

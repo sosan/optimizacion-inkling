@@ -19,6 +19,7 @@
 #pragma once
 
 #include <cstdint>
+#include <vector>
 // The matrix-product handle, DECLARED and not included: a host-only test includes this header, and it has
 // no CUDA toolkit.  A repeated typedef of the same type is legal in C++, so the real cublas_v2.h can still be
 // included afterwards.
@@ -56,6 +57,13 @@ struct MoeScratch {
     float* up = nullptr;        ///< [n_ff] - the shared expert's up projection
     uint16_t* h16 = nullptr;    ///< [n_ff] - h's FP16 image, for the down projection
     float* gate_logit = nullptr;  ///< [1] - the scalar gate's logit, then its sigmoid
+    /// The router's ids, ON THE HOST.
+    ///
+    /// `experts_run` decides which expert to bring in on the HOST (the copy of the expert's bytes is a
+    /// host-launched memcpy), so it reads `ids[j]` THERE.  With the device pointer it was reading device
+    /// memory from the host: a segfault, not a wrong number - and one that only the single-token path
+    /// hit, because the batch path had been copying the ids to the host all along.
+    std::vector<int32_t> host_ids;
 };
 
 /// One token's routing: the router's logits, the top-k ids and their weights.
