@@ -456,6 +456,12 @@ add_executable(ik2_qwen4_qsa_scratch_test tests/ik2_qwen4_qsa_scratch_test.cpp)
 add_test(NAME ik2_qwen4_qsa_scratch_test COMMAND ik2_qwen4_qsa_scratch_test)
 set_tests_properties(ik2_qwen4_qsa_scratch_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+# Every pointer field of every half of the single-token scratch has to be carved: a forgotten one is a
+# null pointer that only the device can show.
+add_executable(ik2_qwen4_scratch_alloc_test tests/ik2_qwen4_scratch_alloc_test.cpp)
+add_test(NAME ik2_qwen4_scratch_alloc_test COMMAND ik2_qwen4_scratch_alloc_test)
+set_tests_properties(ik2_qwen4_scratch_alloc_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # The formula of the single-token QSA scratch, against the reference's sizes.
 add_executable(ik2_qwen4_qsa_scratch_bytes_test tests/ik2_qwen4_qsa_scratch_bytes_test.cpp)
 target_include_directories(ik2_qwen4_qsa_scratch_bytes_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
@@ -501,4 +507,5 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_scratch_test ik2_qwen4_load_host_test ik2_qwen4_host_copy_test
   ik2_qwen4_stage_test ik2_qwen4_launch_geom_test ik2_qwen4_ngram_golden_test
   ik2_qwen4_qsa_pages_test ik2_qwen4_router_ids_host_test
-  ik2_qwen4_qsa_scratch_test ik2_qwen4_qsa_scratch_bytes_test)
+  ik2_qwen4_qsa_scratch_test ik2_qwen4_qsa_scratch_bytes_test
+  ik2_qwen4_scratch_alloc_test)
