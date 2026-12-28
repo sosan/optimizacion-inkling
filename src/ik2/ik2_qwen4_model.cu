@@ -1678,6 +1678,12 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
                        rows.data() + (size_t) t * (size_t) ne);
     cudaMemcpyAsync(m.batch.h, rows.data(), (size_t) B * (size_t) ne * 4, cudaMemcpyHostToDevice,
                     (cudaStream_t) stream);
+    // DIAGNOSTICO: los embeddings del primer token, para ver si la fila sale a cero desde aqui o en las capas.
+    if (B > 0 && ne > 0) {
+        std::printf("maya-ik2: prefill embd[0] (primeros 8):");
+        for (int j = 0; j < 8 && j < (int) ne; ++j) std::printf(" %g", rows[(size_t) j]);
+        std::printf("\n");
+    }
 
     // `m.batch.R`, no `m.R`: este camino usa la pila del LOTE.  Con `m.R` la condicion podia salir falsa
     // y entonces el `else` de mas abajo usaba `m.out_norm`, que con hiper-conexiones es nulo (el loader no
