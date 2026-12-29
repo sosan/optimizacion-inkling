@@ -632,9 +632,67 @@ serían 970 MiB)`).
 - **La verificación en hardware**: todo el camino de device está sin ejecutar. La máquina con GPU es la
   prueba real; el host reference es el ground truth contra el que comparar. Esta es la única que importa:
   el resto de esta lista es optimización o comodidad, y ninguna cambia el resultado.
-- **SealKV y el tier de KV**: `src/ik2/ik2_sealkv.cuh` (457 líneas, todo host) y `src/ik2/ik2_tier.cuh`
-  están escritos y cada uno tiene su test, pero la ruta qwen4 **no los usa**: su KV vive en un arena
-  continuo por sesión. Cablearlos es trabajo de memoria, no de aritmética.
+- **SealKV y el tier de KV** — *el mapa del port, para que sea ejecución y no redescubrimiento*.
+
+  **La aritmética YA está aquí.** `src/ik2/ik2_sealkv.cuh` (457 líneas, todo host) tiene el códec
+  completo y su test (`ik2_sealkv_test`): el layout de tramas (`frame_layout`: sink `P=128`, medio sellado,
+  ventana reciente `W=256`), la rotación RHT y sus signos (`rht_signs`, `rht_rotate`), el registro de media
+  por bloque (BMS: `mean_record` / `mean_reconstruct`), el codebook (`codebook_lloyd`, `sigma_C = 2.0008`),
+  el Viterbi con cola (`viterbi_encode`, y su versión exacta), el empaquetado de bits y la decodificación
+  (`seal_token` / `decode_token`), la atención fundida (`fused_attention`) y la métrica de bits
+  (`sealed_bits_per_value`).
+
+  **Cruce con el fork, hecho.** Nuestro cómputo de bits/valor da **2.38** para el payload (2,2) y el fork
+  publica **2.41** para `seal2` (y 4.38 frente a 4.41 para el (4,4)): las dos fórmulas coinciden dentro del
+  1 %. La diferencia es la aritmética de relleno del registro (`pi_bits`), que en el fork se modela.
+
+  **Lo que falta, y por qué no se puede hacer a ciegas.** El fork trae la parte de device en
+  `seal_codec.cuh` (947 líneas), `pf_seal_codec.cuh` (987), `seal_pack.cu` (360) y `decode_seal.cu`: el
+  Viterbi fundido en un warp (DP + traceback con la memoria compartida del warp), el códec fundido dentro
+  del kernel de atención y el empaquetado de los bloques. Son ~2.300 líneas cuyo valor depende de que
+  codificador, decodificador y atención coincidan **bit a bit**, y nada de eso se puede ejecutar sin GPU.
+  En nuestro motor, además, el camino QSA es otro (otro indexer, otra selección, otro gather), así que no
+  es un copiar-pegar: es reimplementar.
+
+  **Dónde entra.** El KV de la ruta qwen4 vive en `QsaLayerState`: `k_pool` / `v_pool` (FP16) y
+  `page_table` (página lógica → física), con las celdas reunidas en `k_scratch` / `v_scratch` del scratch
+  del lote. Cambiar a tramas SellKV toca, en orden:
+  1. **La forma del cache**: el medio sellado se guarda en su forma codificada (un bloque de `B=16`
+     tokens por registro de media), y el sink y la ventana reciente siguen en BF16.
+  2. **El codificador**: los kernels del fork que empaquetan un bloque (BMS + Viterbi + bits) — aquí es
+     donde hay que reimplementar, no copiar.
+  3. **La atención**: `qsa_attend_batch` y `qsa_attend` leen las celdas reunidas y tendrían que
+     reconstruirlas al vuelo (`x_hat = a_t * C_L[w(c_t)] + mu_hat_j`, que se pliega en los productos
+     escalares: un rank-1 por bloque para las medias del valor).
+  4. **El snapshot** (`qwen4_snapshot` / `qwen4_restore`): la caché ya no es un array de FP16, así que lo
+     que se guarda y se restaura cambia de forma.
+
+  **Lo que SÍ es testeable en host, y ya lo está**: la aritmética entera del códec (la que está en
+  `ik2_sealkv.cuh`), el layout de tramas y el ida-y-vuelta de los bits. Un test de host que codifique y
+  decodifique un bloque y compruebe el error contra el `mean_record` cazaría cualquier cambio en la
+  aritmética — pero no cazaría un error de la reconstrucción dentro del kernel de atención, y ese es
+  justamente el paso que no se puede ejecutar aquí.
+- **El prefill GQA disperso agrupado** — el fork lo trae en `gqa_prefill.cu` (1091 líneas) más
+  `pf_gqa_common.cuh` (361), y ese commit arrastra además los códecs de KV (1381 + 987 líneas).
+
+  **Qué hace y por qué.** Nuestro camino QSA ya es disperso: `qsa_index_batch` puntúa las celdas,
+  `topk_batch` elige las `cap` mejores por token, `kv_gather_batch` las reúne y `qsa_attend_batch` atiende.
+  Pero la reunión es **por token**: el scratch del lote guarda `B` veces `cap` celdas (`k_scratch` /
+  `v_scratch`), y eso es lo que hace crecer el scratch del lote con el trozo del prefill. El fork **agrupa**
+  los tokens que eligen el mismo conjunto de bloques: una reunión por grupo en vez de una por token.
+
+  **El beneficio es doble**: menos memoria en el gather (los grupos comparten celdas) y menos lecturas en
+  la atención. Es la pieza que haría el prefill de contextos largos realmente rápido.
+
+  **Lo que no es un copiar-pegar.** Nuestro QSA tiene su propio indexer (las celdas agrupadas, la
+  normalización, el `idx_bias`) y su propia selección (`steps`: los recuentos por token que el kernel
+  comparte); el fork tiene otro. Cambiar el gather por el agrupado significa cambiar el contrato entre
+  esos cuatro kernels, y el contrato son los `steps` y los strides.
+
+  **Qué se puede comprobar sin GPU**: el agrupado en sí es aritmética de host — dado un conjunto de
+  selecciones por token, el reparto en grupos y la asignación de celdas son deterministas y se pueden
+  verificar contra una agrupación por fuerza bruta. Lo que no: los kernels.
+
 - **wide64 y QFUSE**: no portados. Viven dentro de `engine/src/kernels/cuda/fused_gr.cu` (7699 líneas) y
   exigen el contrato q8_1 de ese fichero; `wide64` además es de Blackwell, así que en una 3090 no aplica.
 - **STRATA_MOE_SH9**: no portado. Sólo existe en `engine/src/core/verify.cpp`.
