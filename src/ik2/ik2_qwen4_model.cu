@@ -357,7 +357,13 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
     st.host_pos = (int32_t*) hp;
     if (st.host_step) st.host_step[strata::kernels::kStepCount] = 0;
     // el snapshot del indexer de esta capa (para una ronda especulativa que no se acepte entera)
-    Ly.snap_bytes = qsa_snap_bytes(g, m.batch_size);
+    //
+    // POR EL TECHO, NO POR EL LOTE.  El estado del indexer tiene un bloque por cada grupo de `idx_block`
+    // tokens, asi que el snapshot crece con el tamano del lote.  Pero el lote automatico se decide DESPUES
+    // (cuando ya se sabe la VRAM libre), y aqui los pesos de esta capa todavia no estan dentro.  Dimensionar
+    // por el techo es un superconjunto correcto y cuesta unos megabytes (el estado del indexer son cuatro
+    // bytes por celda).
+    Ly.snap_bytes = qsa_snap_bytes(g, kBatchMax);
     ok &= cudaMalloc(&Ly.snap, Ly.snap_bytes) == cudaSuccess;
     if (Ly.snap) m.owned.push_back(Ly.snap);
     if (!ok) {
@@ -634,7 +640,44 @@ bool bind_layer(const TensorSource& src, const Geometry& g, int64_t l, Qwen4Laye
 }
 
 
-/// Carves one layer's scratch out of one arena.
+/// EL TAMANO DEL LOTE, AUTOMATICO: el mayor que quepa en la VRAM libre.
+///
+/// POR QUE NO UN 8192 FIJO.  El trozo del prefill lleva el scratch del lote, y el trozo del scratch que
+/// MAS CRECE es el de la QSA: cada token del trozo elige sus propias celdas, y las celdas reunidas se
+/// guardan (una por token).  Asi que el scratch crece linealmente con el trozo, y un trozo de 8192 en un
+/// contexto de 4096 pediria 37 GB: no cabe en una tarjeta de 24 GiB.  El limite aqui es la MEMORIA, no un
+/// numero.
+///
+/// LA FORMULA ES LINEAL EN EL TAMANO.  Todos los términos del scratch del lote son `filas x algo`, asi que
+/// los bytes son `a * B + c`: con dos medidas se sabe la pendiente, y el mayor B que cabe sale sin buscarlo
+/// a ojo.
+static int64_t pick_batch_size(Qwen4Model& m, const Geometry& g, std::string& err) {
+    size_t freeb = 0, totalb = 0;
+    if (cudaMemGetInfo(&freeb, &totalb) != cudaSuccess) {
+        err = "the free VRAM could not be read";
+        return 0;
+    }
+    // EL PRESUPUESTO.  La mitad de la VRAM libre: el pool de expertos (que se lleva un cuarto de lo que
+    // quede) y el resto del scratch tambien necesitan sitio.
+    const uint64_t budget = (uint64_t) (freeb / 2);
+    const uint64_t b0 = batch_scratch_bytes(g, kBatchMin, m.qsa_max_cells, m.qsa_cap);
+    const uint64_t b1 = batch_scratch_bytes(g, kBatchMin + 1, m.qsa_max_cells, m.qsa_cap);
+    if (b0 > budget) {
+        err = "the batch scratch does not fit in the free VRAM (" + std::to_string(b0) + " B needed, " +
+              std::to_string(budget) + " B free)";
+        return 0;
+    }
+    const uint64_t slope = b1 - b0;   // los bytes por token del lote
+    int64_t best = kBatchMin;
+    if (slope > 0) {
+        const uint64_t room = (budget - b0) / slope;
+        const int64_t cand = (int64_t) kBatchMin + (int64_t) room;
+        best = cand > kBatchMax ? kBatchMax : cand;
+    }
+    if (best < kBatchMin) best = kBatchMin;
+    return best;
+}
+
 bool alloc_scratch(Qwen4Model& m, std::string& err) {
     LayerScratch& s = m.scratch;
     const Geometry& g = m.g;
@@ -884,8 +927,12 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     // ---- el tamano del lote.  El drafter necesita ocho (sus propuestas y el ancla); el prefill quiere
     // mas, porque un prompt de quinientos tokens entra en quince trozos en vez de quinientos pasos.
     // El minimo son ocho (el drafter), y el maximo esta acotado por la memoria del scratch.
-    m.batch_size = opt.batch_size < kBatchMin ? kBatchMin : (opt.batch_size > kBatchMax ? kBatchMax : opt.batch_size);
-    m.batch.resize_pairs(m.batch_size);
+    //
+    // UN LOTE DE CERO (o menor que el minimo) es "AUTOMATICO": el mayor que quepa en la VRAM libre.  Se
+    // decide mas tarde, cuando ya se sabe cuanta VRAM queda libre (los pesos ya estan cargados); aqui solo
+    // se anota que hay que decidirlo.
+    m.batch_size = 0;
+    if (opt.batch_size >= kBatchMin) m.batch_size = (opt.batch_size > kBatchMax ? kBatchMax : opt.batch_size);
 
     // ---- the embedding and the head
     //
@@ -1227,6 +1274,16 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         }
         (void) row;
     }
+    // EL LOTE AUTOMATICO.  Los pesos ya estan en la VRAM, asi que ya se sabe cuanto queda libre: el
+    // mayor trozo que quepa es el que se usa.  Con `--batch-tokens N` el usuario lo fija (y si no cabe, la
+    // carga falla con el mensaje del carve).
+    if (m.batch_size == 0) {
+        m.batch_size = pick_batch_size(m, g, err);
+        if (m.batch_size <= 0) return false;
+        std::printf("maya-ik2: el lote del prefill: %lld tokens (el mayor que cabe en la VRAM libre)\n",
+                    (long long) m.batch_size);
+    }
+    m.batch.resize_pairs(m.batch_size);
     if (!alloc_scratch(m, err)) return false;
     alloc_expert_pool(m);
     return true;

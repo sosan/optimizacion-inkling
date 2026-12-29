@@ -357,6 +357,24 @@ pesos de dos bits.  Aun así los dos caminos **no dan el mismo número**, así q
 Si los dos dan texto coherente pero distinto token en algún punto, eso es el error de la cuantización de la
 activación, no un fallo del kernel.  Si el int8 da basura, el kernel tiene un bug: **pégame el log entero**.
 
+## El lote del prefill
+
+El prefill camina el prompt en **trozos**, y el tamaño del trozo es lo que decide cuántos lanzamientos por
+capa hace un prompt largo.  Por defecto es **automático**: el motor carga los pesos, mira cuánta VRAM
+queda, y elige el mayor trozo que cabe (la mitad de lo que queda libre; el pool de expertos y el resto del
+scratch se llevan la otra mitad).  El motor lo dice al arrancar:
+
+```
+maya-ik2: el lote del prefill: 256 tokens (el mayor que cabe en la VRAM libre)
+```
+
+`--batch-tokens N` lo fija (y si no cabe, la carga falla diciendo cuánto pidió y cuánto había).
+
+**Por qué no un número fijo como los 8192 del fork.**  En el scratch del lote, las celdas reunidas de la
+QSA son **una por token del trozo**: cada token elige sus propias celdas y las necesita guardadas.  El
+scratch crece linealmente con el trozo, y un trozo de 8192 con un contexto de 4096 pediría **37 GB**: no
+cabe en una tarjeta de 24 GiB.  El límite aquí es la memoria, no un número.
+
 ## Los fallos que ya están corregidos (y cómo se ضربieron)
 
 Cada uno de estos salió de un run real en una GPU.  La lección que los une: **el `--check` no los

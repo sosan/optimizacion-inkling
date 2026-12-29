@@ -44,7 +44,12 @@ inline constexpr int64_t kBatchMin = 8;
 /// The MOST tokens one batched forward carries.  The size is a load-time decision (the scratch is carved
 /// for it), and this is the ceiling: the QSA's gathered cells are the biggest part of the scratch and they
 /// scale with the chunk.
-inline constexpr int64_t kBatchMax = 64;
+///
+/// EL TECHO, NO EL TAMANO.  Con el lote automatico (el mayor que cabe en la VRAM libre) este numero solo
+/// limita el caso de una tarjeta con muchisima VRAM: el scratch del lote crece linealmente con el trozo
+/// (las celdas reunidas de la QSA son una por token), asi que en una tarjeta de 24 GiB el lote automatico
+/// sale de dos o trescientos tokens, no de ocho mil.
+inline constexpr int64_t kBatchMax = 1024;
 
 /// The most experts one token routes to.  The router takes at most 64 (router_top10), and every artifact
 /// this engine reads routes to ten.

@@ -6684,7 +6684,9 @@ int main(int argc, char** argv) {
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
     // los tokens de un trozo del prefill (y del lote del verificador).  El scratch se tallar para este
     // tamano, asi que subirlo sube la memoria del scratch.
-    int qwen4_batch = 32;
+    // 0 = automatico: el mayor trozo que cabe en la VRAM libre (se decide en la carga, con los pesos
+    // ya dentro).  `--batch-tokens N` lo fija.
+    int qwen4_batch = 0;
     // el muestreo del camino qwen4.  Con temperatura <= 0 el camino es el greedy de siempre.
     double q4_temp = 0.0, q4_top_p = 1.0;
     int q4_top_k = 0;
@@ -6739,7 +6741,7 @@ int main(int argc, char** argv) {
                 die("--parallel must be between 1 and " + std::to_string(kMaxParallel));
         }
         else if (a == "--draft") draft_path = next();
-        else if (a == "--batch-tokens") qwen4_batch = std::atoi(next().c_str());  // los tokens de un trozo
+        else if (a == "--batch-tokens") qwen4_batch = std::atoi(next().c_str());  // los tokens de un trozo (0 = automatico)
         // el muestreo del camino qwen4 (el resto del motor tiene el suyo, en sus propias variables)
         else if (a == "--temp") q4_temp = std::atof(next().c_str());   // 0 = greedy (el camino de siempre)
         else if (a == "--top-p") q4_top_p = std::atof(next().c_str());
