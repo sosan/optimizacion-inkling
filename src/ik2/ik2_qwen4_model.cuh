@@ -37,6 +37,7 @@ typedef struct cublasContext* cublasHandle_t;
 #include "ik2_head_proj.hpp"
 #include "ik2_qwen4_batch.cuh"
 #include "ik2_qwen4_bind.cuh"
+#include "ik2_qwen4_experts.cuh"
 #include "ik2_qwen4_guard.hpp"
 #include "ik2_qwen4_layer.cuh"
 #include "ik2_qwen4_ple_table.hpp"

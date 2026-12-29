@@ -101,6 +101,13 @@ struct ExpertScratch {
     float* acc = nullptr;
     // the grouped path's gathered activations: (n_pairs, n_embd) FP16, the pairs' rows in pair order
     uint16_t* xg = nullptr;
+    // ---- EL CAMINO INT8: la activacion cuantizada a ocho bits y su escala (una potencia de dos por fila).
+    // `xq` es la de gate y up (n_embd de ancho) y `xq2` la de down (n_ff de ancho).  Las escalas van en
+    // `xscale` y `xscale2`.
+    int8_t* xq = nullptr;
+    int8_t* xq2 = nullptr;
+    float* xscale = nullptr;
+    float* xscale2 = nullptr;
     // the pair list on the device: the token of each pair and the router's weight slot of each pair
     int32_t* pair_token = nullptr;
     int32_t* pair_slot = nullptr;
@@ -138,9 +145,27 @@ inline uint64_t expert_scratch_bytes_grouped(const Geometry& g, uint32_t type, i
         raw = elems / (uint64_t) elems_per_block * (uint64_t) bytes_per_block;
     const uint64_t ng = (uint64_t) B;   // a group may hold every token of the chunk
     const uint64_t np = (uint64_t) B * (uint64_t) K;
+    // EL CAMINO INT8: la activacion cuantizada (un byte por peso, dos buffers: el de gate y up, que es de
+    // n_embd de ancho, y el de down, que es de n_ff) y las escalas (una por fila, en dos buffers).
+    const uint64_t i8 = ng * (uint64_t) g.n_embd + ng * (uint64_t) g.n_ff + ng * 4 * 2;
     return raw * 3 + elems * 2 * 3 + ng * g.n_ff * 4 * 3 + ng * g.n_ff * 2 + ng * g.n_embd * 4 +
-           (uint64_t) B * g.n_embd * 4 + np * g.n_embd * 2 + np * 4 * 2;
+           (uint64_t) B * g.n_embd * 4 + np * g.n_embd * 2 + np * 4 * 2 + i8;
 }
+
+/// EL CAMINO INT8 DE LOS EXPERTOS.
+///
+/// Se enciende con `expert_int8_enable(true)` (la CLI: `--int8-experts`).  Con el camino encendido, los
+/// expertos IQ2_XXS e IQ3_S se multiplican sobre sus bytes cuantizados, sin dequantizar el experto entero a
+/// FP16: el trafico de memoria baja de varios megabytes por experto a sus pocos cientos de kilobytes.
+///
+/// APAGADO POR DEFECTO.  El camino int8 no se ha podido comparar contra el de FP16 en una GPU todavia (este
+/// motor se prueba sin GPU), y los dos dan numeros que NO son iguales (la activacion se cuantiza a ocho
+/// bits).  Con el flag apagado el motor hace exactamente lo que hacia antes; con el flag encendido hace el
+/// camino nuevo, y se pueden comparar los dos en la misma maquina.
+void expert_int8_enable(bool on);
+
+/// Whether the int8 path is on.
+bool expert_int8_enabled();
 
 /// Whether the dequantizer can read this type.  The expert path needs it: an unknown type would be expanded
 /// into noise, and noise is a number.

@@ -1,5 +1,6 @@
 // src/ik2/ik2_qwen4_experts.cu - the routed experts' device half.
 #include "ik2_qwen4_experts.cuh"
+#include "ik2_qwen4_int8.cuh"
 
 #include <cuda_runtime.h>
 
@@ -7,6 +8,12 @@
 #include "strata/kernels/elementwise.hpp"
 
 namespace ik2::qwen4 {
+
+/// EL CAMINO INT8: encendido por la CLI (`--int8-experts`).  Apagado por defecto.
+static bool g_int8_experts = false;
+
+void expert_int8_enable(bool on) { g_int8_experts = on; }
+bool expert_int8_enabled() { return g_int8_experts; }
 
 namespace {
 
@@ -134,23 +141,54 @@ void experts_run_grouped(cublasHandle_t blas, const Geometry& g, const ExpertWei
                             cudaMemcpyHostToDevice, (cudaStream_t) stream);
         }
 
-        // and their FP16 image: gate, up, then down.  SON TRES LLAMADAS, UNA POR TIPO: las tres matrices
-        // pueden ser de tipos distintos, así que cada rebanada se desquantiza con el suyo.  La imagen no
-        // cambia de tamaño - las tres miden `elems` elementos - así que el destino sigue siendo el mismo.
-        k::decode_f16((int) w.type_gate, raw, (size_t) elems, s.w, (cudaStream_t) stream);
-        k::decode_f16((int) w.type_up, raw + w.off_up(), (size_t) elems, s.w + elems, (cudaStream_t) stream);
-        k::decode_f16((int) w.type_down, raw + w.off_down(), (size_t) elems, s.w + 2 * elems,
-                      (cudaStream_t) stream);
+        // EL CAMINO INT8: se multiplica sobre los bytes del experto, sin dequantizarlo entero.  Los pesos
+        // son EXACTOS (el valor int8 por su escala es el valor FP16); lo que se cuantiza es la activacion.
+        //
+        // Se usa cuando los tres tipos lo admiten y el flag lo pide.  Con cualquier otro tipo, o sin el
+        // flag, el camino de FP16 de abajo sigue en pie (y es el que produce el mismo numero con mas
+        // trafico de memoria).
+        const bool i8 = g_int8_experts && iq8_type_supported(w.type_gate) && iq8_type_supported(w.type_up) &&
+                        iq8_type_supported(w.type_down) && (int64_t) nff % 256 == 0 &&
+                        (int64_t) ne % 256 == 0;
+        if (i8) {
+            // la activacion del grupo, a ocho bits (una escala por fila)
+            quant_rows_i8(xg + (int64_t) start * ne, s.xq, s.xscale, n, (int) ne, (cudaStream_t) stream);
+            // gate y up: la matriz del experto, con SUS bytes y SU tipo
+            iq8_gemm(raw, w.stride_gate / (uint64_t) ((int64_t) ne / 256), w.type_gate, (int) nff, s.xq,
+                     s.xscale, n, (int) ne, s.gate, (cudaStream_t) stream);
+            iq8_gemm(raw + w.off_up(), w.stride_up / (uint64_t) ((int64_t) ne / 256), w.type_up, (int) nff, s.xq,
+                     s.xscale, n, (int) ne, s.up, (cudaStream_t) stream);
+            // h = silu(gate) * up, and its FP16 image in the same kernel
+            {
+                const int64_t hn = (int64_t) n * nff;
+                const int64_t hblocks = (hn + threads - 1) / threads;
+                silu_mul_f16_kernel<<<(unsigned) hblocks, threads, 0, (cudaStream_t) stream>>>(
+                    s.gate, s.up, s.h, s.h16, hn);
+            }
+            // la activacion de down (h), a ocho bits, y la multiplicacion
+            quant_rows_i8(s.h16, s.xq2, s.xscale2, n, (int) nff, (cudaStream_t) stream);
+            iq8_gemm(raw + w.off_down(), w.stride_down / (uint64_t) ne, w.type_down, (int) ne, s.xq2, s.xscale2,
+                     n, (int) nff, s.y, (cudaStream_t) stream);
+        } else {
+            // and their FP16 image: gate, up, then down.  SON TRES LLAMADAS, UNA POR TIPO: las tres matrices
+            // pueden ser de tipos distintos, así que cada rebanada se desquantiza con el suyo.  La imagen no
+            // cambia de tamaño - las tres miden `elems` elementos - así que el destino sigue siendo el mismo.
+            k::decode_f16((int) w.type_gate, raw, (size_t) elems, s.w, (cudaStream_t) stream);
+            k::decode_f16((int) w.type_up, raw + w.off_up(), (size_t) elems, s.w + elems, (cudaStream_t) stream);
+            k::decode_f16((int) w.type_down, raw + w.off_down(), (size_t) elems, s.w + 2 * elems,
+                          (cudaStream_t) stream);
 
-        // the gate and up projections, over the group's rows
-        k::gemm16(blas, s.w, (int) nff, (int) ne, xg + (int64_t) start * ne, n, s.gate, (int) nff);
-        k::gemm16(blas, s.w + elems, (int) nff, (int) ne, xg + (int64_t) start * ne, n, s.up, (int) nff);
-        // h = silu(gate) * up, and its FP16 image in the same kernel
-        const int64_t hn = (int64_t) n * nff;
-        const int64_t hblocks = (hn + threads - 1) / threads;
-        silu_mul_f16_kernel<<<(unsigned) hblocks, threads, 0, (cudaStream_t) stream>>>(s.gate, s.up, s.h, s.h16, hn);
-        // the down projection reads h
-        k::gemm16(blas, s.w + 2 * elems, (int) ne, (int) nff, s.h16, n, s.y, (int) ne);
+            // the gate and up projections, over the group's rows
+            k::gemm16(blas, s.w, (int) nff, (int) ne, xg + (int64_t) start * ne, n, s.gate, (int) nff);
+            k::gemm16(blas, s.w + elems, (int) nff, (int) ne, xg + (int64_t) start * ne, n, s.up, (int) nff);
+            // h = silu(gate) * up, and its FP16 image in the same kernel
+            const int64_t hn = (int64_t) n * nff;
+            const int64_t hblocks = (hn + threads - 1) / threads;
+            silu_mul_f16_kernel<<<(unsigned) hblocks, threads, 0, (cudaStream_t) stream>>>(
+                s.gate, s.up, s.h, s.h16, hn);
+            // the down projection reads h
+            k::gemm16(blas, s.w + 2 * elems, (int) ne, (int) nff, s.h16, n, s.y, (int) ne);
+        }
 
         // and the router's weight on the result, for the group's tokens: ONE launch for the whole group
         // LA REJILLA ES 2D: el kernel recorre `blockIdx.x` para el ELEMENTO de la fila y `blockIdx.y` para
@@ -200,22 +238,41 @@ void experts_run(cublasHandle_t blas, const Geometry& g, const ExpertWeights& w,
                             cudaMemcpyHostToDevice, (cudaStream_t) stream);
         }
 
-        // and their FP16 image: gate, up, then down - UNA LLAMADA POR TIPO, porque las tres matrices pueden
-        // ser de tipos distintos
-        k::decode_f16((int) w.type_gate, raw, (size_t) elems, s.w, (cudaStream_t) stream);
-        k::decode_f16((int) w.type_up, raw + w.off_up(), (size_t) elems, s.w + elems, (cudaStream_t) stream);
-        k::decode_f16((int) w.type_down, raw + w.off_down(), (size_t) elems, s.w + 2 * elems,
-                      (cudaStream_t) stream);
+        // EL CAMINO INT8: sobre los bytes del experto, sin dequantizarlo entero.  La activacion (una sola
+        // fila) se cuantiza a ocho bits y la multiplicacion va sobre los bytes cuantizados.
+        const bool i8 = g_int8_experts && iq8_type_supported(w.type_gate) && iq8_type_supported(w.type_up) &&
+                        iq8_type_supported(w.type_down) && (int64_t) nff % 256 == 0 &&
+                        (int64_t) ne % 256 == 0;
+        if (i8) {
+            quant_rows_i8(x16, s.xq, s.xscale, 1, (int) ne, (cudaStream_t) stream);
+            iq8_gemm(raw, w.stride_gate / (uint64_t) nff, w.type_gate, (int) nff, s.xq, s.xscale, 1, (int) ne,
+                     s.gate, (cudaStream_t) stream);
+            iq8_gemm(raw + w.off_up(), w.stride_up / (uint64_t) nff, w.type_up, (int) nff, s.xq, s.xscale, 1,
+                     (int) ne, s.up, (cudaStream_t) stream);
+            strata::kernels::silu_inplace(s.gate, nff, stream);
+            silu_mul_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.gate, s.up, s.h, nff);
+            strata::kernels::f32_to_f16_bulk(s.h, s.h16, nff, stream);
+            quant_rows_i8(s.h16, s.xq2, s.xscale2, 1, (int) nff, (cudaStream_t) stream);
+            iq8_gemm(raw + w.off_down(), w.stride_down / (uint64_t) ne, w.type_down, (int) ne, s.xq2, s.xscale2,
+                     1, (int) nff, s.y, (cudaStream_t) stream);
+        } else {
+            // and their FP16 image: gate, up, then down - UNA LLAMADA POR TIPO, porque las tres matrices pueden
+            // ser de tipos distintos
+            k::decode_f16((int) w.type_gate, raw, (size_t) elems, s.w, (cudaStream_t) stream);
+            k::decode_f16((int) w.type_up, raw + w.off_up(), (size_t) elems, s.w + elems, (cudaStream_t) stream);
+            k::decode_f16((int) w.type_down, raw + w.off_down(), (size_t) elems, s.w + 2 * elems,
+                          (cudaStream_t) stream);
 
-        // the gate and up projections
-        k::gemm16(blas, s.w, (int) nff, (int) ne, x16, 1, s.gate, (int) nff);
-        k::gemm16(blas, s.w + elems, (int) nff, (int) ne, x16, 1, s.up, (int) nff);
-        // h = silu(gate) * up
-        strata::kernels::silu_inplace(s.gate, nff, stream);
-        silu_mul_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.gate, s.up, s.h, nff);
-        // the down projection reads h, so h needs its FP16 image
-        strata::kernels::f32_to_f16_bulk(s.h, s.h16, nff, stream);
-        k::gemm16(blas, s.w + 2 * elems, (int) ne, (int) nff, s.h16, 1, s.y, (int) ne);
+            // the gate and up projections
+            k::gemm16(blas, s.w, (int) nff, (int) ne, x16, 1, s.gate, (int) nff);
+            k::gemm16(blas, s.w + elems, (int) nff, (int) ne, x16, 1, s.up, (int) nff);
+            // h = silu(gate) * up
+            strata::kernels::silu_inplace(s.gate, nff, stream);
+            silu_mul_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.gate, s.up, s.h, nff);
+            // the down projection reads h, so h needs its FP16 image
+            strata::kernels::f32_to_f16_bulk(s.h, s.h16, nff, stream);
+            k::gemm16(blas, s.w + 2 * elems, (int) ne, (int) nff, s.h16, 1, s.y, (int) ne);
+        }
 
         // and the router's weight on the result
         axpy_kernel<<<(unsigned) oblocks, threads, 0, (cudaStream_t) stream>>>(s.y, weights + j, s.acc, ne);

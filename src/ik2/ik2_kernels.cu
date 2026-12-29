@@ -2080,51 +2080,8 @@ static const int8_t h_iq4nl[16] = {IK2_IQ4NL_VALUES};
 // HIP rejects a __host__ variable referenced from a __host__ __device__ function, so these follow the
 // iq3xxs pattern: a __device__ copy for the device pass, a host copy for decode_host(), and an accessor
 // selected by __CUDA_ARCH__ (hipcc defines it for AMD targets too).
-__device__ const uint64_t d_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
-static const uint64_t h_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
-__device__ const uint64_t d_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
-static const uint64_t h_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
-__device__ const uint64_t d_iq2s_grid[1024] = {IK2_IQ2S_GRID};
-static const uint64_t h_iq2s_grid[1024] = {IK2_IQ2S_GRID};
-__device__ const uint8_t d_ksigns[128] = {IK2_KSIGNS_IQ2XS};
-static const uint8_t h_ksigns[128] = {IK2_KSIGNS_IQ2XS};
-__device__ const uint8_t d_kmask[8] = {IK2_KMASK_IQ2XS};
-static const uint8_t h_kmask[8] = {IK2_KMASK_IQ2XS};
-__host__ __device__ __forceinline__ uint64_t iq2xxs_grid_at(int i) {
-#ifdef __CUDA_ARCH__
-    return d_iq2xxs_grid[i];
-#else
-    return h_iq2xxs_grid[i];
-#endif
-}
-__host__ __device__ __forceinline__ uint64_t iq2xs_grid_at(int i) {
-#ifdef __CUDA_ARCH__
-    return d_iq2xs_grid[i];
-#else
-    return h_iq2xs_grid[i];
-#endif
-}
-__host__ __device__ __forceinline__ uint64_t iq2s_grid_at(int i) {
-#ifdef __CUDA_ARCH__
-    return d_iq2s_grid[i];
-#else
-    return h_iq2s_grid[i];
-#endif
-}
-__host__ __device__ __forceinline__ uint8_t ksigns_at(int i) {
-#ifdef __CUDA_ARCH__
-    return d_ksigns[i];
-#else
-    return h_ksigns[i];
-#endif
-}
-__host__ __device__ __forceinline__ uint8_t kmask_at(int i) {
-#ifdef __CUDA_ARCH__
-    return d_kmask[i];
-#else
-    return h_kmask[i];
-#endif
-}
+// LOS GRIDS IQ2 Y LAS TABLAS DE SIGNOS viven en ik2_iq_decode.hpp: el decoder INT8 los necesita y tiene que
+// poder comprobarse en el HOST (tests/ik2_iq_int8_test.cpp).  Los accesores tambien.
 __host__ __device__ __forceinline__ uint32_t iq3xxs_grid_at(int i) {
 #ifdef __CUDA_ARCH__
     return __ldg(d_iq3xxs_grid + i);
@@ -2238,16 +2195,7 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         return d * (float) sc * (float) (half ? (val >> 4) : (val & 0xF)) - mn * (float) m;
     }
     if (type == kIQ2_XXS) {   // 256 values / 66 B: d, qs[32] u16 - 2 B grid index + 2 B scale/signs each half
-        const uint8_t* b = blocks + (v / 256) * 66;
-        const int i = (int) (v % 256), ib = i / 32, il = (i % 32) / 8, j = i % 8;
-        const uint8_t* q2 = b + 2 + 8 * ib;
-        const uint32_t aux = (uint32_t) q2[4] | ((uint32_t) q2[5] << 8) |
-                             ((uint32_t) q2[6] << 16) | ((uint32_t) q2[7] << 24);
-        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8))) *
-                        (0.5f + (float) (aux >> 28)) * 0.25f;
-        const uint8_t signs = ksigns_at((aux >> (7 * il)) & 127);
-        const uint8_t grid = (uint8_t) (iq2xxs_grid_at(q2[il]) >> (8 * j));
-        return d * (float) grid * ((signs & kmask_at(j)) ? -1.0f : 1.0f);
+        return iq2xxs_decode(blocks + (v / 256) * 66, (int) (v % 256));
     }
     if (type == kIQ2_XS) {   // 256 values / 74 B: d, qs[32] u16, scales[8]
         const uint8_t* b = blocks + (v / 256) * 74;

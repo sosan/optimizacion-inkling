@@ -388,6 +388,22 @@ add_test(NAME ik2_qwen4_guard_test COMMAND ik2_qwen4_guard_test)
 # The LOGIT GUARD: the per-token bias, the think block's veto and the streaming detokenizer.  The host
 # half of the guard is pure arithmetic, so it is checked here without a GPU; the source inspection pins
 # that the bias lands AFTER the head (before it, the head mixes it with everything else).
+# The INT8 decode of the IQ experts: the int8 path multiplies over the quantized bytes, so the int8 value
+# and its scale have to give EXACTLY the same float as the FP16 path.  Host-only C++, no GPU.
+# The INT8 path of the routed experts: the decode is exact (checked by ik2_iq_int8_test), and this pins
+# that the path is COMPLETE (it quantizes the activation and multiplies all three matrices) and that it
+# stays OFF by default, so the engine's numbers do not change without being asked.
+add_executable(ik2_qwen4_int8_experts_test tests/ik2_qwen4_int8_experts_test.cpp)
+target_include_directories(ik2_qwen4_int8_experts_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_int8_experts_test COMMAND ik2_qwen4_int8_experts_test
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+add_executable(ik2_iq_int8_test tests/ik2_iq_int8_test.cpp)
+target_include_directories(ik2_iq_int8_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_iq_int8_test COMMAND ik2_iq_int8_test)
+
 add_executable(ik2_qwen4_logit_guard_test tests/ik2_qwen4_logit_guard_test.cpp)
 target_include_directories(ik2_qwen4_logit_guard_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -527,4 +543,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_qsa_pages_test ik2_qwen4_router_ids_host_test
   ik2_qwen4_qsa_scratch_test ik2_qwen4_qsa_scratch_bytes_test
   ik2_qwen4_scratch_alloc_test ik2_qwen4_plain_types_test
-  ik2_qwen4_logit_guard_test)
+  ik2_qwen4_logit_guard_test ik2_iq_int8_test ik2_qwen4_int8_experts_test)

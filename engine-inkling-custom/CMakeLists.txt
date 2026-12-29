@@ -67,6 +67,7 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_prefill.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_sample.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_guard.cu"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_int8.cu"
   # el drafter DFlash2: el lector del pack DF2P y el core (la ronda que propone).
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_df2_pack.cpp"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_bpe.cpp"

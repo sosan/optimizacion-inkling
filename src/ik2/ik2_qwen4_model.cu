@@ -696,6 +696,11 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
         !put(s.experts.xg, np * ne * 2) || !put(s.experts.pair_token, np * 4) ||
         !put(s.experts.pair_slot, np * 4))
         return false;
+    // EL CAMINO INT8: la activacion cuantizada a ocho bits (gate y up: n_embd de ancho; down: n_ff) y las
+    // escalas (una potencia de dos por fila).
+    if (!put(s.experts.xq, ng * (uint64_t) g.n_embd) || !put(s.experts.xq2, ng * (uint64_t) g.n_ff) ||
+        !put(s.experts.xscale, ng * 4) || !put(s.experts.xscale2, ng * 4))
+        return false;
     // LA MITAD QSA DEL CAMINO DE UN TOKEN.  Sin esto, `s.qsa` era un scratch de PUNTEROS NULOS: la primera
     // capa QSA del decode escribía en `s.qsa.idx_raw` (nulo) y el siguiente GEMM de cuBLAS veía el contexto
     // ya corrupto y devolvia status 7 (INTERNAL_ERROR) - que no dice nada del puntero nulo que lo provoco.

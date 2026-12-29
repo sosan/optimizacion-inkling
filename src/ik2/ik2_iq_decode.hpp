@@ -68,9 +68,22 @@ IK2_HD inline float half_bits_to_float(uint16_t h) {
 #if defined(__CUDACC__) || defined(__HIPCC__)
 __device__ const uint32_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
 __device__ const uint32_t d_iq3s_grid[512] = {IK2_IQ3S_GRID};
+// LOS GRIDS IQ2 Y LAS TABLAS DE SIGNOS.  Viven aqui (y no en el .cu de los kernels) porque el decodificador
+// INT8 los necesita, y ese decoder tiene que poder comprobarse en el HOST: es la unica forma de saber que
+// el camino int8 da los MISMOS pesos que el camino FP16 antes de gastarle una GPU.
+__device__ const uint64_t d_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
+__device__ const uint64_t d_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
+__device__ const uint64_t d_iq2s_grid[1024] = {IK2_IQ2S_GRID};
+__device__ const uint8_t d_ksigns[128] = {IK2_KSIGNS_IQ2XS};
+__device__ const uint8_t d_kmask[8] = {IK2_KMASK_IQ2XS};
 #endif
 static const uint32_t h_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
 static const uint32_t h_iq3s_grid[512] = {IK2_IQ3S_GRID};
+static const uint64_t h_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
+static const uint64_t h_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
+static const uint64_t h_iq2s_grid[1024] = {IK2_IQ2S_GRID};
+static const uint8_t h_ksigns[128] = {IK2_KSIGNS_IQ2XS};
+static const uint8_t h_kmask[8] = {IK2_KMASK_IQ2XS};
 
 IK2_HD inline uint32_t iq1s_grid_at(int i) {
 #if defined(__CUDA_ARCH__)
@@ -86,6 +99,143 @@ IK2_HD inline uint32_t iq3s_grid_at(int i) {
 #else
     return h_iq3s_grid[i];
 #endif
+}
+
+IK2_HD inline uint64_t iq2xxs_grid_at(int i) {
+#if defined(__CUDA_ARCH__)
+    return d_iq2xxs_grid[i];
+#else
+    return h_iq2xxs_grid[i];
+#endif
+}
+
+IK2_HD inline uint64_t iq2xs_grid_at(int i) {
+#if defined(__CUDA_ARCH__)
+    return d_iq2xs_grid[i];
+#else
+    return h_iq2xs_grid[i];
+#endif
+}
+
+IK2_HD inline uint64_t iq2s_grid_at(int i) {
+#if defined(__CUDA_ARCH__)
+    return d_iq2s_grid[i];
+#else
+    return h_iq2s_grid[i];
+#endif
+}
+
+/// The sign byte of a seven-bit sign code: bit `j` is the sign of the value `j` (the eighth has none).
+IK2_HD inline uint8_t ksigns_at(int i) {
+#if defined(__CUDA_ARCH__)
+    return d_ksigns[i];
+#else
+    return h_ksigns[i];
+#endif
+}
+
+/// The mask of the sign of the value `j`.
+IK2_HD inline uint8_t kmask_at(int i) {
+#if defined(__CUDA_ARCH__)
+    return d_kmask[i];
+#else
+    return h_kmask[i];
+#endif
+}
+
+//// LOS DECODIFICADORES INT8: EL CAMINO QUE DEQUANTIZA EN EL MOMENTO DE LA MULTIPLICACION.
+//
+// POR QUE EXISTEN.  El camino de siempre dequantiza el experto ENTERO a FP16 (megabytes que se escriben y
+// se vuelven a leer) y luego multiplica con el.  El camino int8 multiplica directamente sobre los bytes
+// cuantizados: el peso nunca existe en FP16, y lo que se lee son los bytes del fichero.
+//
+// LA EXACTITUD.  El peso del camino int8 es EXACTAMENTE el del camino FP16: el valor es un entero de ocho
+// bits con su signo (la magnitud del grid, que cabe en int8) y la escala del sub-bloque multiplica.  En los
+// pesos no se pierde NADA.  Lo que se pierde es la activacion, que se cuantiza a ocho bits por fila.
+//
+// EL EMPAQUETADO.  `w` lleva ocho palabras de 32 bits: cada palabra lleva cuatro pesos (un byte cada uno),
+// en el orden en que se multiplican.  Es el formato que quiere `__dp4a` (que multiplica cuatro bytes por
+// palabra) y el que quiere el mma de ocho bits (que toma 32 pesos por teja).
+//
+// LA ESCALA.  `scale` es la del sub-bloque entero (los 32 pesos la comparten), para que el resultado de la
+// multiplicacion se pueda escalar de una vez.
+
+/// IQ2_XXS: the 32 weights of the sub-block `ib` as int8, and the sub-block's scale.
+///
+/// The block is eight sub-blocks of 32 (the 256 values), each with four groups of eight: a byte of grid
+/// index and seven bits of sign per group.  The scale is per sub-block.
+IK2_HD inline void iq2xxs_sub32_i8(const uint8_t* b, int ib, uint32_t w[8], float& scale) {
+    const uint8_t* q2 = b + 2 + 8 * ib;
+    const uint32_t aux = (uint32_t) q2[4] | ((uint32_t) q2[5] << 8) | ((uint32_t) q2[6] << 16) |
+                         ((uint32_t) q2[7] << 24);
+    scale = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8))) * (0.5f + (float) (aux >> 28)) * 0.25f;
+    for (int l = 0; l < 4; ++l) {
+        const uint8_t signs = ksigns_at((aux >> (7 * l)) & 127);
+        const uint64_t g = iq2xxs_grid_at(q2[l]);
+        // las cuatro palabras del grupo: los cuatro bytes del grid, con su signo
+        uint32_t lo = 0, hi = 0;
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t mag = (uint32_t) ((g >> (8 * j)) & 0xFFu);
+            const uint32_t v = (signs & kmask_at(j)) ? (0u - mag) & 0xFFu : mag;
+            lo |= v << (8 * j);
+        }
+        for (int j = 4; j < 8; ++j) {
+            const uint32_t mag = (uint32_t) ((g >> (8 * j)) & 0xFFu);
+            const uint32_t v = (signs & kmask_at(j)) ? (0u - mag) & 0xFFu : mag;
+            hi |= v << (8 * (j - 4));
+        }
+        w[2 * l] = lo;
+        w[2 * l + 1] = hi;
+    }
+}
+
+/// IQ3_S: the 32 weights of the sub-block `ib` as int8, and the sub-block's scale.
+///
+/// The block is four groups of 64, each of two halves of 32 (one scale nibble each); a half is four
+/// groups of eight (a grid lookup of four values, a second of four, and one sign byte).
+IK2_HD inline void iq3s_sub32_i8(const uint8_t* b, int ib, uint32_t w[8], float& scale) {
+    const int grp = ib >> 1, half = ib & 1;
+    const uint8_t sc = b[106 + grp];
+    const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+    scale = d * (float) (1 + 2 * (half ? (sc >> 4) : (sc & 0xf)));
+    const uint8_t* qs = b + 2 + 16 * grp + (half ? 8 : 0);
+    const uint8_t qh = b[66 + 2 * grp + half];
+    const uint8_t* signs = b + 74 + 8 * grp + (half ? 4 : 0);
+    for (int l = 0; l < 4; ++l) {
+        // los dos grid indices del grupo de ocho: los cuatro primeros y los cuatro ultimos
+        const int idx0 = (int) qs[2 * l] | (int) (((qh >> (2 * l)) & 1) << 8);
+        const int idx1 = (int) qs[2 * l + 1] | (int) (((qh >> (1 + 2 * l)) & 1) << 8);
+        const uint32_t g0 = iq3s_grid_at(idx0);
+        const uint32_t g1 = iq3s_grid_at(idx1);
+        uint32_t lo = 0, hi = 0;
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t mag = (g0 >> (8 * j)) & 0xFFu;
+            const uint32_t v = (signs[l] & (1u << j)) ? (0u - mag) & 0xFFu : mag;
+            lo |= v << (8 * j);
+        }
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t mag = (g1 >> (8 * j)) & 0xFFu;
+            const uint32_t v = (signs[l] & (1u << (4 + j))) ? (0u - mag) & 0xFFu : mag;
+            hi |= v << (8 * j);
+        }
+        w[2 * l] = lo;
+        w[2 * l + 1] = hi;
+    }
+}
+
+/// IQ2_XXS: value `i` of the block `b` (i in 0..255).  ggml type 16, 66 B / 256 values.
+///
+/// The block is eight sub-blocks of 32; each has four groups of eight (a byte of grid index and seven
+/// bits of sign) and its own scale (the four high bits of the sign word).
+IK2_HD inline float iq2xxs_decode(const uint8_t* b, int i) {
+    const int ib = i / 32, il = (i % 32) / 8, j = i % 8;
+    const uint8_t* q2 = b + 2 + 8 * ib;
+    const uint32_t aux = (uint32_t) q2[4] | ((uint32_t) q2[5] << 8) | ((uint32_t) q2[6] << 16) |
+                         ((uint32_t) q2[7] << 24);
+    const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8))) * (0.5f + (float) (aux >> 28)) * 0.25f;
+    const uint8_t signs = ksigns_at((aux >> (7 * il)) & 127);
+    const uint8_t grid = (uint8_t) (iq2xxs_grid_at(q2[il]) >> (8 * j));
+    return d * (float) grid * ((signs & kmask_at(j)) ? -1.0f : 1.0f);
 }
 
 /// IQ1_S: value `i` of the block `b` (i in 0..255).  `d` is the block's scale, times the group scale.

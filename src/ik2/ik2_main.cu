@@ -6167,7 +6167,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                            int cvec_last, int batch_tokens, double temp, double top_p, int top_k,
                            unsigned long long seed, const std::string& ple_gguf, bool head_fp16, bool no_mtp,
                            bool text_out, bool think_guard, const std::string& bias_file,
-                           const std::vector<int>& eos, const strata::BpeTokenizer* tok) {
+                           const std::vector<int>& eos, const strata::BpeTokenizer* tok, bool int8_experts) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6236,7 +6236,11 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 
     ik2::qwen4::qwen4_reset(M, nullptr);
     int64_t pos = 0;
-    // ---- EL GUARDIAN DE LOS LOGITS.
+    // ---- EL CAMINO INT8 DE LOS EXPERTOS.  Apagado por defecto: los dos caminos dan numeros que no son
+    // iguales (la activacion se cuantiza a ocho bits), asi que se pueden comparar en la misma maquina.
+    ik2::qwen4::expert_int8_enable(int8_experts);
+    if (int8_experts) std::printf("maya-ik2: los expertos IQ se multiplican en int8 (dp4a)\n");
+
     //
     // LOS TOKENS DE PARADA.  El EOS del fichero (y los que el usuario pase con --eos) paran la generacion.
     // El veto del bloque de pensamiento los aparta MIENTRAS se piensa: el prompt de Qwen4 termina en la
@@ -6696,6 +6700,7 @@ int main(int argc, char** argv) {
     bool q4_check = false;      // --check: guard + geometria + bind, sin tocar CUDA (dice si el fichero cargara)
     bool q4_no_mtp = false;     // --no-mtp: apaga el bloque MTP (aisla el target del drafter)
     bool q4_text = false;       // --text: imprime el texto detokenizado, no los ids
+    bool q4_int8_experts = false;  // --int8-experts: los expertos IQ se multiplican sobre sus bytes
     bool q4_think_guard = true; // --think-guard off: no veta los tokens de parada dentro del bloque de pensamiento
     std::string q4_bias_file;   // --logit-bias FILE: el sesgo por token ("id:valor, id:valor")
     for (int i = 1; i < argc; ++i) {
@@ -6747,6 +6752,7 @@ int main(int argc, char** argv) {
         else if (a == "--check") q4_check = true;           // guard + geometria + bind, sin CUDA
         else if (a == "--no-mtp") q4_no_mtp = true;          // el target solo: aislar el MTP del drafter
         else if (a == "--text") q4_text = true;              // el texto detokenizado, no los ids
+        else if (a == "--int8-experts") q4_int8_experts = true;  // los expertos IQ en int8 (dp4a)
         else if (a == "--think-guard") q4_think_guard = next() != "off";  // el veto del bloque de pensamiento
         else if (a == "--logit-bias") q4_bias_file = next();  // el fichero con el sesgo por token
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
@@ -6896,7 +6902,7 @@ int main(int argc, char** argv) {
         }
         ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,
                       q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf, q4_head_fp16, q4_no_mtp, q4_text,
-                      q4_think_guard, q4_bias_file, eos_ids, bpe.get());
+                      q4_think_guard, q4_bias_file, eos_ids, bpe.get(), q4_int8_experts);
         return 0;
     }
     const std::string a = "inkling2.";
