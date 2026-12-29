@@ -872,6 +872,18 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
     m.embd = em->data;
     m.embd_type = em->type;
     m.embd_row_bytes = embd_bytes / (uint64_t) g.n_vocab;
+    // El embedding se decodifica fila a fila con `decode_host` (decode_host -> decode_value).  Un tipo que
+    // no sea ni un bloque ni uno de los tres floats planos se leeria como CEROS, y el modelo responderia
+    // token 0 en cada paso SIN fallar nunca - que es el fallo que producia la tabla de tipos incompleta de
+    // `decode_value`.  La guarda hace que un fichero con un tipo que no sepamos leer se rechace aqui, en
+    // vez de cargar un modelo que genera basura en silencio.
+    if (!k::is_plain_type((int) em->type) && k::block_values((int) em->type) == 0) {
+        err = "token_embd.weight has type " + std::to_string((int) em->type) +
+              ", which the host cannot decode (not a block format, and not F32/F16/BF16)";
+        return false;
+    }
+    std::printf("maya-ik2: el embedding es el tipo %d, %llu filas de %llu B\n", (int) m.embd_type,
+                (unsigned long long) g.n_vocab, (unsigned long long) m.embd_row_bytes);
 
     if (cublasCreate(&m.blas) != CUBLAS_STATUS_SUCCESS) {
         err = "the matrix-product handle could not be created";

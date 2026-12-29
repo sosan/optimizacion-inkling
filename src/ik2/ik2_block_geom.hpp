@@ -20,6 +20,18 @@ constexpr int kQ8_0 = 8, kQ2_K = 10, kQ3_K = 11, kQ4_K = 12, kQ5_K = 13, kQ6_K =
               kIQ2_XS = 17, kIQ3_XXS = 18, kIQ1_S = 19, kIQ3_S = 21, kIQ2_S = 22, kIQ4_XS = 23,
               kIQ1_M = 29, kMXFP4 = 39, kNVFP4 = 40, kQ2_0 = 42;
 
+// Los tres floats PLANOS (ggml 0, 1 y 30).  No son formatos de bloque: `block_values` les responde 0, y
+// eso es lo que los llamadores leen como "un tipo que no conozco".  El motor SI los lee - el
+// `token_embd.weight` del paquete GSQ-RCO es F16, y la tabla de embeddings se decodifica fila a fila con
+// `decode_host`, que se apoya en `decode_value`: hasta ahora `decode_value` solo tenia la tabla de bloques
+// y caia a `return 0.0f`, asi que un embedding F16 se leia TODO CEROS.  No falla nada, no hay NaN, y cada
+// paso sale el token 0.  Los ids viven aqui -la tabla de tipos de una sola fuente- para que el cargador y
+// los kernels la compartan; `plain_value` (ik2_iq_decode.hpp) hace la conversion.
+constexpr int kF32 = 0, kF16 = 1, kBF16 = 30;
+
+/// `true` para un tipo que `plain_value` puede leer: uno de los tres floats planos.
+inline bool is_plain_type(int type) { return type == kF32 || type == kF16 || type == kBF16; }
+
 /// Values one block holds (0: not one of the block types).
 inline int block_values(int type) {
     return type == kNVFP4 ? 64 : type == kQ8_0 ? 32 : type == kMXFP4 ? 32 : type == kQ2_0 ? 64

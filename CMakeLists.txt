@@ -474,6 +474,14 @@ add_executable(ik2_qwen4_router_ids_host_test tests/ik2_qwen4_router_ids_host_te
 add_test(NAME ik2_qwen4_router_ids_host_test COMMAND ik2_qwen4_router_ids_host_test)
 set_tests_properties(ik2_qwen4_router_ids_host_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
+# Los tres floats planos (F32, F16, BF16) que `decode_value` enruta a `plain_value`.  La tabla de
+# embeddings del paquete GSQ-RCO es F16 y `decode_value` solo tenia la tabla de bloques, asi que el
+# embedding se leia TODO CEROS: la carga triunfaba, no habia NaN y salia el token 0 en cada paso.
+add_executable(ik2_qwen4_plain_types_test tests/ik2_qwen4_plain_types_test.cpp)
+target_include_directories(ik2_qwen4_plain_types_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_plain_types_test COMMAND ik2_qwen4_plain_types_test)
+set_tests_properties(ik2_qwen4_plain_types_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 add_executable(ik2_qwen4_qsa_pages_test tests/ik2_qwen4_qsa_pages_test.cpp)
 target_include_directories(ik2_qwen4_qsa_pages_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include"
                                                         "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
@@ -508,4 +516,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_stage_test ik2_qwen4_launch_geom_test ik2_qwen4_ngram_golden_test
   ik2_qwen4_qsa_pages_test ik2_qwen4_router_ids_host_test
   ik2_qwen4_qsa_scratch_test ik2_qwen4_qsa_scratch_bytes_test
-  ik2_qwen4_scratch_alloc_test)
+  ik2_qwen4_scratch_alloc_test ik2_qwen4_plain_types_test)

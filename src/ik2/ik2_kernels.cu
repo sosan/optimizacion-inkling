@@ -2152,6 +2152,11 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
 }
 
 __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, size_t v) {
+    // Los tres floats planos (ggml 0, 1 y 30) NO son un formato de bloque, pero SI se leen: la tabla de
+    // embeddings del paquete GSQ-RCO es F16 y se decodifica con `decode_host`, que llama aca.  Antes
+    // caian al `return 0.0f` de abajo, y un embedding F16 salia TODO CEROS: sin NaN, sin fallo, y el
+    // token 0 en cada paso de la generacion.
+    if (is_plain_type(type)) return plain_value(type, blocks, v);
     if (type == kNVFP4) {
         const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
         const uint8_t* b = blocks + (v / 64) * 36;

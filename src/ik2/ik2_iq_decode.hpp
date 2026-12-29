@@ -22,6 +22,8 @@
 #include <cstring>
 
 #include "ik2_iq2_tables.h"
+#include "ik2_block_geom.hpp"   // the type ids: `plain_value` needs kF32/kF16/kBF16, and the header that
+                               // owns them is the one table the loader and the kernels share
 
 // hipcc does NOT define __CUDACC__ (it defines __HIPCC__): the guard has to name both, or the
 // device copy of the decodes compiles as host-only and the HIP build rejects every call.
@@ -190,6 +192,45 @@ IK2_HD inline float q3k_decode(const uint8_t* b, int i) {
     const uint8_t q = b[32 + 32 * n + t];
     const uint8_t hm = b[t];
     return dl * ((float) (int8_t) ((q >> (2 * j)) & 3) - ((hm & m) ? 0.0f : 4.0f));
+}
+
+// ---- los tres floats planos (ggml 0, 1 y 30).
+//
+// El `decode_value` de ik2_kernels.cu solo tenia la tabla de formatos de bloque y terminaba con
+// `return 0.0f`.  Eso esta bien para un tipo que no conoces, pero los tres floats planos SI se leen en
+// este motor: el `token_embd.weight` del paquete GSQ-RCO es F16 y su tabla se decodifica fila a fila con
+// `decode_host`.  Leido como bloque, un embedding F16 salia TODO CEROS - sin NaN, sin fallo, y el token 0
+// en cada paso, que es lo que veia el usuario.  La conversion vive aqui, con `half_bits_to_float`, para
+// que un test de host pueda comprobarla sin GPU (igual que los IQ de arriba).
+//
+// Los ids (`kF32`, `kF16`, `kBF16`) y `is_plain_type` estan en ik2_block_geom.hpp: son la tabla de tipos.
+
+/// El valor del elemento `v` de un tensor de floats planos: F32 son cuatro bytes little-endian; F16 y
+/// BF16 dos, y el BF16 es la mitad alta de un f32.
+IK2_HD inline float plain_value(int type, const uint8_t* blocks, size_t v) {
+    if (type == kBF16) {
+        const uint8_t* b = blocks + v * 2;
+        const uint16_t h = (uint16_t) (b[0] | (b[1] << 8));
+#if defined(__CUDA_ARCH__)
+        return __uint_as_float((uint32_t) h << 16);
+#else
+        uint32_t u = (uint32_t) h << 16;
+        float f;
+        std::memcpy(&f, &u, 4);
+        return f;
+#endif
+    }
+    if (type == kF16) return half_bits_to_float((uint16_t) (blocks[v * 2] | (blocks[v * 2 + 1] << 8)));
+    const uint8_t* b = blocks + v * 4;
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float((uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) |
+                           ((uint32_t) b[3] << 24));
+#else
+    uint32_t u = (uint32_t) b[0] | ((uint32_t) b[1] << 8) | ((uint32_t) b[2] << 16) | ((uint32_t) b[3] << 24);
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+#endif
 }
 
 }   // namespace ik2::k
