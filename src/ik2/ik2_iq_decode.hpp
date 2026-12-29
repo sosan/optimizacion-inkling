@@ -66,16 +66,19 @@ IK2_HD inline float half_bits_to_float(uint16_t h) {
 // so each table has a __device__ copy (read with __ldg: lanes index them divergently) and a host copy,
 // and the accessor picks by __CUDA_ARCH__ (hipcc defines it for AMD targets too).
 #if defined(__CUDACC__) || defined(__HIPCC__)
-__device__ const uint32_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
-__device__ const uint32_t d_iq3s_grid[512] = {IK2_IQ3S_GRID};
+// `static`: el header lo incluyen VARIOS .cu (los kernels y el camino int8 de los expertos), y una
+// `__device__` sin `static` tendria enlace externo: dos definiciones del mismo simbolo y el enlazador
+// falla.  Con `static` cada unidad de traduccion tiene la suya (unos kilobytes de memoria constante).
+static __device__ const uint32_t d_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
+static __device__ const uint32_t d_iq3s_grid[512] = {IK2_IQ3S_GRID};
 // LOS GRIDS IQ2 Y LAS TABLAS DE SIGNOS.  Viven aqui (y no en el .cu de los kernels) porque el decodificador
 // INT8 los necesita, y ese decoder tiene que poder comprobarse en el HOST: es la unica forma de saber que
 // el camino int8 da los MISMOS pesos que el camino FP16 antes de gastarle una GPU.
-__device__ const uint64_t d_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
-__device__ const uint64_t d_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
-__device__ const uint64_t d_iq2s_grid[1024] = {IK2_IQ2S_GRID};
-__device__ const uint8_t d_ksigns[128] = {IK2_KSIGNS_IQ2XS};
-__device__ const uint8_t d_kmask[8] = {IK2_KMASK_IQ2XS};
+static __device__ const uint64_t d_iq2xxs_grid[256] = {IK2_IQ2XXS_GRID};
+static __device__ const uint64_t d_iq2xs_grid[512] = {IK2_IQ2XS_GRID};
+static __device__ const uint64_t d_iq2s_grid[1024] = {IK2_IQ2S_GRID};
+static __device__ const uint8_t d_ksigns[128] = {IK2_KSIGNS_IQ2XS};
+static __device__ const uint8_t d_kmask[8] = {IK2_KMASK_IQ2XS};
 #endif
 static const uint32_t h_iq1s_grid[2048] = {IK2_IQ1S_GRID_GPU};
 static const uint32_t h_iq3s_grid[512] = {IK2_IQ3S_GRID};

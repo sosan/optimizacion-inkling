@@ -22,6 +22,7 @@
 // sub-bloque en vez de por fila.  El warp hace la fila entera y su reduccion es un shuffle.
 #include "ik2_qwen4_int8.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstring>
@@ -125,7 +126,7 @@ __global__ void iq8_gemm_kernel(const uint8_t* __restrict__ W, int row_bytes, in
             const uint8_t* blk = srow + (size_t) sb * (size_t) kBlkBytes;
             uint32_t w[8];
             float wscale = 0.0f;
-            if (kFmt == kIQ2_XXS)
+            if (kFmt == k::kIQ2_XXS)
                 k::iq2xxs_sub32_i8(blk, ib, w, wscale);
             else
                 k::iq3s_sub32_i8(blk, ib, w, wscale);
@@ -166,11 +167,11 @@ void iq8_gemm(const uint8_t* W, uint64_t row_bytes, uint32_t type, int n_out, co
     const int blocks = (n_out + kWarps - 1) / kWarps;
     // la compartida es POR WARP: cada warp carga la fila de su salida, y son filas distintas
     const size_t shmem = (size_t) kWarps * (size_t) row_bytes;
-    if (type == (uint32_t) kIQ2_XXS) {
-        iq8_gemm_kernel<kIQ2_XXS, 66><<<blocks, kWarps * 32, shmem, (cudaStream_t) stream>>>(
+    if (type == (uint32_t) k::kIQ2_XXS) {
+        iq8_gemm_kernel<k::kIQ2_XXS, 66><<<blocks, kWarps * 32, shmem, (cudaStream_t) stream>>>(
             W, (int) row_bytes, n_out, xq, xscale, M, K, out);
-    } else if (type == (uint32_t) kIQ3_S) {
-        iq8_gemm_kernel<kIQ3_S, 110><<<blocks, kWarps * 32, shmem, (cudaStream_t) stream>>>(
+    } else if (type == (uint32_t) k::kIQ3_S) {
+        iq8_gemm_kernel<k::kIQ3_S, 110><<<blocks, kWarps * 32, shmem, (cudaStream_t) stream>>>(
             W, (int) row_bytes, n_out, xq, xscale, M, K, out);
     }
 }

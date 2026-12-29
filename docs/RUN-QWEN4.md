@@ -327,6 +327,36 @@ estás corriendo no es el del release.
 saber dónde está. Y si la salida sale rara pero no falla, dilo también: hay fallos silenciosos (un peso
 leído con el ancho equivocado, por ejemplo) que dan números plausibles y equivocados.
 
+## Las opciones nuevas del camino qwen4
+
+| Opción | Qué hace |
+|---|---|
+| `--text` | imprime el **texto** detokenizado, no los ids.  Antes solo se veían ids (`0 0 0 0…`), así que no había forma de leer la salida |
+| `--logit-bias FICHERO` | el sesgo por token: un fichero con `id:valor, id:valor`.  Un valor por debajo del veto (`-inf`) **banea** el token |
+| `--think-guard off` | apaga el veto del bloque de pensamiento (por defecto está **activo**) |
+| `--int8-experts` | multiplica los expertos IQ sobre sus bytes cuantizados (dp4a) en vez de dequantizarlos enteros a FP16 |
+
+**El veto del bloque de pensamiento.**  El prompt de Qwen4 termina en la marca de apertura del bloque de
+razonamiento, así que el primer EOS del modelo llega al cerrar ese bloque.  Sin el veto, la generación se
+cortaba ahí y nunca llegaba a la respuesta.  Ahora la generación **se detiene en el token de parada**
+(el EOS del fichero, o los que se pasen con `--eos`), y el veto aparta ese token *mientras se piensa*.
+
+**El camino int8.**  Los pesos son **exactos** (el valor int8 por su escala es bit a bit el valor FP16; lo
+comprueba `ik2_iq_int8_test` en el host).  Lo que se cuantiza a ocho bits es la **activación**, con una
+escala que es una potencia de dos: alrededor del 1 % de error relativo, muy por debajo del error de los
+pesos de dos bits.  Aun así los dos caminos **no dan el mismo número**, así que:
+
+```bash
+# el camino de siempre (el de FP16)
+./bin/inkling-custom-engine --model trunk40.gguf --ctx 4096 --no-mtp --prompt "hola" --gen 32 --temp 0 --text
+
+# el camino int8
+./bin/inkling-custom-engine --model trunk40.gguf --ctx 4096 --no-mtp --prompt "hola" --gen 32 --temp 0 --text --int8-experts
+```
+
+Si los dos dan texto coherente pero distinto token en algún punto, eso es el error de la cuantización de la
+activación, no un fallo del kernel.  Si el int8 da basura, el kernel tiene un bug: **pégame el log entero**.
+
 ## Los fallos que ya están corregidos (y cómo se ضربieron)
 
 Cada uno de estos salió de un run real en una GPU.  La lección que los une: **el `--check` no los
