@@ -7009,9 +7009,21 @@ void decode_f16(int type, const uint8_t* blocks, size_t n, uint16_t* out, cudaSt
     }
     if ((type == kIQ3_XXS || type == kIQ4_XS) && n % 256 == 0 && (((uintptr_t) out & 3) == 0) &&
         (((uintptr_t) blocks & (type == kIQ4_XS ? 3 : 1)) == 0)) {
-        decode_f16_iq_kernel<<<grid(n / 32), kBlk, 0, s>>>(type, blocks, n / 32, out);
-        check("decode_f16_iq");
-        return;
+        const unsigned iq_grid = grid(n / 32);
+        if (blocks && out && iq_grid > 0) {
+            decode_f16_iq_kernel<<<iq_grid, kBlk, 0, s>>>(type, blocks, n / 32, out);
+            const cudaError_t iq_err = cudaGetLastError();
+            if (iq_err == cudaSuccess) return;
+            fprintf(stderr,
+                    "[ik2] decode_f16_iq launch failed: %s (blocks=%p out=%p grid=%u n=%zu type=%d); "
+                    "falling back to generic kernel\n",
+                    cudaGetErrorString(iq_err), (const void*)blocks, (void*)out, iq_grid, n, type);
+        } else {
+            fprintf(stderr,
+                    "[ik2] decode_f16_iq skipped (blocks=%p out=%p grid=%u n=%zu type=%d); falling back to "
+                    "generic kernel\n",
+                    (const void*)blocks, (void*)out, iq_grid, n, type);
+        }
     }
     if ((type == kQ5_K || type == kQ6_K) && n % 256 == 0) {
         decode_f16_k_kernel<<<grid(n / 256, kBlk / 32), kBlk, 0, s>>>(type, blocks, n / 256, out);
