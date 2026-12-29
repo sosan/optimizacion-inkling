@@ -58,6 +58,8 @@ set(IK2_ENGINE_SOURCES
   src/ik2/ik2_qwen4_prefill.cu
   src/ik2/ik2_qwen4_sample.cu
   src/ik2/ik2_qwen4_model.cu
+  src/ik2/ik2_qwen4_serve.cpp
+  src/ik2/ik2_qwen4_serve.cu
   src/ik2/ik2_qwen4_geom.cpp
   src/ik2/ik2_qwen4_bind.cpp
   src/ik2/ik2_qwen4_ple_table.cpp
@@ -528,6 +530,12 @@ set_tests_properties(ik2_qwen4_router_ids_host_test PROPERTIES WORKING_DIRECTORY
 # embeddings del paquete GSQ-RCO es F16 y `decode_value` solo tenia la tabla de bloques, asi que el
 # embedding se leia TODO CEROS: la carga triunfaba, no habia NaN y salia el token 0 en cada paso.
 add_executable(ik2_qwen4_plain_types_test tests/ik2_qwen4_plain_types_test.cpp)
+# El camino --serve de la ruta qwen4: el formato de la linea del protocolo y el reparto del prefijo
+# entre conversaciones.  Es de host a proposito (el protocolo es texto y la cache son cuentas).
+add_executable(ik2_qwen4_serve_test tests/ik2_qwen4_serve_test.cpp)
+target_sources(ik2_qwen4_serve_test PRIVATE src/ik2/ik2_qwen4_serve.cpp)
+target_include_directories(ik2_qwen4_serve_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_serve_test COMMAND ik2_qwen4_serve_test)
 target_include_directories(ik2_qwen4_plain_types_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_plain_types_test COMMAND ik2_qwen4_plain_types_test)
 set_tests_properties(ik2_qwen4_plain_types_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")

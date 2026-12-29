@@ -366,6 +366,9 @@ bool alloc_qsa_state(Qwen4Model& m, Qwen4Layer& Ly, const Geometry& g, const Loa
     Ly.snap_bytes = qsa_snap_bytes(g, kBatchMax);
     ok &= cudaMalloc(&Ly.snap, Ly.snap_bytes) == cudaSuccess;
     if (Ly.snap) m.owned.push_back(Ly.snap);
+    // la copia de la conversacion (--serve): la misma forma, otro buffer.
+    ok &= cudaMalloc(&Ly.conv_snap, Ly.snap_bytes) == cudaSuccess;
+    if (Ly.conv_snap) m.owned.push_back(Ly.conv_snap);
     if (!ok) {
         // El mensaje dice cuanto pidio y que bandera lo arregla.  "no se pudo asignar" a secas deja a
         // quien lo lee adivinando: con el contexto por defecto esto son varios GiB, y lo que falta casi
@@ -1146,6 +1149,13 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             }
             m.owned.push_back(m.ple.history_shadow);
             cudaMemsetAsync(m.ple.history_shadow, 0, (uint64_t) n_hist * (uint64_t) hc_dim * 4, nullptr);
+            // la copia de la conversacion (--serve)
+            if (cudaMalloc(&m.ple.conv_history, (uint64_t) n_hist * (uint64_t) hc_dim * 4) != cudaSuccess) {
+                err = "the conversation's copy of the PLE block's history could not be allocated";
+                return false;
+            }
+            m.owned.push_back(m.ple.conv_history);
+            cudaMemsetAsync(m.ple.conv_history, 0, (uint64_t) n_hist * (uint64_t) hc_dim * 4, nullptr);
             // la copia de host de las filas recogidas: la tabla se lee en host (el fichero esta mapeado)
             m.ple.rows_host = (float*) std::malloc((size_t) g.n_embd * sizeof(float));
             if (!m.ple.rows_host) {
@@ -1177,6 +1187,13 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
             off += (uint64_t) floats * 4;
         }
         // la sombra del snapshot: una copia del arena, para deshacer una ronda especulativa
+        // la copia de la conversacion (--serve): otra del arena, para que la ronda especulativa (que
+        // ocurre durante la generacion) no pise el estado del final del prompt.
+        if (bytes && cudaMalloc(&m.conv_arena, bytes) != cudaSuccess) {
+            err = "the conversation's copy of the recurrent state's arena could not be allocated";
+            return false;
+        }
+        if (m.conv_arena) m.owned.push_back(m.conv_arena);
         if (bytes && cudaMalloc(&m.state_shadow, bytes) != cudaSuccess) {
             err = "the recurrent state's shadow of " + std::to_string(bytes) + " bytes could not be allocated";
             return false;
@@ -1271,6 +1288,12 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
                 return false;
             }
             m.owned.push_back(m.R_shadow);
+            // su copia para la cache de conversaciones (--serve)
+            if (cudaMalloc(&m.conv_r, (uint64_t) g.hc * (uint64_t) g.n_embd * 4) != cudaSuccess) {
+                err = "the conversation's copy of the residual stack could not be allocated";
+                return false;
+            }
+            m.owned.push_back(m.conv_r);
         }
         (void) row;
     }
@@ -1480,14 +1503,30 @@ void qwen4_free(Qwen4Model& m) {
 ///
 /// Su propia funcion porque el bloque MTP tiene una capa QSA mas, con su propio estado: el drafter corre
 /// su propia secuencia, y una ronda especulativa que no se acepte tiene que devolverla.
+// (a destino: la instantanea de la ronda especulativa y la de la conversacion son buffers distintos)
+void qsa_layer_snapshot_to(Qwen4Model& m, Qwen4Layer& Ly, void* dst, int64_t* n_bid_out, void* stream);
+void qsa_layer_restore_from(Qwen4Model& m, Qwen4Layer& Ly, const void* src, int64_t n_bid, void* stream);
+
 void snapshot_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
+    qsa_layer_snapshot_to(m, Ly, Ly.snap, &Ly.snap_n_bid, stream);
+}
+
+void restore_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
+    qsa_layer_restore_from(m, Ly, Ly.snap, Ly.snap_n_bid, stream);
+}
+
+// LA INSTANTANEA DE UNA CAPA QSA, A DESTINO.  `dst` es el buffer donde se copia el estado del indexer
+// (el paso, la cola y las filas poolables alrededor de n_bid) y `n_bid_out` donde se deja el n_bid que
+// habia: al devolver, hay que usar ESE n_bid (el de la copia), no el de ahora, porque el lote pudo
+// completar bloques mas.
+void qsa_layer_snapshot_to(Qwen4Model& m, Qwen4Layer& Ly, void* dst, int64_t* n_bid_out, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     QsaLayerState& st = Ly.qsa;
-    if (!st.k_pool || !Ly.snap) return;
+    if (!st.k_pool || !dst) return;
     if (!st.host_step) return;   // sin copia de host no hay cuenta que copiar
     const int64_t n_bid = st.host_step[2];
-    Ly.snap_n_bid = n_bid;
-    uint8_t* p = (uint8_t*) Ly.snap;
+    *n_bid_out = n_bid;
+    uint8_t* p = (uint8_t*) dst;
     cudaMemcpyAsync(p, st.step, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
     p += strata::kernels::qsa_step_bytes();
     cudaMemcpyAsync(p, st.indexer.tail, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
@@ -1498,15 +1537,14 @@ void snapshot_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
                     cudaMemcpyDeviceToDevice, cs);
 }
 
-void restore_qsa_layer(Qwen4Model& m, Qwen4Layer& Ly, void* stream) {
+void qsa_layer_restore_from(Qwen4Model& m, Qwen4Layer& Ly, const void* src, int64_t n_bid, void* stream) {
     cudaStream_t cs = (cudaStream_t) stream;
     QsaLayerState& st = Ly.qsa;
-    if (!st.k_pool || !Ly.snap) return;
-    uint8_t* p = (uint8_t*) Ly.snap;
+    if (!st.k_pool || !src) return;
+    const uint8_t* p = (const uint8_t*) src;
     // el n_bid que hay que usar es el que GUARDÓ el snapshot, no el de ahora: el lote pudo completar
     // bloques más, y las filas que hay que devolver están alrededor del n_bid viejo.
     cudaMemcpyAsync(st.step, p, strata::kernels::qsa_step_bytes(), cudaMemcpyDeviceToDevice, cs);
-    const int64_t n_bid = Ly.snap_n_bid;
     p += strata::kernels::qsa_step_bytes();
     cudaMemcpyAsync(st.indexer.tail, p, (uint64_t) (m.g.idx_block - 1) * (uint64_t) m.g.idx_key_dim * 4,
                     cudaMemcpyDeviceToDevice, cs);
@@ -1558,6 +1596,45 @@ void qwen4_mtp_restore(Qwen4Model& m, void* stream) {
     if (!m.has_mtp) return;
     restore_qsa_layer(m, m.mtp, stream);
     m.mtp_pos = m.mtp_pos_shadow;
+}
+
+// LA INSTANTANEA DE LA CONVERSACION (el camino --serve).
+//
+// Es como la de una ronda especulativa, pero en buffers APARTE: la ronda especulativa ocurre durante la
+// generacion, y si compartieran el buffer, al terminar la peticion el estado guardado seria el del
+// final de la generacion y no el del final del prompt - que es lo que la peticion siguiente necesita.
+//
+// LO QUE SE GUARDA: el arena recurrente entera (los estados de las capas GDN), la pila residual, el
+// estado del indexer de cada capa QSA, y la historia del bloque PLE con su ventana del hash.  Es todo
+// lo que un prefill deja Advanced y que un decode o un prefill posterior vuelven a mover.
+void qwen4_conv_snapshot(Qwen4Model& m, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (m.state_arena && m.conv_arena && m.state_arena_bytes)
+        cudaMemcpyAsync(m.conv_arena, m.state_arena, m.state_arena_bytes, cudaMemcpyDeviceToDevice, cs);
+    if (m.R && m.conv_r && m.R_shadow)
+        cudaMemcpyAsync(m.conv_r, m.R, (uint64_t) m.g.hc * (uint64_t) m.g.n_embd * 4, cudaMemcpyDeviceToDevice, cs);
+    for (Qwen4Layer& Ly : m.layers) qsa_layer_snapshot_to(m, Ly, Ly.conv_snap, &Ly.conv_snap_n_bid, stream);
+    if (m.ple.enabled && m.ple.history && m.ple.conv_history) {
+        cudaMemcpyAsync(m.ple.conv_history, m.ple.history,
+                        (uint64_t) m.g.ple_n_hist() * (uint64_t) m.g.hc_dim() * 4, cudaMemcpyDeviceToDevice, cs);
+        m.ple.conv_prev[0] = m.ple.prev[0];
+        m.ple.conv_prev[1] = m.ple.prev[1];
+    }
+}
+
+void qwen4_conv_restore(Qwen4Model& m, void* stream) {
+    cudaStream_t cs = (cudaStream_t) stream;
+    if (m.state_arena && m.conv_arena && m.state_arena_bytes)
+        cudaMemcpyAsync(m.state_arena, m.conv_arena, m.state_arena_bytes, cudaMemcpyDeviceToDevice, cs);
+    if (m.R && m.conv_r)
+        cudaMemcpyAsync(m.R, m.conv_r, (uint64_t) m.g.hc * (uint64_t) m.g.n_embd * 4, cudaMemcpyDeviceToDevice, cs);
+    for (Qwen4Layer& Ly : m.layers) qsa_layer_restore_from(m, Ly, Ly.conv_snap, Ly.conv_snap_n_bid, stream);
+    if (m.ple.enabled && m.ple.history && m.ple.conv_history) {
+        cudaMemcpyAsync(m.ple.history, m.ple.conv_history,
+                        (uint64_t) m.g.ple_n_hist() * (uint64_t) m.g.hc_dim() * 4, cudaMemcpyDeviceToDevice, cs);
+        m.ple.prev[0] = m.ple.conv_prev[0];
+        m.ple.prev[1] = m.ple.conv_prev[1];
+    }
 }
 
 void qwen4_restore(Qwen4Model& m, void* stream) {

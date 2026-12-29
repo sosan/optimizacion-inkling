@@ -39,6 +39,7 @@
 #include "ik2_qwen4_ple_table.hpp"
 #include "ik2_qwen4_sample.cuh"
 #include "ik2_qwen4_sample.hpp"
+#include "ik2_qwen4_serve.cuh"
 #include "ik2_version.hpp"
 #include "ik2_cvec.cuh"
 #include "ik2_bpe.hpp"
@@ -6900,6 +6901,45 @@ int main(int argc, char** argv) {
             }
             std::printf("maya-ik2: --check OK: los %d tensores que el cargador lee estan, con su forma y un tipo "
                         "legible; el fichero cargara en GPU\n", (int) g.n_layers);
+            return 0;
+        }
+        // EL CAMINO --serve.  El servidor (serve/server.py) escribe las peticiones en stdin y lee las
+        // respuestas en stdout; el motor se anuncia con READY.  El bucle esta en ik2_qwen4_serve.cu.
+        if (serve) {
+            ik2::qwen4::Qwen4Model Ms;
+            ik2::qwen4::Geometry gs;
+            std::string es;
+            ik2::qwen4::GgufMeta ms(*S.files[0]);
+            if (!ik2::qwen4::read_geometry(ms, gs, es)) die("qwen4exp: " + es);
+            Q4Src csrcs(S);
+            ik2::qwen4::LoadOptions os;
+            os.max_cells = ctx > 0 ? ctx : 4096;
+            os.batch_size = qwen4_batch;
+            os.head_fp16 = q4_head_fp16;
+            if (!ik2::qwen4::qwen4_load(csrcs, gs, os, Ms, es)) die("qwen4exp: " + es);
+            // los tokens de parada: el EOS del fichero y los que el usuario pase con --eos.  Sin esto
+            // el servidor no veria nunca el final de la respuesta.
+            {
+                std::vector<int32_t> stops;
+                if (const auto* e = ms.get("tokenizer.ggml.eos_token_id"); e && e->is_num())
+                    stops.push_back((int32_t) e->num());
+                for (int e2 : eos_ids) stops.push_back((int32_t) e2);
+                ik2::qwen4::qwen4_set_stop_ids(Ms, stops);
+                if (!q4_think_guard) {
+                    Ms.think.reset();
+                    Ms.guard_dirty = true;
+                }
+            }
+            ik2::qwen4::expert_int8_enable(q4_int8_experts);
+            ik2::qwen4::ServeOptions so;
+            so.ctx = ctx > 0 ? ctx : 4096;
+            so.slots = 1;
+            so.temperature = q4_temp;
+            so.top_p = q4_top_p;
+            so.top_k = q4_top_k;
+            so.seed = q4_seed;
+            so.max_new = gen > 0 ? gen : 64;
+            ik2::qwen4::qwen4_serve(Ms, gs, so);
             return 0;
         }
         ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,

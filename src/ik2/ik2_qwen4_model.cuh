@@ -81,6 +81,11 @@ struct Qwen4Layer {
     void* snap = nullptr;
     uint64_t snap_bytes = 0;
     int64_t snap_n_bid = 0;   ///< el n_bid que guardó el snapshot: las filas poolables de la copia están alrededor de él
+    // LA INSTANTANEA DE LA CONVERSACION: una copia aparte del estado del indexer, para el camino --serve.
+    // La de arriba es de la ronda especulativa, y esa ronda ocurre DURANTE la generacion: si las dos
+    // compartieran el buffer, la ronda la pisaria y la peticion siguiente no tendriaestado que reusing.
+    void* conv_snap = nullptr;
+    int64_t conv_snap_n_bid = 0;
     // the device allocations this layer owns, so they can be released
     std::vector<void*> owned;
 };
@@ -133,6 +138,11 @@ struct PleState {
     PleTable table;
     // la ventana del hash: los dos predecesores, el mas antiguo primero
     int32_t prev[2] = {-1, -1};
+    // LA INSTANTANEA DE LA CONVERSACION (el camino --serve): la historia de la conv y la ventana del
+    // hash, aparte de la copia de la ronda especulativa.  Sin esta copia, la peticion que sigue a otra
+    // no podria volver al final del prompt anterior.
+    void* conv_history = nullptr;
+    int32_t conv_prev[2] = {-1, -1};
     // ---- el estado de una ronda especulativa, para devolver el bloque atras
     // El lote del PLE avanza la historia de la conv y la ventana del hash UNA VEZ POR TOKEN (B de las dos).
     // Una ronda rechazada dejaria el bloque avanzando B pasos sin haberlo hecho el modelo, y los tokens
@@ -208,6 +218,8 @@ struct Qwen4Model {
     // the GDN layers' recurrent state, one arena for all of them
     void* state_arena = nullptr;
     void* state_shadow = nullptr;  ///< la copia del arena que usa el snapshot de una ronda especulativa
+    void* conv_arena = nullptr;    ///< la copia del arena para la cache de conversaciones (--serve)
+    void* conv_r = nullptr;        ///< idem, para la pila residual
     float* R_shadow = nullptr;     ///< la copia de la pila residual (el drafter MTP la relee tras el rollback)
     // ---- los taps del drafter DFlash2: la media de las hc streams de R en las capas que el pack declara.
     // Una fila por posicion: [cap][n_taps][n_embd].  Vacio si el modelo no trae la residual conectora.
@@ -372,6 +384,14 @@ inline const float* qwen4_batch_logits(const Qwen4Model& m, int t) {
 /// The snapshot is a COPY, not a journal: the batch is run and then either kept (all accepted) or undone
 /// (a partial acceptance) and re-run with the accepted tokens only.
 bool qwen4_snapshot(Qwen4Model& m, void* stream);
+
+/// LA INSTANTANEA DE LA CONVERSACION (el camino --serve): como `qwen4_snapshot`, pero en buffers aparte.
+/// La de `qwen4_snapshot` es de la ronda especulativa, que ocurre durante la generacion: sin una copia
+/// aparte, al final de la peticion el estado guardado seria el del final de la generacion y no el del
+/// final del prompt, que es lo que la peticion siguiente puede reusar.
+void qwen4_conv_snapshot(Qwen4Model& m, void* stream);
+/// Puts the state back where `qwen4_conv_snapshot` found it.
+void qwen4_conv_restore(Qwen4Model& m, void* stream);
 
 /// Puts the state back where `qwen4_snapshot` found it.
 void qwen4_restore(Qwen4Model& m, void* stream);

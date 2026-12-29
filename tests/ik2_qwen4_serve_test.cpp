@@ -1,0 +1,143 @@
+// EL CAMINO --serve DE LA RUTA QWEN4: el formato de la linea del protocolo y el reparto del prefijo
+// entre conversaciones.
+//
+// Las dos cosas son de host a proposito: el protocolo es texto y la cache de conversaciones es una
+// cuenta de tokens.  Lo que no se prueba aqui (el bucle del motor, la instantanea en la GPU) necesita
+// una GPU.
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#include "ik2_qwen4_serve.hpp"
+
+using ik2::qwen4::ConvCache;
+using ik2::qwen4::ServeRequest;
+
+static int g_fail = 0;
+
+static void check(bool ok, const std::string& what) {
+    if (!ok) {
+        std::printf("FAIL %s\n", what.c_str());
+        ++g_fail;
+    }
+}
+
+static void check_eq(long long got, long long want, const std::string& what) {
+    if (got != want) {
+        std::printf("FAIL %s: %lld, wanted %lld\n", what.c_str(), got, want);
+        ++g_fail;
+    }
+}
+
+// ---- EL FORMATO DE LA LINEA ----
+
+static void test_gen_line() {
+    ServeRequest r;
+    std::string err;
+    // la forma que escribe serve/server.py
+    check(ik2::qwen4::parse_serve_gen("GEN 64 temperature=0.7 top_p=0.95 seed=1 1,2,3", r, err),
+          "a plain GEN line parses: " + err);
+    check_eq(r.p.max_new, 64, "max_new");
+    check(r.p.temperature > 0.69 && r.p.temperature < 0.71, "temperature");
+    check(r.p.top_p > 0.94 && r.p.top_p < 0.96, "top_p");
+    check_eq(r.p.seed, 1, "seed");
+    check_eq((long long) r.ids.size(), 3, "the token count");
+    check_eq(r.ids[0], 1, "the first token");
+    check_eq(r.ids[2], 3, "the last token");
+
+    // sin claves: solo el numero y los ids
+    check(ik2::qwen4::parse_serve_gen("GEN 8 10,11", r, err), "a GEN line without keys parses: " + err);
+    check_eq(r.p.max_new, 8, "max_new without keys");
+    check_eq((long long) r.ids.size(), 2, "the token count without keys");
+
+    // una clave que no se conoce se ignora (el servidor las manda para el motor que las tiene)
+    check(ik2::qwen4::parse_serve_gen("GEN 4 think_budget=1024 think_end=2048 cvec=1 7", r, err),
+          "an unknown key is ignored: " + err);
+    check_eq((long long) r.ids.size(), 1, "the token count with unknown keys");
+
+    // los valores por defecto
+    check(ik2::qwen4::parse_serve_gen("GEN 4 7", r, err), "a GEN line with one token parses: " + err);
+    check(r.p.temperature > 0.0, "the default temperature is not zero");
+
+    // el greedy del servidor: temperature=0
+    check(ik2::qwen4::parse_serve_gen("GEN 4 temperature=0.0 7", r, err), "temperature=0 parses: " + err);
+    check(r.p.temperature == 0.0, "temperature=0 is greedy");
+
+    // los fallos
+    check(!ik2::qwen4::parse_serve_gen("PP 4 1,2", r, err), "a PP line is not a GEN");
+    check(!ik2::qwen4::parse_serve_gen("GEN", r, err), "a GEN with no count fails");
+    check(!ik2::qwen4::parse_serve_gen("GEN abc 1,2", r, err), "a bad count fails");
+    check(!ik2::qwen4::parse_serve_gen("GEN 4 1,2", r, err) == false, "a good line still parses");
+    check(!ik2::qwen4::parse_serve_gen("GEN 4 temperature=abc 1,2", r, err), "a bad temperature fails");
+    check(!ik2::qwen4::parse_serve_gen("GEN 4 seed=x 1,2", r, err), "a bad seed fails");
+    check(!ik2::qwen4::parse_serve_gen("GEN 4 1,,2", r, err), "an empty id fails");
+    check(!ik2::qwen4::parse_serve_gen("GEN 4 1,x", r, err), "a bad id fails");
+    check(!ik2::qwen4::parse_serve_gen("GEN 4", r, err), "a GEN with no tokens fails");
+    check(!ik2::qwen4::parse_serve_gen("", r, err), "an empty line fails");
+}
+
+// ---- LA CACHE DE CONVERSACIONES ----
+
+static void test_conv_cache() {
+    ConvCache c;
+    c.set_slots(2);
+
+    // sin historial, no hay nada que reusar
+    ConvCache::Match m = c.match({1, 2, 3});
+    check_eq(m.slot, -1, "an empty cache has no slot");
+    check_eq(m.common, 0, "an empty cache has no common prefix");
+
+    // una conversacion: el prompt de 5 tokens
+    c.commit(0, {1, 2, 3, 4, 5});
+    check_eq(c.snap_pos(0), 5, "the snapshot is at the end of the prompt");
+
+    // una peticion que empieza igual: el prefijo comun es 3
+    m = c.match({1, 2, 3, 9, 9});
+    check_eq(m.slot, 0, "the slot with the prefix");
+    check_eq(m.common, 3, "the common prefix");
+
+    // la instantanea (pos 5) pasa del prefijo comun (3): el estado ya no vale, se empieza de cero
+    check_eq(c.reuse_from(m.slot, m.common), -1, "a snapshot past the common prefix is not usable");
+
+    // una peticion que EXTIENDE el prompt: el prefijo comun es 5, y la instantanea esta en 5 -> se reusa
+    m = c.match({1, 2, 3, 4, 5, 6, 7});
+    check_eq(m.common, 5, "the common prefix of an extension");
+    check_eq(c.reuse_from(m.slot, m.common), 5, "the snapshot at the common prefix is usable");
+
+    // un prompt totalmente distinto: no hay prefijo
+    m = c.match({9, 9, 9});
+    check_eq(m.common, 0, "no common prefix");
+    check_eq(c.reuse_from(m.slot, m.common), -1, "nothing to reuse without a common prefix");
+
+    // dos ranuras: la que mas coincide gana
+    c.commit(1, {7, 7, 1, 2});
+    m = c.match({7, 7, 1, 2, 3});
+    check_eq(m.slot, 1, "the slot with the longest prefix");
+    check_eq(m.common, 4, "the common prefix of the second slot");
+
+    // el prompt mas corto que el historial: el prefijo comun es el prompt entero
+    m = c.match({1, 2});
+    check_eq(m.common, 2, "a shorter request matches its whole length");
+    check_eq(c.reuse_from(m.slot, m.common), -1, "the snapshot is past the common prefix");
+
+    // EL DESEMPATE.  Dos ranuras con el mismo prefijo comun: gana la primera (la regla es estable, no
+    // depende del orden en que se miren).  Sin esto, un `>=` en vez de `>` en el reparto pasaria
+    // desapercibido: las dos ranuras darian la misma longitud y el choix dependeria de cual se mirase
+    // despues.
+    // slot 0 = {1,2,3,4,5} y slot 1 = {1,2,9,9}: con {1,2} las dos coinciden en 2 tokens.
+    c.commit(1, {1, 2, 9, 9});
+    m = c.match({1, 2});
+    check_eq(m.common, 2, "the tied common prefix");
+    check_eq(m.slot, 0, "the first slot wins the tie");
+}
+
+int main() {
+    test_gen_line();
+    test_conv_cache();
+    if (g_fail) {
+        std::printf("%d checks failed\n", g_fail);
+        return 1;
+    }
+    std::printf("ok\n");
+    return 0;
+}
