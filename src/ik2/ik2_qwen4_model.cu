@@ -1,5 +1,6 @@
 // src/ik2/ik2_qwen4_model.cu - the qwen4exp model: the weights on the device, the states and the sequence.
 #include "ik2_qwen4_model.cuh"
+#include "ik2_qwen4_guard.cuh"
 
 #include <algorithm>
 #include <cstdio>
@@ -25,6 +26,38 @@
 #include "strata/kernels/rope.hpp"
 
 namespace ik2::qwen4 {
+
+/// EL GUARDIAN DE LOS LOGITS, EN EL MODELO.
+///
+/// `guard_sync` sube el sesgo al dispositivo, con el veto del bloque de pensamiento aplicado encima del
+/// sesgo del usuario.  `guard_apply` lo suma a los logits, DESPUES de la cabeza.
+///
+/// POR QUE DOS PASOS.  El sesgo son 248320 floats (casi 1 MiB): subirlo en cada token seria una copia de
+/// 1 MiB por token, que es mas caro que el propio veto.  Asi que el veto se sube SOLO cuando el estado
+/// del bloque cambia (que pasa una vez por bloque de pensamiento), y `guard_apply` solo suma.
+void guard_sync(Qwen4Model& m, void* stream) {
+    if (m.guard_dirty && m.bias_dev && m.g.n_vocab > 0) {
+        // el sesgo del usuario, y encima el veto: mientras el bloque de pensamiento esta abierto, los
+        // tokens de parada no pueden salir.
+        std::vector<float> v = m.bias.values;
+        if (v.size() != (size_t) m.g.n_vocab) v.assign((size_t) m.g.n_vocab, 0.0f);
+        if (m.think.thinking) {
+            for (int32_t id : m.stop_ids) {
+                if (id >= 0 && (size_t) id < v.size()) v[(size_t) id] = kLogitBan;
+            }
+        }
+        cudaMemcpyAsync(m.bias_dev, v.data(), (size_t) m.g.n_vocab * 4, cudaMemcpyHostToDevice,
+                        (cudaStream_t) stream);
+        m.guard_dirty = false;
+    }
+}
+
+/// Sums the bias into the logits.  `rows` rows of `n_vocab` each.
+void guard_apply(Qwen4Model& m, float* logits, int rows, void* stream) {
+    if (!m.bias_dev || m.g.n_vocab <= 0 || rows <= 0 || !logits) return;
+    guard_sync(m, stream);
+    guard_add_bias(m.bias_dev, (int) m.g.n_vocab, logits, rows, (int64_t) m.g.n_vocab, stream);
+}
 
 namespace {
 
@@ -1133,6 +1166,22 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
         m.owned.push_back(m.h);
         m.owned.push_back(m.h16);
         m.owned.push_back(m.logits);
+        // EL SESGO DEL GUARDIAN: un vector del vocabulario (casi 1 MiB).  Se reserva siempre, aunque no haya
+        // sesgo: asi el veto del bloque de pensamiento puede activarse en cualquier momento sin tener que
+        // reservar en caliente.
+        if (cudaMalloc(&m.bias_dev, (uint64_t) g.n_vocab * 4) != cudaSuccess) {
+            err = "the logit guard's bias buffer could not be allocated";
+            return false;
+        }
+        m.owned.push_back(m.bias_dev);
+        // el sesgo arranca en cero (el veto lo pone cuando toca)
+        {
+            std::vector<float> zeros((size_t) g.n_vocab, 0.0f);
+            cudaMemcpy(m.bias_dev, zeros.data(), (size_t) g.n_vocab * 4, cudaMemcpyHostToDevice);
+        }
+        m.bias.vocab = (int) g.n_vocab;
+        m.bias.values.assign((size_t) g.n_vocab, 0.0f);
+        m.guard_dirty = false;
         // los buffers del bloque MTP: su pila, su activacion, el concat del join y sus logits
         if (m.has_mtp) {
             const uint64_t nb = (uint64_t) g.n_embd, nh = (uint64_t) g.hc_dim();
@@ -1268,6 +1317,27 @@ bool qwen4_ple_open(Qwen4Model& m, const std::string& path, std::string& err) {
     m.ple.enabled = true;
     return true;
 }
+
+bool qwen4_set_logit_bias(Qwen4Model& m, const std::string& text, std::string& err) {
+    LogitBias b;
+    if (!parse_logit_bias(text, (int) m.g.n_vocab, b, err)) return false;
+    m.bias = std::move(b);
+    m.guard_dirty = true;
+    return true;
+}
+
+void qwen4_set_stop_ids(Qwen4Model& m, const std::vector<int32_t>& ids) {
+    m.stop_ids = ids;
+    m.guard_dirty = true;
+}
+
+bool qwen4_guard_feed(Qwen4Model& m, const std::string& text) {
+    if (!m.think.feed(text)) return false;
+    m.guard_dirty = true;
+    return true;
+}
+
+bool qwen4_thinking(const Qwen4Model& m) { return m.think.thinking; }
 
 void qwen4_free(Qwen4Model& m) {
     if (m.blas) {
@@ -1605,6 +1675,9 @@ void qwen4_decode(Qwen4Model& m, int token, int64_t pos, void* stream) {
     }
     strata::kernels::f32_to_f16_bulk(m.h, m.h16, m.g.n_embd, stream);
     head::project(m.head_view(), m.blas, m.h16, 1, m.logits, (int64_t) m.g.n_vocab, stream);
+    // EL SESGO, DESPUES DE LA CABEZA.  Antes de la cabeza no sesgaria nada (la cabeza lo mezclaría con todo
+    // lo demas) y despues del muestreo ya no habria nada que sesgar.
+    guard_apply(m, m.logits, 1, stream);
 }
 
 // EL LOTE, Y SI SOLO HACE FALTA LA ULTIMA FILA.
@@ -1755,9 +1828,11 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
         strata::kernels::set_last_stage("cabeza (la ultima fila)");
         head::project(m.head_view(), m.blas, m.batch.h16 + (size_t) (B - 1) * (size_t) ne, 1, m.last_logits,
                       (int64_t) m.g.n_vocab, stream);
+        guard_apply(m, m.last_logits, 1, stream);
     } else {
         strata::kernels::set_last_stage("cabeza (el lote entero)");
         head::project(m.head_view(), m.blas, m.batch.h16, B, m.logits_batch, (int64_t) m.g.n_vocab, stream);
+        guard_apply(m, m.logits_batch, B, stream);
     }
 }
 

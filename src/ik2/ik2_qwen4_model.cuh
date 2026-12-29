@@ -37,6 +37,7 @@ typedef struct cublasContext* cublasHandle_t;
 #include "ik2_head_proj.hpp"
 #include "ik2_qwen4_batch.cuh"
 #include "ik2_qwen4_bind.cuh"
+#include "ik2_qwen4_guard.hpp"
 #include "ik2_qwen4_layer.cuh"
 #include "ik2_qwen4_ple_table.hpp"
 #include "ik2_qwen4_state.cuh"
@@ -188,6 +189,19 @@ struct Qwen4Model {
     float* logits_batch = nullptr;  ///< (batch_size, n_vocab) los logits de cada fila del lote
     int64_t batch_size = 0;      ///< los tokens que un lote lleva (el scratch está tallado para esto)
     float* last_logits = nullptr;  ///< (n_vocab) los logits de la ÚLTIMA fila del lote: los del prompt
+    // ---- EL GUARDIAN DE LOS LOGITS: el sesgo por token y el veto del bloque de pensamiento.
+    //
+    // `bias` es el sesgo del HOST (la fuente); `bias_dev` su imagen en el dispositivo, que es la que
+    // kernel lee.  `think` lleva el estado del bloque de pensamiento: mientras esta abierto, los tokens de
+    // parada estan vetados (su sesgo pasa a -infinito) y el modelo no se corta a mitad del razonamiento.
+    //
+    // El veto se SUBE al dispositivo cuando el estado cambia, no en cada token: el sesgo son 248320 floats
+    // y subirlos en cada token seria una copia de 1 MiB por token.
+    LogitBias bias;              ///< el sesgo del host
+    float* bias_dev = nullptr;   ///< (n_vocab) su imagen en el dispositivo
+    ThinkGuard think;            ///< el estado del bloque de pensamiento
+    std::vector<int32_t> stop_ids;  ///< los ids que paran la generacion (el EOS y los de parada)
+    bool guard_dirty = false;    ///< el sesgo del dispositivo no esta al dia (el veto cambio)
     // the scratch (one layer's worth: the layers run in turn, so one scratch serves them all)
     LayerScratch scratch;
     // the GDN layers' recurrent state, one arena for all of them
@@ -240,6 +254,25 @@ bool qwen4_load(const TensorSource& src, const Geometry& g, const LoadOptions& o
 
 /// Releases every allocation the model owns.
 void qwen4_free(Qwen4Model& m);
+
+/// EL GUARDIAN DE LOS LOGITS, DESDE FUERA.
+///
+/// El sesgo se aplica DESPUES de la cabeza y ANTES del muestreo, en los logits de cada fila.
+///
+/// `qwen4_set_logit_bias` parsea el texto del sesgo ("id:valor, id:valor"; un valor por debajo del veto
+/// banea el token) y lo deja listo para el siguiente token.
+bool qwen4_set_logit_bias(Qwen4Model& m, const std::string& text, std::string& err);
+
+/// Los ids que paran la generacion (el EOS y los de parada).  Mientras el bloque de pensamiento esta
+/// abierto, estos ids estan vetados.
+void qwen4_set_stop_ids(Qwen4Model& m, const std::vector<int32_t>& ids);
+
+/// Le pasa al guardian el texto recien generado.  Devuelve true si el estado del bloque cambio (y entonces
+/// el veto hay que volver a subir al dispositivo, que hace el propio modelo al siguiente token).
+bool qwen4_guard_feed(Qwen4Model& m, const std::string& text);
+
+/// Si el bloque de pensamiento esta abierto ahora mismo.
+bool qwen4_thinking(const Qwen4Model& m);
 
 /// Opens the PLE's n-gram table and turns the block on.  The table is a GGUF with one tensor
 /// (`per_layer_token_embd.weight`), it is mmapped (so it costs 0 VRAM and only the touched pages of RAM),

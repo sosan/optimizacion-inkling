@@ -385,6 +385,16 @@ target_include_directories(ik2_qwen4_guard_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
 add_test(NAME ik2_qwen4_guard_test COMMAND ik2_qwen4_guard_test)
 
+# The LOGIT GUARD: the per-token bias, the think block's veto and the streaming detokenizer.  The host
+# half of the guard is pure arithmetic, so it is checked here without a GPU; the source inspection pins
+# that the bias lands AFTER the head (before it, the head mixes it with everything else).
+add_executable(ik2_qwen4_logit_guard_test tests/ik2_qwen4_logit_guard_test.cpp)
+target_include_directories(ik2_qwen4_logit_guard_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+target_sources(ik2_qwen4_logit_guard_test PRIVATE src/ik2/ik2_qwen4_guard.cpp)
+add_test(NAME ik2_qwen4_logit_guard_test COMMAND ik2_qwen4_logit_guard_test
+  WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
 # The engine's identity line: it must carry the revision and the port version, so a run on a GPU box
 # can be tied to a commit.  Host-only C++, no CUDA / no GPU.
 add_executable(ik2_version_test tests/ik2_version_test.cpp)
@@ -516,4 +526,5 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_stage_test ik2_qwen4_launch_geom_test ik2_qwen4_ngram_golden_test
   ik2_qwen4_qsa_pages_test ik2_qwen4_router_ids_host_test
   ik2_qwen4_qsa_scratch_test ik2_qwen4_qsa_scratch_bytes_test
-  ik2_qwen4_scratch_alloc_test ik2_qwen4_plain_types_test)
+  ik2_qwen4_scratch_alloc_test ik2_qwen4_plain_types_test
+  ik2_qwen4_logit_guard_test)

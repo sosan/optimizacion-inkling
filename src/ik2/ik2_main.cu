@@ -6165,7 +6165,9 @@ void df2_embed(const int32_t* toks, int rows, float* out, void* stream) {
 static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int gen, int ctx,
                            const std::string& df2_pack, const std::string& cvec_path, int cvec_mode, int cvec_first,
                            int cvec_last, int batch_tokens, double temp, double top_p, int top_k,
-                           unsigned long long seed, const std::string& ple_gguf, bool head_fp16, bool no_mtp) {
+                           unsigned long long seed, const std::string& ple_gguf, bool head_fp16, bool no_mtp,
+                           bool text_out, bool think_guard, const std::string& bias_file,
+                           const std::vector<int>& eos, const strata::BpeTokenizer* tok) {
     // the geometry, from the file's own keys
     ik2::qwen4::GgufMeta meta(*S.files[0]);
     ik2::qwen4::Geometry g;
@@ -6234,6 +6236,39 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
 
     ik2::qwen4::qwen4_reset(M, nullptr);
     int64_t pos = 0;
+    // ---- EL GUARDIAN DE LOS LOGITS.
+    //
+    // LOS TOKENS DE PARADA.  El EOS del fichero (y los que el usuario pase con --eos) paran la generacion.
+    // El veto del bloque de pensamiento los aparta MIENTRAS se piensa: el prompt de Qwen4 termina en la
+    // marca de apertura, asi que sin el veto un modelo que razonamiento largo se cortaria en su primer
+    // EOS, que es justo el token que cierra el bloque de razonamiento.
+    {
+        std::vector<int32_t> stops;
+        if (const auto* e = meta.get("tokenizer.ggml.eos_token_id"); e && e->is_num())
+            stops.push_back((int32_t) e->num());
+        for (int e2 : eos) stops.push_back((int32_t) e2);
+        ik2::qwen4::qwen4_set_stop_ids(M, stops);
+        if (!think_guard) {
+            // el veto apagado: los tokens de parada vuelven a estar disponibles
+            M.think.reset();
+            M.guard_dirty = true;
+        }
+        std::printf("maya-ik2: el guardian: %zu tokens de parada, el veto del bloque de pensamiento %s\n",
+                    stops.size(), think_guard ? "activo" : "apagado");
+    }
+    // EL SESGO POR TOKEN: un fichero con "id:valor, id:valor".  Un valor por debajo del veto banea el
+    // token.
+    if (!bias_file.empty()) {
+        std::FILE* bf = std::fopen(bias_file.c_str(), "rb");
+        if (!bf) die("logit bias: " + bias_file + " no se puede abrir");
+        std::string text;
+        char buf[4096];
+        size_t n;
+        while ((n = std::fread(buf, 1, sizeof buf, bf)) > 0) text.append(buf, n);
+        std::fclose(bf);
+        if (!ik2::qwen4::qwen4_set_logit_bias(M, text, err)) die("logit bias: " + err);
+        std::printf("maya-ik2: el sesgo por token se carga de %s\n", bias_file.c_str());
+    }
     // EL PROMPT, EN TROZOS.  El camino de un token era el unico que habia, y un prompt de quinientos tokens
     // eran quinientos pasos: con cada paso el modelo entero leido por PCIe.  El prefill recorre el mismo
     // forward en lote, en trozos de `batch_size`, y solo calcula la cabeza de la ultima fila.
@@ -6320,7 +6355,46 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         return ik2::qwen4::sample_token(cs, samp, rng);
     };
 
-    while (emitted < gen && pos < cap) {
+    // EL TEXTO Y LOS TOKENS DE PARADA.
+    //
+    // EL TEXTO.  El tokenizer del propio fichero convierte los ids en su texto.  Un token puede ser medio
+    // caracter UTF-8, asi que el texto se ACUMULA (TextStream) y solo se imprime lo que ya es un caracter
+    // entero: imprimir medio caracter sale un caracter roto en la terminal.
+    //
+    // LOS TOKENS DE PARADA.  El EOS (y los que el usuario pase con --eos) cortan la generacion.  Mientras
+    // el bloque de pensamiento esta abierto estan VETADOS (el sesgo los saca del juego), asi que el modelo
+    // llega a su respuesta antes de cortar.
+    ik2::qwen4::TextStream tstream;
+    auto detok = [&](int token) -> std::string {
+        if (!tok) return std::string();
+        std::vector<int32_t> ids{(int32_t) token};
+        std::string s;
+        if (!tok->decode(ids, s, nullptr)) return std::string();
+        return s;
+    };
+    auto is_stop = [&](int token) -> bool {
+        for (int32_t id : M.stop_ids)
+            if (id == token) return true;
+        return false;
+    };
+    bool stopped = false;
+    // EMITIR UN TOKEN: lo imprime, le pasa su texto al guardian (que puede abrir o cerrar el bloque de
+    // pensamiento) y dice si es un token de parada.
+    auto emit = [&](int token) {
+        ++emitted;
+        const std::string piece = detok(token);
+        if (text_out) {
+            const std::string printable = tstream.push(piece);
+            std::fwrite(printable.data(), 1, printable.size(), stdout);
+        } else {
+            std::printf("%d ", token);
+        }
+        // el guardian ve el texto recien generado: si el bloque se abre o se cierra, el veto cambia
+        if (!piece.empty()) ik2::qwen4::qwen4_guard_feed(M, piece);
+        if (is_stop(token)) stopped = true;
+    };
+
+    while (emitted < gen && pos < cap && !stopped) {
         cudaMemcpy(logits.data(), M.logits, (size_t) g.n_vocab * 4, cudaMemcpyDeviceToHost);
         if (emitted == 0) {
             // DIAGNOSTICO DEL PRIMER PASO.  El argmax sale 0 cuando los logits son planos (todos iguales) o
@@ -6486,11 +6560,9 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                     const float* acc_taps = M.taps + (size_t) (pos % M.taps_cap) * (size_t) M.n_taps *
                                             (size_t) g.n_embd;
                     if (!drafter.context(acc_taps, n + 1, pos, nullptr, err)) die("dflash2: " + err);
-                    std::printf("%d ", chunk[0]);
-                    ++emitted;
+                    emit(chunk[0]);
                     for (int d = 0; d < n; ++d) {
-                        std::printf("%d ", drafts[(size_t) d]);
-                        ++emitted;
+                        emit(drafts[(size_t) d]);
                         ++df2_accepted;
                     }
                     pos += n + 1;
@@ -6499,8 +6571,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         }
         strata::kernels::set_last_stage("decode (un token)");
         ik2::qwen4::qwen4_decode(M, best, pos++, nullptr);
-        std::printf("%d ", best);
-        ++emitted;
+        emit(best);
 
         // ---- EL MTP: su ronda va aqui, DESPUES del decode del target, porque el bloque procesa un token
         // con la pila del target en la posicion de ESE token - que es la que el decode acaba de dejar.
@@ -6508,7 +6579,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         // La cadena propone D1 (la posicion siguiente), D2, D3...; el target los verifica en un solo
         // lote.  La primera comparacion es GRATIS: la prediccion del target para la posicion siguiente
         // son sus propios logits (los del decode que acabamos de hacer).
-        if (use_mtp && pos + 1 <= cap) {
+        if (use_mtp && pos + 1 <= cap && !stopped) {
             ++mtp_total;
             const int depth = (int) ik2::qwen4::kMtpDepth;
             if (pos + depth <= cap) {
@@ -6562,8 +6633,7 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                     ik2::qwen4::qwen4_decode_batch(M, drafts.data(), n, pos, nullptr);
                     cudaDeviceSynchronize();
                     for (int d = 0; d < n; ++d) {
-                        std::printf("%d ", drafts[(size_t) d]);
-                        ++emitted;
+                        emit(drafts[(size_t) d]);
                         ++mtp_accepted;
                     }
                     pos += n;
@@ -6580,7 +6650,17 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
         std::printf("\nmaya-ik2: dflash2 propuso %d tokens, el target acepto %d\n", df2_total, df2_accepted);
     if (use_mtp)
         std::printf("\nmaya-ik2: el bloque MTP propuso %d tokens, el target acepto %d\n", mtp_total, mtp_accepted);
-    std::printf("\nprompt: %zu tokens; %d generated\n", prompt.size(), gen);
+    // EL TEXTO, si se pidio: lo que quedo a medias (un caracter UTF-8 partido al final) sale igual, que es
+    // el final del texto.
+    if (text_out) {
+        std::fwrite(tstream.pending.data(), 1, tstream.pending.size(), stdout);
+        std::printf("\n");
+        std::fflush(stdout);
+    }
+    // EL CONTEO REAL: `emitted`, no `gen`.  Con el veto del bloque de pensamiento la generacion puede
+    // parar antes (el token de parada), y decir "16 generated" cuando se han generado 9 es mentira.
+    std::printf("\nprompt: %zu tokens; %d generated%s\n", prompt.size(), emitted,
+                stopped ? " (parada en un token de parada)" : "");
     if (samp_scratch) cudaFree(samp_scratch);
     if (samp_out) cudaFree(samp_out);
     ik2::qwen4::qwen4_free(M);
@@ -6615,6 +6695,9 @@ int main(int argc, char** argv) {
     bool q4_head_fp16 = false;  // --head-fp16: la cabeza entera en FP16 (970 MiB) en vez de por franjas (414 MiB)
     bool q4_check = false;      // --check: guard + geometria + bind, sin tocar CUDA (dice si el fichero cargara)
     bool q4_no_mtp = false;     // --no-mtp: apaga el bloque MTP (aisla el target del drafter)
+    bool q4_text = false;       // --text: imprime el texto detokenizado, no los ids
+    bool q4_think_guard = true; // --think-guard off: no veta los tokens de parada dentro del bloque de pensamiento
+    std::string q4_bias_file;   // --logit-bias FILE: el sesgo por token ("id:valor, id:valor")
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -6663,6 +6746,9 @@ int main(int argc, char** argv) {
         else if (a == "--head-fp16") q4_head_fp16 = true;   // la cabeza entera dequantizada, no por franjas
         else if (a == "--check") q4_check = true;           // guard + geometria + bind, sin CUDA
         else if (a == "--no-mtp") q4_no_mtp = true;          // el target solo: aislar el MTP del drafter
+        else if (a == "--text") q4_text = true;              // el texto detokenizado, no los ids
+        else if (a == "--think-guard") q4_think_guard = next() != "off";  // el veto del bloque de pensamiento
+        else if (a == "--logit-bias") q4_bias_file = next();  // el fichero con el sesgo por token
         else if (a == "--cvec-mode") cvec_mode = next() == "add" ? 1 : 0;   // project (0) | add (1)
         else if (a == "--cvec-layers") {                 // el rango de capas que sigue
             cvec_first = std::atoi(next().c_str());
@@ -6809,7 +6895,8 @@ int main(int argc, char** argv) {
             return 0;
         }
         ik2_qwen4_run(S, prompt, gen, ctx, df2_pack, cvec_path, cvec_mode, cvec_first, cvec_last, qwen4_batch,
-                      q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf, q4_head_fp16, q4_no_mtp);
+                      q4_temp, q4_top_p, q4_top_k, q4_seed, ple_gguf, q4_head_fp16, q4_no_mtp, q4_text,
+                      q4_think_guard, q4_bias_file, eos_ids, bpe.get());
         return 0;
     }
     const std::string a = "inkling2.";
