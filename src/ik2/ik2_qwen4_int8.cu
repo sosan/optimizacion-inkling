@@ -71,12 +71,14 @@ __global__ void quant_rows_i8_kernel(const uint16_t* __restrict__ x, int8_t* __r
     __syncthreads();
     const float mx_all = sred[0];
 
-    // la escala: una potencia de dos.  `mx < 2^e`, asi que `mx * 2^(7-e) < 128` y el valor cabe en un
-    // entero de ocho bits con signo.
-    int e = 0;
-    frexpf(mx_all, &e);
-    const float inv = ldexpf(1.0f, 7 - e);
-    const float scale = ldexpf(1.0f, e - 7);
+    // LA ESCALA.  El maximo de la fila dividido entre 127: el valor mayor cae justo en 127 y se usan los
+    // ocho bits.  Una escala en potencia de dos (que hacia el producto exacto) deja el maximo en [64, 128) y
+    // llega a desperdiciar un bit entero: el error de la cuantizacion se duplica.
+    //
+    // La fila de ceros es el caso degenerado: escala 1 y activacion de ceros (el producto sale cero, que es
+    // lo que toca).
+    const float inv = (mx_all > 0.0f) ? (127.0f / mx_all) : 0.0f;
+    const float scale = (mx_all > 0.0f) ? (mx_all / 127.0f) : 1.0f;
     if (threadIdx.x == 0) xscale[t] = scale;
 
     for (int k = threadIdx.x; k < K; k += blockDim.x) {

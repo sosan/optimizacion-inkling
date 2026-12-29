@@ -342,9 +342,11 @@ cortaba ahí y nunca llegaba a la respuesta.  Ahora la generación **se detiene 
 (el EOS del fichero, o los que se pasen con `--eos`), y el veto aparta ese token *mientras se piensa*.
 
 **El camino int8.**  Los pesos son **exactos** (el valor int8 por su escala es bit a bit el valor FP16; lo
-comprueba `ik2_iq_int8_test` en el host).  Lo que se cuantiza a ocho bits es la **activación**, con una
-escala que es una potencia de dos: alrededor del 1 % de error relativo, muy por debajo del error de los
-pesos de dos bits.  Aun así los dos caminos **no dan el mismo número**, así que:
+comprueba `ik2_iq_int8_test` en el host).  Lo que se cuantiza a ocho bits es la **activación**, con la
+escala del máximo de la fila dividido entre 127: alrededor del **0.7 %** de error típico (el 2.7 % es el
+peor de 256 casos medidos), muy por debajo del error de los pesos de dos bits.  El algoritmo del kernel
+también está comprobado sin GPU (`ik2_qwen4_int8_ref_test` lo emula en la CPU y su resultado coincide con
+la referencia ideal hasta el redondeo de float).  Aun así los dos caminos **no dan el mismo número**, así que:
 
 ```bash
 # el camino de siempre (el de FP16)

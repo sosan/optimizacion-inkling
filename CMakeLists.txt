@@ -395,6 +395,14 @@ add_test(NAME ik2_qwen4_guard_test COMMAND ik2_qwen4_guard_test)
 # stays OFF by default, so the engine's numbers do not change without being asked.
 # The batch size of the prefill, chosen by the free VRAM: the scratch grows linearly with the chunk (the
 # QSA's gathered cells are one per token), so the chunk is a memory question, not a number.
+# The int8 kernel's ALGORITHM, emulated on the host: the same sub-block mapping, the same scales, the same
+# dp4a and the same warp reduction.  It cannot run the CUDA, but it can prove that the kernel multiplies the
+# right weights by the right activations (and that the error is the activation's quantization, not a bug).
+add_executable(ik2_qwen4_int8_ref_test tests/ik2_qwen4_int8_ref_test.cpp)
+target_include_directories(ik2_qwen4_int8_ref_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_int8_ref_test COMMAND ik2_qwen4_int8_ref_test)
+
 add_executable(ik2_qwen4_batch_size_test tests/ik2_qwen4_batch_size_test.cpp)
 target_include_directories(ik2_qwen4_batch_size_test PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -551,4 +559,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_qsa_scratch_test ik2_qwen4_qsa_scratch_bytes_test
   ik2_qwen4_scratch_alloc_test ik2_qwen4_plain_types_test
   ik2_qwen4_logit_guard_test ik2_iq_int8_test ik2_qwen4_int8_experts_test
-  ik2_qwen4_batch_size_test)
+  ik2_qwen4_batch_size_test ik2_qwen4_int8_ref_test)

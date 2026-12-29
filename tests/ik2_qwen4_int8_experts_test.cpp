@@ -100,7 +100,8 @@ int main() {
         if (!cu.empty()) {
             check(cu.find("__dp4a") != std::string::npos, "la multiplicacion es dp4a");
             check(cu.find("__shfl_down_sync") != std::string::npos, "la reduccion del warp es un shuffle");
-            check(cu.find("ldexpf") != std::string::npos, "la escala de la activacion es una potencia de dos");
+            check(cu.find("127.0f / mx_all") != std::string::npos,
+                  "la escala de la activacion es el maximo de la fila dividido entre 127");
             check(cu.find("iq2xxs_sub32_i8") != std::string::npos, "el kernel decodifica IQ2_XXS");
             check(cu.find("iq3s_sub32_i8") != std::string::npos, "el kernel decodifica IQ3_S");
             // el byte de la activacion que se multiplica tiene que estar en el rango de int8
