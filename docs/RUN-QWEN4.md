@@ -9,14 +9,13 @@ secuencia va del contenedor vacio a la primera generacion.  Fija el tag y no lo 
 troceador tienen que ser del mismo commit.
 
 ```bash
-TAG=v0.5.7-qwen4-port-0d9b9415d
+TAG=v0.9.0-qwen4-port-15b34ea6440
 BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$TAG
 
 mkdir -p bin models
 wget -q -O bin/inkling-custom-engine   "$BASE/inkling-custom-engine-$TAG-linux"
 wget -q -O qwen4_split_gguf_min.py     "$BASE/qwen4_split_gguf_min.py"
 wget -q -O qwen4_merged.py             "$BASE/qwen4_merged.py"
-wget -q -O build-info.txt              "$BASE/build-info.txt"
 wget -q -O RUN-QWEN4.md                "$BASE/RUN-QWEN4.md"
 chmod +x bin/inkling-custom-engine
 
@@ -49,12 +48,12 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  15cf2070c trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
-# IK2_SYNC_EACH), el volcado de la capa 0 del lote SIEMPRE (sin variable) y la copia de los pesos a
-# device corregida (HostToDevice).
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.5.7-qwen4-port-0d9b9415d
+# Tag fijo: reproducible.  15b34ea6440 trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
+# IK2_SYNC_EACH), el volcado de la capa 0 del lote SIEMPRE (sin variable), la copia de los pesos a
+# device corregida (HostToDevice) y el camino --serve.
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.9.0-qwen4-port-15b34ea6440
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.5.7-qwen4-port-0d9b9415d-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.9.0-qwen4-port-15b34ea6440-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
