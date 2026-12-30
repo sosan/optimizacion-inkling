@@ -56,6 +56,11 @@ jobs:
       - name: Run ctest
         run: ctest --test-dir build-tests --output-on-failure
 
+      # The .cu files' HOST half compiles without nvcc: this catches the missing include and the
+      # wrong signature in seconds, before the six-minute CUDA build of the other job.
+      - name: Check the .cu files compile (host half)
+        run: python3 tools/ik2_host_syntax.py
+
   build-inkling:
     name: inkling-custom-engine Ubuntu CUDA ${{ inputs.cuda_arch }} (${{ github.ref_name }})
     runs-on: ubuntu-24.04

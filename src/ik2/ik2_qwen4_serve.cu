@@ -39,6 +39,9 @@
 #include "ik2_kernels.cuh"
 #include "ik2_qwen4_model.cuh"
 #include "ik2_qwen4_sample.hpp"
+// el lado de device del muestreo: `qwen4_topk_candidates` (los candidatos que se pesan) y
+// `cand_scratch` (el buffer que necesita).  El .hpp de arriba es la parte de host.
+#include "ik2_qwen4_sample.cuh"
 #include "ik2_qwen4_serve.cuh"
 
 namespace ik2::qwen4 {
