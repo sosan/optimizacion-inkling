@@ -38,7 +38,8 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get update
-          apt-get install -y build-essential cmake ninja-build git ca-certificates
+          # python3: lo usa tools/ik2_host_syntax.py (el chequeo de la mitad de host de los .cu).
+          apt-get install -y build-essential cmake ninja-build git ca-certificates python3
 
       - name: Checkout source
         uses: actions/checkout@v4
