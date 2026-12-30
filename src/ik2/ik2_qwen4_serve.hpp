@@ -15,9 +15,13 @@
 // LA RESPUESTA (lo que el motor escribe):
 //
 //     T <id>                       un token
-//     PP <leidos> <total> <reuso> <ms> <tok_s>   el progreso del prompt
-//     DONE <generados> <prompt_tokens> <prompt_ms> <decode_ms> <motivo>
+//     PP <leidos> <total> <ms> <tok_s> <reuso>   el progreso del prompt (por trozo)
+//     DONE <generados> <prompt_tokens> <prompt_ms> <decode_ms> <motivo> <aceptados> <ofrecidos> <reuso>
 //     ERR <mensaje>
+//
+// EL ORDEN DE LOS CAMPOS DEL PP LO FIJA EL SERVIDOR: lee leidos y total, y despues ms y tokens/s; el
+// reuso va AL FINAL.  En el DONE, los tres campos del final son los del panel del servidor: el drafter
+// (aqui no hay, asi que ceros) y cuantos tokens traia ya la cache de conversaciones.
 //
 // Y al arrancar, antes de leer la primera peticion:
 //
@@ -63,6 +67,22 @@ struct ServeRequest {
 /// Las claves que no se conocen se ignoran; las que se conocen pero estan mal son un error: un
 /// `temperature=abc` es mejor un error que un 0.8 en silencio.
 bool parse_serve_gen(const std::string& line, ServeRequest& out, std::string& err);
+
+/// LAS LINEAS DE RESPUESTA, en el orden de campos que las lee serve/server.py.  Estan aqui y no en
+/// el bucle (ik2_qwen4_serve.cu) porque son aritmetica de protocolo, no memoria: un campo fuera de
+/// sitio no da un fallo visible, da un numero mal en el panel del servidor, y eso lo puede comprobar
+/// un test de host sin GPU.
+///
+/// El PP: los tokens ya leidos, los del trozo entero, los milisegundos del prompt, los tokens/s y los
+/// tokens que la cache de conversaciones ya tenia.  El servidor lee leidos y total, luego ms y tokens/s,
+/// y el reuso AL FINAL.
+std::string serve_pp_line(int64_t done, int64_t total, double ms, double tok_s, int64_t reused);
+
+/// El DONE: los tokens generados, los del prompt, los milisegundos de cada uno, el motivo y los tres
+/// del panel del servidor: los aceptados y los ofrecidos del drafter (ceros: en el camino --serve no
+/// hay drafter) y los tokens del prompt que traia ya la cache.
+std::string serve_done_line(int generated, size_t prompt_tokens, double prompt_ms, double decode_ms,
+                            const char* reason, int64_t reused);
 
 /// LA CACHE DE CONVERSACIONES: los prompts de las peticiones anteriores y donde esta el estado.
 class ConvCache {

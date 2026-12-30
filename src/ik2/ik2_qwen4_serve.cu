@@ -28,12 +28,18 @@
 
 #include <cuda_runtime.h>
 
+#include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <cstdarg>
 #include <cstdio>
 #include <iostream>
+#include <mutex>
+#include <queue>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "ik2_kernels.cuh"
@@ -48,8 +54,74 @@ namespace ik2::qwen4 {
 
 namespace {
 
-/// La peticion que se esta atendiendo: el bucle la mira para saber si hay que pararla.
-bool g_stop_requested = false;
+/// Escribe una linea de respuesta.  El hilo de lectura y el de generacion escriben en stdout y sin
+/// esto dos lineas podrian entremezclarse.
+struct Out {
+    std::mutex& mtx;
+    void line(const char* fmt, ...) const {
+        std::lock_guard<std::mutex> lk(mtx);
+        va_list ap;
+        va_start(ap, fmt);
+        std::vfprintf(stdout, fmt, ap);
+        va_end(ap);
+        std::fputc('\n', stdout);
+        std::fflush(stdout);
+    }
+};
+
+/// EL HILO DE LECTURA.  El servidor pide que pare (STOP) o que se vaya a apagar (WRAP) MIENTRAS la
+/// peticion se esta atendiendo, y quien lee stdin no puede ser el bucle principal: estaria parado en
+/// el prefill o en la generacion y no veria la orden hasta el final.  Un hilo lee y despacha: las
+/// peticiones a una cola; las ordenes de parar, a una bandera.
+struct ServeCtl {
+    std::mutex mtx;
+    std::condition_variable cv;
+    std::queue<std::string> pending;   // las lineas de peticion, como llegaron
+    std::atomic<bool> stop{false};     // STOP / WRAP: acaba la peticion en curso
+    std::atomic<bool> quit{false};     // QUIT: sale del bucle
+};
+
+void serve_reader(ServeCtl& ctl) {
+    std::string line;
+    while (std::getline(std::cin, line)) {
+        if (line.empty()) continue;
+        if (line == "QUIT" || line.rfind("QUIT ", 0) == 0) {
+            ctl.quit = true;
+            return;
+        }
+        // WRAP: el servidor se esta apagando y la peticion que este atendiendose acaba en el siguiente
+        // token.  Para el bucle es lo mismo que un STOP: el servidor ya pidio el corte.
+        if (line == "STOP" || line.rfind("STOP ", 0) == 0 || line == "WRAP" || line.rfind("WRAP ", 0) == 0) {
+            ctl.stop = true;
+            continue;
+        }
+        {
+            std::lock_guard<std::mutex> lk(ctl.mtx);
+            ctl.pending.push(line);
+        }
+        ctl.cv.notify_one();
+    }
+    ctl.quit = true;
+    ctl.cv.notify_all();
+}
+
+/// El contexto del callback de progreso del prefill: desde cuando va y cuantos tokens de la cache de
+/// conversaciones ya se tenian.
+struct PrefillCtx {
+    Out out;
+    std::chrono::steady_clock::time_point t0;
+    int64_t reused = 0;
+};
+
+/// EL PP.  El servidor espera estas lineas mientras se lee un prompt largo: son sus keep-alives (sin
+/// ellas un prompt de 30 s no dice nada) y de aqui sale su panel de progreso.  Los campos van en el
+/// orden que las lee el servidor: leidos, total, ms, tokens/s y cuantos tokens ya se tenian.
+void prefill_progress(int64_t done, int64_t total, void* ctx) {
+    PrefillCtx* c = (PrefillCtx*) ctx;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - c->t0).count();
+    const double tok_s = ms > 0.0 ? (double) done / (ms / 1000.0) : 0.0;
+    c->out.line("%s", serve_pp_line(done, total, ms, tok_s, c->reused).c_str());
+}
 
 }  // namespace
 
@@ -98,31 +170,36 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
         return sample_token(cs, cfg, rng);
     };
 
+    // EL HILO DE LECTURA: quien lee stdin no puede ser este bucle, que se queda con el prefill y la
+    // generacion.  Este espera la siguiente peticion; el hilo ve las ordenes de parar.
+    ServeCtl ctl;
+    Out out{ctl.mtx};
+    std::thread reader(serve_reader, std::ref(ctl));
+
     std::string line;
-    while (std::getline(std::cin, line)) {
-        // ---- las lineas de control
-        if (line == "QUIT" || line.rfind("QUIT ", 0) == 0) break;
-        if (line == "STOP" || line.rfind("STOP ", 0) == 0) {
-            g_stop_requested = true;
-            continue;
+    while (true) {
+        {
+            std::unique_lock<std::mutex> lk(ctl.mtx);
+            ctl.cv.wait(lk, [&] { return !ctl.pending.empty() || ctl.quit; });
+            if (ctl.quit) break;
+            if (ctl.pending.empty()) break;
+            line = ctl.pending.front();
+            ctl.pending.pop();
         }
-        if (line.empty()) continue;
 
         ServeRequest req;
         std::string err;
         if (!parse_serve_gen(line, req, err)) {
             // una linea que no es una peticion no es un error del servidor (puede ser un comentario):
             // solo se responde cuando el problema esta en los DATOS de la peticion.
-            if (err != "not a GEN line") {
-                std::printf("ERR %s\n", err.c_str());
-                std::fflush(stdout);
-            }
+            if (err != "not a GEN line") out.line("ERR %s", err.c_str());
             continue;
         }
         if (req.p.max_new <= 0) req.p.max_new = opt.max_new;
         if (req.p.max_new > opt.max_new) req.p.max_new = opt.max_new;
 
-        g_stop_requested = false;
+        // el STOP de la peticion anterior ya no vale: este empieza de cero.
+        ctl.stop = false;
         const auto t_prompt0 = std::chrono::steady_clock::now();
 
         // ---- EL PREFIJO REUTILIZABLE.  La ranura cuyo historial comparte mas tokens con la peticion, y
@@ -138,9 +215,14 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
             qwen4_reset(m, nullptr);
         }
 
-        // ---- EL PREFILL.  El prompt entero, menos lo que ya estaba.
+        // ---- EL PREFILL.  El prompt entero, menos lo que ya estaba.  Con el progreso por trozo: un
+        // prompt largo dice algo mientras corre en vez de callarse (el servidor lo espera en silencio
+        // 10 s y las lineas PP son lo que renueva esa espera).
+        const int64_t reused = reuse > 0 ? reuse : 0;
+        PrefillCtx pctx{out, t_prompt0, reused};
         if (pos < (int64_t) req.ids.size()) {
-            qwen4_prefill(m, req.ids.data() + pos, (int64_t) req.ids.size() - pos, pos, nullptr);
+            qwen4_prefill(m, req.ids.data() + pos, (int64_t) req.ids.size() - pos, pos, nullptr, prefill_progress,
+                          &pctx);
         }
         // ---- LA INSTANTANEA DE LA CONVERSACION, al final del prompt (ANTES de generar: la generacion
         // tambien mueve el estado, y lo que la peticion siguiente puede reusar es el prompt).
@@ -149,10 +231,12 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
         const auto t_prompt1 = std::chrono::steady_clock::now();
 
         // ---- LA GENERACION.  Un token por paso: el primero sale de los logits que dejo el prefill.
+        // El STOP / WRAP del servidor se mira en cada token: el hilo de lectura los pone, y este bucle
+        // es el que estaria parado en la generacion si los viera el mismo bucle que lee stdin.
         int emitted = 0;
         const char* reason = "stop";
         for (; emitted < req.p.max_new; ++emitted) {
-            if (g_stop_requested) {
+            if (ctl.stop.load()) {
                 reason = "cancel";
                 break;
             }
@@ -168,8 +252,7 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
             for (int32_t id : m.stop_ids)
                 if (id == tok) stop_token = true;
             qwen4_decode(m, tok, pos++, nullptr);
-            std::printf("T %d\n", tok);
-            std::fflush(stdout);
+            out.line("T %d", tok);
             if (stop_token) {
                 reason = "stop";
                 ++emitted;
@@ -180,11 +263,14 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
         const double prompt_ms =
             std::chrono::duration<double, std::milli>(t_prompt1 - t_prompt0).count();
         const double decode_ms = std::chrono::duration<double, std::milli>(t_end - t_prompt1).count();
-        // EL DONE.  Los campos: los tokens generados, los del prompt, los milisegundos del prompt, los
-        // de la generacion y el motivo.  El servidor los cuenta para su panel.
-        std::printf("DONE %d %zu %.1f %.1f %s\n", emitted, req.ids.size(), prompt_ms, decode_ms, reason);
-        std::fflush(stdout);
+        // EL DONE.  Los campos, en el orden que los lee el servidor: los tokens generados, los del
+        // prompt, los milisegundos del prompt, los de la generacion y el motivo; y los tres que van
+        // despues: los aceptados y los ofrecidos del drafter (aqui no hay drafter, asi que ceros) y
+        // cuantos tokens del prompt traia ya la cache de conversaciones.
+        out.line("%s", serve_done_line(emitted, req.ids.size(), prompt_ms, decode_ms, reason, reused).c_str());
     }
+
+    reader.join();
 }
 
 }  // namespace ik2::qwen4

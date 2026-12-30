@@ -2005,7 +2005,8 @@ static void decode_batch_impl(Qwen4Model& m, const int* tokens, int B, int64_t p
 //
 // EL TROZO ES UNA SECUENCIA.  Los tokens ocupan las posiciones pos0, pos0+1, ... y el recurrence del GDN y
 // la cache de la QSA avanzan a lo largo del trozo: el trozo es una secuencia, no un conjunto.
-int64_t qwen4_prefill(Qwen4Model& m, const int* tokens, int64_t n_tokens, int64_t pos0, void* stream) {
+int64_t qwen4_prefill(Qwen4Model& m, const int* tokens, int64_t n_tokens, int64_t pos0, void* stream,
+                      PrefillProgress on, void* ctx) {
     if (!tokens || n_tokens <= 0) return 0;
     const int64_t B = m.batch_size;
     int64_t done = 0;
@@ -2022,6 +2023,7 @@ int64_t qwen4_prefill(Qwen4Model& m, const int* tokens, int64_t n_tokens, int64_
         else
             qwen4_decode_batch(m, tokens + done, (int) chunk, pos0 + done, stream);
         done += chunk;
+        if (on) on(done, n_tokens, ctx);
     }
     // LOS LOGITS DEL PROMPT.  La cabeza del prefill deja la ultima fila en `last_logits`; el bucle de
     // generacion los lee de `logits`, asi que se copian ahi.  (Un DeviceToDevice de 600 KB: nada.)

@@ -5,6 +5,7 @@
 // cuenta de tokens.  Lo que no se prueba aqui (el bucle del motor, la instantanea en la GPU) necesita
 // una GPU.
 #include <cstdio>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -131,8 +132,49 @@ static void test_conv_cache() {
     check_eq(m.slot, 0, "the first slot wins the tie");
 }
 
+// ---- LAS LINEAS DE RESPUESTA ----
+//
+// Lo que las fija no es este fichero: es serve/server.py, que lee cada campo por su posicion.  Un
+// campo fuera de sitio no da un fallo visible: da un numero mal en el panel del servidor (o una linea
+// que el servidor descarta).  Esto es lo que lo detecta sin GPU.
+static void test_response_lines() {
+    // EL PP.  El servidor (la rama de una conversacion) hace: f[1]=leidos, f[2]=total, f[3]=ms,
+    // f[4]=tokens/s y f[5]=reuso.  El reuso va AL FINAL: en el orden que parecia natural (leidos,
+    // total, reuso, ms, tok_s) el servidor pondria el reuso en los milisegundos.
+    const std::string pp = ik2::qwen4::serve_pp_line(128, 512, 3500.0, 36.6, 96);
+    check(pp == "PP 128 512 3500.0 36.6 96", "the PP line's fields: " + pp);
+
+    // EL DONE.  Los campos del servidor: generados, prompt_tokens, prompt_ms, decode_ms, motivo; y
+    // despues los tres del panel: los aceptados y los ofrecidos del drafter (aqui no hay, ceros) y
+    // los tokens que traia ya la cache.
+    const std::string done = ik2::qwen4::serve_done_line(17, 512, 3500.0, 900.5, "stop", 96);
+    check(done == "DONE 17 512 3500.0 900.5 stop 0 0 96", "the DONE line's fields: " + done);
+
+    // Y lo que el servidor DEBE poder sacar de cada una, leido como lo lee.
+    auto fields = [](const std::string& s) {
+        std::vector<std::string> f;
+        std::istringstream in(s);
+        std::string w;
+        while (in >> w) f.push_back(w);
+        return f;
+    };
+    const std::vector<std::string> pf = fields(pp);
+    check(pf.size() >= 6, "the PP line has the fields the server reads");
+    check(pf.size() >= 3 && std::stoll(pf[1]) == 128 && std::stoll(pf[2]) == 512,
+          "the server reads leidos y total del PP");
+    check(pf.size() >= 6 && std::stoll(pf[5]) == 96, "the server reads the PP's reuso from the end");
+
+    const std::vector<std::string> df = fields(done);
+    check(df.size() >= 9, "the DONE carries the panel's three fields");
+    check(df.size() >= 6 && std::stoll(df[1]) == 17 && std::stoll(df[2]) == 512 && df[5] == "stop",
+          "the server reads generated, prompt_tokens and finish from the DONE");
+    check(df.size() >= 9 && std::stoll(df[6]) == 0 && std::stoll(df[7]) == 0 && std::stoll(df[8]) == 96,
+          "and the drafter's ceros and the reuse");
+}
+
 int main() {
     test_gen_line();
+    test_response_lines();
     test_conv_cache();
     if (g_fail) {
         std::printf("%d checks failed\n", g_fail);

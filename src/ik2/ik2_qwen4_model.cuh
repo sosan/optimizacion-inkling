@@ -352,6 +352,12 @@ void qwen4_decode_batch(Qwen4Model& m, const int* tokens, int B, int64_t pos0, v
 /// the largest matrix in the model.
 void qwen4_decode_batch_last(Qwen4Model& m, const int* tokens, int B, int64_t pos0, void* stream);
 
+/// The progress of a prompt: called after each chunk has been read, with the tokens read so far and the
+/// whole chunk's length.  WHY IT EXISTS: a long prompt (tens of seconds on a big model) says nothing while
+/// it runs, and serve/server.py - the billion-context path - waits 10 s for the engine's lines.  The PP
+/// lines are what keeps that wait from expiring and what fills its prompt-progress display.
+typedef void (*PrefillProgress)(int64_t done, int64_t total, void* ctx);
+
 /// Runs a PROMPT: a whole sequence of tokens, in chunks of `m.batch_size`.
 ///
 /// The prompt is the one place where the tokens are NOT speculative: they all get committed.  So the
@@ -364,7 +370,10 @@ void qwen4_decode_batch_last(Qwen4Model& m, const int* tokens, int B, int64_t po
 ///
 /// Returns the number of tokens actually processed: the prompt can be longer than the KV cache's cells,
 /// and the part that does not fit is dropped (the caller decides whether that is an error).
-int64_t qwen4_prefill(Qwen4Model& m, const int* tokens, int64_t n_tokens, int64_t pos0, void* stream);
+///
+/// `on`/`ctx` are the progress callback and its context, both optional: the CLI path does not report.
+int64_t qwen4_prefill(Qwen4Model& m, const int* tokens, int64_t n_tokens, int64_t pos0, void* stream,
+                      PrefillProgress on = nullptr, void* ctx = nullptr);
 
 /// The logits of a batched forward: (B, n_vocab), row-major.
 inline const float* qwen4_batch_logits(const Qwen4Model& m, int t) {

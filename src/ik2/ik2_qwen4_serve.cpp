@@ -2,6 +2,7 @@
 // Sin CUDA a proposito: el test de host la enlaza tal cual.
 #include "ik2_qwen4_serve.hpp"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 
@@ -201,6 +202,21 @@ const std::vector<int>& ConvCache::hist(int slot) const {
     static const std::vector<int> empty;
     if (slot < 0 || slot >= (int) m_slots.size()) return empty;
     return m_slots[(size_t) slot].hist;
+}
+
+std::string serve_pp_line(int64_t done, int64_t total, double ms, double tok_s, int64_t reused) {
+    char buf[160];
+    std::snprintf(buf, sizeof buf, "PP %lld %lld %.1f %.1f %lld", (long long) done, (long long) total, ms, tok_s,
+                  (long long) reused);
+    return std::string(buf);
+}
+
+std::string serve_done_line(int generated, size_t prompt_tokens, double prompt_ms, double decode_ms,
+                            const char* reason, int64_t reused) {
+    char buf[256];
+    std::snprintf(buf, sizeof buf, "DONE %d %zu %.1f %.1f %s 0 0 %lld", generated, prompt_tokens, prompt_ms,
+                  decode_ms, reason ? reason : "", (long long) reused);
+    return std::string(buf);
 }
 
 }  // namespace ik2::qwen4
