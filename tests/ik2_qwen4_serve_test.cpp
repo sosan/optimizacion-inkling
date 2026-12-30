@@ -64,6 +64,28 @@ static void test_gen_line() {
     check(ik2::qwen4::parse_serve_gen("GEN 4 temperature=0.0 7", r, err), "temperature=0 parses: " + err);
     check(r.p.temperature == 0.0, "temperature=0 is greedy");
 
+    // LA JUNTA DE CLAVES QUE DE VERDAD MANDA EL SERVIDOR.  No es una linea inventada: es lo que sale
+    // de serve/server.py (StrataEngine.sampling_keys) cuando el cliente pide temperature, un presupuesto
+    // de pensamiento, un logit_bias, penales y el cierre blando del razonamiento.  Ningun valor lleva
+    // espacios (los van por comas o con repr()), asi que el motor los ve todos como UNA clave cada uno
+    // y la lista de ids -el ultimo trozo sin '='- sigue siendo la del prompt.  Si una de esas claves
+    // rompiera el analisis, el servidor mandaria la peticion y el motor la rechazaria con un ERR.
+    const std::string zoo =
+        "GEN 128 temperature=0.7 top_p=0.95 min_p=0.0 top_k=40 seed=-1 think_budget=1024 think_end=2048 "
+        "think_soft=64 think_stop=11,22,33 think_weak=44 think_dig=55 logit_bias=5:0.5,7:-1.5 "
+        "penalty_repeat=0.5 penalty_freq=0.1 penalty_present=0.2 penalty_last_n=64 "
+        "think_budget=1024 rid=3 marks=1,2 tail=3 shared=4 cvec=1 ablate=1 spec=1 read_chunks=4 100,101,102,103";
+    check(ik2::qwen4::parse_serve_gen(zoo, r, err), "the server's whole key zoo parses: " + err);
+    check_eq((long long) r.ids.size(), 4, "the prompt's tokens survive the key zoo");
+    check_eq(r.ids[0], 100, "and they are the prompt's, not a key's value");
+    check_eq(r.ids[3], 103, "the last one too");
+    check_eq(r.p.max_new, 128, "max_new with the whole zoo");
+
+    // una clave con lista VACIA: "think_stop=" llega asi cuando el tokenizer no tiene esa tabla
+    check(ik2::qwen4::parse_serve_gen("GEN 4 think_stop= think_weak= 7", r, err),
+          "an empty key value parses: " + err);
+    check_eq((long long) r.ids.size(), 1, "and the ids are still the prompt's");
+
     // los fallos
     check(!ik2::qwen4::parse_serve_gen("PP 4 1,2", r, err), "a PP line is not a GEN");
     check(!ik2::qwen4::parse_serve_gen("GEN", r, err), "a GEN with no count fails");
