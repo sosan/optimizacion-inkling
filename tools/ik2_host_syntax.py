@@ -254,6 +254,10 @@ inline cudaError_t cudaEventCreateWithFlags(cudaEvent_t* e, unsigned) { *e = nul
 #define cudaMemAdviseUnsetAccessedBy 6
 #define cudaMemAdviseUnsetPreferredLocation 4
 inline cudaError_t cudaMemPrefetchAsync(const void*, size_t, int, cudaStream_t) { return cudaSuccess; }
+// `rsqrtf` is a GNU extension: some libstdc++ versions expose it through <cmath> and some do not.
+// The macro sends the calls to a function of ours, so the check works with either.
+extern "C" float ik2_stub_rsqrtf(float x) { return 1.0f / __builtin_sqrtf(x); }
+#define rsqrtf(x) ik2_stub_rsqrtf(x)
 template <class T> inline cudaError_t cudaHostAlloc(T** p, size_t n, unsigned) { *p = (T*)std::malloc(n); return cudaSuccess; }
 inline cudaError_t cudaFreeHost(void* p) { std::free(p); return cudaSuccess; }
 inline cudaError_t cudaHostRegister(void*, size_t, unsigned) { return cudaSuccess; }
