@@ -61,6 +61,24 @@ public:
 
     /// Whether the pool can hold anything.
     bool enabled() const { return n_slots_ > 0 && slot_bytes_ > 0 && static_cast<bool>(copier_); }
+
+    /// The bytes a slot must hold: the WIDEST expert of all the layers, not the first one's.
+    ///
+    /// WHY THE WIDEST.  The routed experts' types vary BY LAYER (the artifact mixes them: some layers
+    /// bring the `down` of a different type than the rest), so the three strides -and with them the
+    /// expert's size- differ from layer to layer.  A slot sized for the first layer is too narrow for a
+    /// layer with a wider expert: the copy runs past the end of the slot, and the error of that copy -
+    /// which the copier does not look at- stays pending and gets blamed on the NEXT kernel that happens
+    /// to check, which is not the one that failed.
+    ///
+    /// `layer_slots` is each layer's expert size in bytes (its three strides added up).  Returns 0 when
+    /// there is no layer, so the caller leaves the pool off.
+    static uint64_t slot_bytes_for(const std::vector<uint64_t>& layer_slots) {
+        uint64_t widest = 0;
+        for (const uint64_t s : layer_slots)
+            if (s > widest) widest = s;
+        return widest;
+    }
     int n_slots() const { return n_slots_; }
     uint64_t slot_bytes() const { return slot_bytes_; }
 

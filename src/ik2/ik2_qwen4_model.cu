@@ -886,10 +886,20 @@ bool alloc_scratch(Qwen4Model& m, std::string& err) {
 void alloc_expert_pool(Qwen4Model& m) {
     if (m.g.n_expert <= 0 || m.g.n_layers <= 0) return;
     const ExpertWeights& w = m.layers[0].w.experts;
+    if (w.n_expert <= 0) return;
     // el slot mide las TRES rebanadas sumadas: cada matriz trae su propio stride (las tres pueden ser de
     // tipos distintos, así que sus bytes no son iguales)
-    if (w.n_expert <= 0 || w.slot_bytes() == 0) return;
-    const uint64_t slot_bytes = w.slot_bytes();
+    //
+    // EL SLOT ES EL DEL EXPERTO MAS ANCHO DE TODAS LAS CAPAS, no el de la capa 0: el artifact real
+    // mezcla tipos ENTRE capas (la capa 34 trae el down de otro tipo que la 0), así que un tipo mas
+    // grande hacia el slot de la capa 0 mas estrecho de lo que es, la copia se salia del slot, y el
+    // error de la copia -que el copiador no miraba- quedaba pendiente: la siguiente `check()` lo
+    // atribuyo al kernel siguiente, que no tenia la culpa (L34, `decode_f16_iq`).
+    std::vector<uint64_t> layer_slots;
+    layer_slots.reserve(m.layers.size());
+    for (const Qwen4Layer& Ly : m.layers) layer_slots.push_back(Ly.w.experts.slot_bytes());
+    const uint64_t slot_bytes = ExpertPool::slot_bytes_for(layer_slots);
+    if (slot_bytes == 0) return;
 
     // the budget, in bytes
     size_t free_bytes = 0, total_bytes = 0;
@@ -918,7 +928,15 @@ void alloc_expert_pool(Qwen4Model& m) {
     // el mapa de residencia es (capa, experto): el bloque MTP es una capa mas (la de indice n_layers)
     m.pool.init((int) (m.g.n_layers + (m.has_mtp ? 1 : 0)), (int) m.g.n_expert, n_slots, slot_bytes,
                 [](void* dst, const void* src, size_t bytes, void* stream) {
-                    cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                    // el error de la copia NO se puede dejar para la siguiente `check()`: ahi se
+                    // atribuiria a un kernel que no fallo.  Se avisa aqui y se sale.
+                    const cudaError_t e =
+                        cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, (cudaStream_t) stream);
+                    if (e != cudaSuccess) {
+                        std::fprintf(stderr, "ik2::qwen4: la copia del experto al pool fallo: %s (%zu bytes a %p)\n",
+                                     cudaGetErrorString(e), bytes, dst);
+                        std::abort();
+                    }
                 });
     m.pool.set_base(base);
 }

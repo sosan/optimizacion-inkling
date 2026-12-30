@@ -149,6 +149,38 @@ int main() {
         check(std::memcmp(p + sg + su, d.data(), (size_t) sd) == 0, "down lands after gate and up");
     }
 
+    // ---- EL SLOT MIDE EL EXPERTO MAS ANCHO DE TODAS LAS CAPAS, no el de la primera.  El artifact real
+    // mezcla tipos ENTRE capas, así que los bytes de un experto cambian de capa a capa: un slot tallado
+    // con la capa 0 se queda corto para una capa con un tipo mas grande, la copia se sale del slot, y el
+    // error de la copia -que el copiador no mira- queda pendiente: la siguiente `check()` lo atribuye al
+    // kernel que venia despues (L34, `decode_f16_iq`), que no era el que fallo.
+    {
+        const std::vector<uint64_t> layers = {192, 4096, 640, 3000};
+        check(ExpertPool::slot_bytes_for(layers) == 4096,
+              "the slot is the WIDEST expert of all the layers, not the first one's");
+        check(ExpertPool::slot_bytes_for({}) == 0, "without layers there is no slot");
+        check(ExpertPool::slot_bytes_for({512}) == 512, "with one layer the slot is that layer's expert");
+
+        // and the copy of the widest expert stays INSIDE the slot: the fake device is exactly the pool
+        {
+            const uint64_t slot = ExpertPool::slot_bytes_for(layers);
+            FakeDevice wide;
+            wide.reset(2 * slot);
+            ExpertPool wp;
+            wp.init(/*n_layers*/ 4, /*n_expert*/ 2, /*n_slots*/ 2, slot,
+                    [&](void* d, const void* s, size_t n, void* st) { wide.copy(d, s, n, st); });
+            wp.set_base(wide.mem.data());
+            // the widest layer: gate 16, up 32, down 64 (the same shape as the mixed case above)
+            const uint64_t sg = 16, su = 32, sd = 64;
+            const std::vector<uint8_t> g(sg, 0x11), u(su, 0x22), d(sd, 0x33);
+            uint8_t* p = wp.acquire(/*layer*/ 1, /*expert*/ 0, g.data(), u.data(), d.data(), sg, su, sd, nullptr);
+            check(p != nullptr, "the widest expert comes in");
+            check(p >= wide.mem.data() && p + sg + su + sd <= wide.mem.data() + wide.mem.size(),
+                  "the widest expert's bytes stay inside the slot");
+            check(std::memcmp(p + sg + su, d.data(), (size_t) sd) == 0, "and they land where they belong");
+        }
+    }
+
     if (g_fail) {
         std::printf("ik2_qwen4_expert_pool_test: %d FAILURES\n", g_fail);
         return 1;
