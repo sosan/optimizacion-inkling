@@ -576,4 +576,5 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_qsa_scratch_test ik2_qwen4_qsa_scratch_bytes_test
   ik2_qwen4_scratch_alloc_test ik2_qwen4_plain_types_test
   ik2_qwen4_logit_guard_test ik2_iq_int8_test ik2_qwen4_int8_experts_test
-  ik2_qwen4_batch_size_test ik2_qwen4_int8_ref_test ik2_sealkv_viterbi_test)
+  ik2_qwen4_batch_size_test ik2_qwen4_int8_ref_test ik2_sealkv_viterbi_test
+  ik2_qwen4_serve_test)

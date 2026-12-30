@@ -62,6 +62,9 @@ add_library(inkling_custom_kernels STATIC
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_layer.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_batch.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_model.cu"
+  # El camino --serve de la ruta qwen4: el protocolo y la cache de conversaciones (de host) y el bucle.
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_serve.cpp"
+  "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_serve.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_mtp.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/kernels/cuda/ple.cu"
   "${INKLING_CUSTOM_ENGINE_ROOT}/src/ik2/ik2_qwen4_prefill.cu"

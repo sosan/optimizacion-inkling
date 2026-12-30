@@ -911,6 +911,71 @@ La aritmética está fijada por `tests/ik2_bpe_test.cpp`: 41 casos golden (los q
 sobre el vocabulario y los merges reales, con el módulo `regex` y su bucle de mezcla) contra un GGUF sintético de
 6 KB. El pre-tokenizador y las tablas Unicode son los del engine (`engine/src/image/te/qwen2_tok.cpp`).
 
+## El camino `--serve`: la ruta qwen4 como motor del servidor
+
+El repo tiene la capa que hace el *billion context* (`serve/context_compress.py`, 70 KB): pliega el
+historial viejo en resúmenes y lo sirve por un protocolo de texto. Esa capa es **agnóstica del
+modelo**: habla con el binario `inkling-custom-engine` por lineas en stdin/stdout. Lo que faltaba era
+que la ruta qwen4 hablara ese protocolo (era solo CLI).
+
+### El protocolo
+
+El motor se anuncia con `READY <contexto> stop` y lee peticiones de una linea:
+
+```
+GEN <max_new> [clave=valor ...] <id,id,id,...>
+```
+
+Las claves que el motor no conoce se ignoran (`think_budget`, los knobs del afinador): el servidor las
+manda para el motor que las tiene. Las que el motor conoce pero estan mal son un error, no un valor por
+defecto en silencio. Responde con `T <id>` por token, `PP <leidos> <total> <reuso> <ms> <tok_s>` durante
+el prompt, `DONE <generados> <prompt_tokens> <prompt_ms> <decode_ms> <motivo>` al final y `ERR <mensaje>`
+si la peticion no se puede atender.
+
+### La cache de conversaciones
+
+Una peticion suele empezar por los mismos tokens que la anterior (el bucle de un agente, la conversa que
+crece). El motor guarda el estado del final del prompt anterior y la siguiente solo prefilla lo que no
+coincide.
+
+La regla de reuso: con `common` = el prefijo comun mas largo entre la peticion y el historial de la
+ranura, el estado guardado sirve **solo si la instantanea esta en una posicion que no pase de
+`common`**. Si esta mas adelante, el estado ya no describe esa posicion (los tokens delante cambiaron) y
+no vale: la peticion empieza de cero.
+
+La reusa sale gratis porque la cache de la QSA pagina sus celdas **por posicion** (el token de la
+posicion `p` ocupa la celda `p`): las celdas de un prefijo siguen validas y la peticion que empieza donde
+termino la anterior solo escribe las de mas.
+
+El estado recurrente (las capas GDN) no se puede leer en cualquier posicion, asi que se vuelve al final
+del prompt anterior con la instantanea y se re-prefilla desde ahi.
+
+### La instantanea de la conversacion
+
+Es como la de la ronda especulativa, pero **en buffers aparte**: la ronda ocurre durante la generacion,
+y si compartieran buffer, al terminar la peticion el estado guardado seria el del final de la
+generacion y no el del final del prompt, que es lo que la peticion siguiente puede reusar. Guarda el
+arena recurrente, la pila residual, el estado del indexer de cada capa QSA y la historia del PLE.
+
+### Lo que no hay
+
+- **El drafter (DFlash2, MTP) no corre en el servidor.** Su ronda pide el estado del target en una
+  posicion y la hace muchas veces por token; un servidor que las pidas todas atenderia peor que uno que
+  no las pide.
+- **Una sola instantanea por ranura.** El motor de referencia guarda hasta ocho por conversacion (los
+  finales de los prompts anteriores); con una sola, una peticion que cambia por el medio (un pliegue) no
+  puede reusar nada.
+
+### Donde esta el reparto
+
+| Fichero | Que es |
+|---|---|
+| `src/ik2/ik2_qwen4_serve.hpp` | el formato de la linea y la cache de conversaciones (de host: se prueba sin GPU) |
+| `src/ik2/ik2_qwen4_serve.cpp` | su implementacion (de host) |
+| `src/ik2/ik2_qwen4_serve.cu` | el bucle del servidor |
+| `src/ik2/ik2_qwen4_serve.cuh` | la entrada del bucle y sus knobs |
+| `src/ik2/ik2_qwen4_model.cu` | la instantanea de la conversacion (`qwen4_conv_snapshot` / `qwen4_conv_restore`) |
+
 ## Compilar y probar
 
 ```bash
