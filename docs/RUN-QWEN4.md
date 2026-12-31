@@ -9,7 +9,7 @@ secuencia va del contenedor vacio a la primera generacion.  Fija el tag y no lo 
 troceador tienen que ser del mismo commit.
 
 ```bash
-TAG=v0.9.1-qwen4-port-f4d126c7293
+TAG=v0.9.2-qwen4-port-bccc6c7d9
 BASE=https://github.com/sosan/optimizacion-inkling/releases/download/$TAG
 
 mkdir -p bin models
@@ -48,12 +48,12 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  f4d126c7293 trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
+# Tag fijo: reproducible.  bccc6c7d9 trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
 # IK2_SYNC_EACH), el volcado de la capa 0 del lote SIEMPRE (sin variable), la copia de los pesos a
 # device corregida (HostToDevice) y el camino --serve con el protocolo de serve/server.py completo.
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.9.1-qwen4-port-f4d126c7293
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.9.2-qwen4-port-bccc6c7d9
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.9.1-qwen4-port-f4d126c7293-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.9.2-qwen4-port-bccc6c7d9-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
@@ -208,6 +208,36 @@ linea.  Si `ws.bytes` es menor que `need`, el workspace no se tallo.  Si todo sa
 y los bytes cuadran, el fallo esta en un indice dentro del kernel, y entonces si hace falta
 `compute-sanitizer --tool memcheck`.
 
+**`IK2_PROBE_FINITE=1`** — cuenta los valores **no finitos** (NaN, +Inf, -Inf) de cada activacion que
+escribe una etapa, y dice cual es la primera etapa que sale mal.  Es para el fallo que **no** es un crash:
+un numero que se ha vuelto NaN y sigue las capas hacia adelante, y del que el unico sintoma es que el
+muestreo sale siempre el mismo token (un NaN no es mayor que otro NaN, asi que el argmax no elige nada y
+devuelve el primero).
+
+```bash
+IK2_PROBE_FINITE=1 ./inkling-custom-engine --model trunk40.gguf \
+  --ctx 4096 --no-mtp --prompt "hola" --gen 8 --temp 0 --text
+```
+
+Cada linea es una etapa:
+
+```
+maya-ik2: probe layer entry h_in l0: n=2048 bad=0
+maya-ik2: probe residuo (atencion) out h_mid l0: n=2048 bad=0
+maya-ik2: probe moe (entrada) f_norm l0: n=2048 bad=0
+maya-ik2: probe router logits l0: n=524288 bad=1 first_bad_idx=137 val=nan
+```
+
+`bad=0` es una etapa sana.  **La primera linea con `bad>0` es donde el numero se rompio**: lo que se
+imprime antes (`n` es cuantos valores hay, `first_bad_idx` es la posicion del primero, `val` es lo que
+vale) y lo que se imprime despues ya viene de ese numero roto.
+
+Cubre **los dos caminos**: el del lote (el prefill, de donde salen los logits del primer token) y el de
+un token (el decode).  Las etapas del lote llevan el prefijo `lote:`.
+
+Es **lento**: cada probe copia la activacion entera al host.  Es un diagnostico, no un modo para correr
+rapido.  Sin la variable, el probe no hace nada (ni una copia).
+
 **`--no-mtp`** — apaga el bloque MTP.  El MTP corre **por defecto** siempre que el fichero lo trae
 (`trunk40.gguf` con `--keep-mtp`), y su ronda va en el mismo bucle que el decode del target: un fallo
 ahi no se puede atribuir a uno u otro.  Con `--no-mtp` el bucle se queda con el target solo; si asi
@@ -255,6 +285,7 @@ Estos no son hipotesis: son bugs reales de este port, ya corregidos.  El patron 
 | La tabla de embeddings se leia como si fuera un formato de bloque | `0 0 0 0 0 0 0 0`: el token 0 en **cada** paso, con los ocho primeros logits a 0.0000 y la ultima fila del lote a cero | `decode_value` solo tenia la tabla de tipos de bloque y terminaba en `return 0.0f`.  El `token_embd.weight` del paquete GSQ-RCO es **F16**, que no es un formato de bloque: `tensor_bytes_of` si lo conocia, asi que la carga **triunfaba**, el embedding salia TODO CEROS, no habia ningun NaN y el argmax devolvia 0 para siempre.  El test `ik2_qwen4_plain_types_test` lo fija |
 | La copia del conv del PLE era `DeviceToDevice` desde memoria del host | `the PLE block: its weights could not be read` | La copia de un puntero del host con el tipo de copia equivocado: falla, y el `err` salia vacio |
 | El guard elegia el perfil por defecto | `qwen4exp.block_count = 41, expected 48` | Buscaba `Qwen4-35B-A3B` (con guiones) en `general.name`, que es `Qwen4 35B A3B GSQ-RCO` (con espacios) |
+| Un logit no finito contaminaba toda la fila del router | el token 0 en cada paso, y texto que parece texto | `exp(l[e] - mx)` con `l[e]` NaN es NaN, el NaN se extendia a los k pesos, y la seleccion no escribia NINGUN id: el buffer conservaba los expertos de la capa ANTERIOR.  Un logit no finito es ahora -infinito, y el motor **muere** con el numero de logits malos en vez de seguir con basura.  `IK2_PROBE_FINITE=1` dice en que capa y etapa |
 
 El primero es el mas instructive: **una geometria de lanzamiento que no casa con el indexado del kernel
 no dice nada**.  El motor no la ve, el kernel no la ve, y el numero sale mal.  Por eso hay un test que
