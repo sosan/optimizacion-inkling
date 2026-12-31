@@ -48,13 +48,14 @@ que buscar "el último", basta con fijar el `BASE`.
 
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
-# Tag fijo: reproducible.  4576b8a4cc trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
+# Tag fijo: reproducible.  756a0ccd7 trae --check, --scan-weights (el BARRIDO DE PESOS: hay algun peso
+# no-finito en el fichero?  Sin GPU), --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
 # IK2_SYNC_EACH), la BUSQUEDA DEL NaN (IK2_PROBE_FINITE: que etapa produce el primer numero no finito),
 # el volcado de la capa 0 del lote SIEMPRE (sin variable), la copia de los pesos a device corregida
 # (HostToDevice) y el camino --serve con el protocolo de serve/server.py completo.
-BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.9.3-qwen4-port-4576b8a4cc
+BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.9.4-qwen4-port-756a0ccd7
 
-wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.9.3-qwen4-port-4576b8a4cc-linux
+wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.9.4-qwen4-port-756a0ccd7-linux
 wget -O qwen4_split_gguf_min.py $BASE/qwen4_split_gguf_min.py
 wget -O qwen4_merged.py         $BASE/qwen4_merged.py
 wget -O RUN-QWEN4.md            $BASE/RUN-QWEN4.md
