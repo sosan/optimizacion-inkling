@@ -62,6 +62,27 @@ def parse_tests(text: str):
     return out
 
 
+def check_aggregate_target(text: str, tests) -> int:
+    """TODO TEST DEBE ESTAR EN EL TARGET AGREGADO `ik2_host_tests`.
+
+    POR QUE.  CI no compila los tests uno a uno: compila UN target, `ik2_host_tests`, que depende de todos
+    ellos, y luego los ejecuta con ctest.  Un test con su `add_executable` y su `add_test` pero SIN estar en
+    ese `DEPENDS` se compila aqui (este script los compila uno a uno) y NO en CI: en CI sale como "Not Run",
+    que es un fallo de ctest, no un test rojo.  Es exactamente lo que paso con `ik2_qwen4_finite_test`.
+
+    Que este script lo pille en local, en segundos, es lo que evita el rodeo de CI."""
+    m = re.search(r"add_custom_target\(ik2_host_tests DEPENDS(.*?)\)", text, re.S)
+    if not m:
+        print("no encuentro el target `ik2_host_tests` en CMakeLists.txt", file=sys.stderr)
+        return 1
+    deps = set(re.findall(r"(ik2_[a-z0-9_]*_test)", m.group(1)))
+    missing = [t[0] for t in tests if t[0] not in deps]
+    for name in missing:
+        print(f"AGREGADO: {name} tiene su add_test pero NO esta en el target `ik2_host_tests`: "
+              f"CI no lo compila y ctest lo da por NOT RUN", file=sys.stderr)
+    return len(missing)
+
+
 def check_headers() -> int:
     """#include DENTRO de un `namespace ... {` mete lo incluido en ese namespace (p.ej. `namespace ik2::k` -> las
     constantes del header acaban en `ik2::k::ik2::k`, y el .cu que las usa no las ve).  El barrido de tests NO
@@ -104,11 +125,15 @@ def main() -> int:
     ap.add_argument("--compile-only", action="store_true")
     args = ap.parse_args()
 
+    cmake_text = open(CMAKE).read()
     hdr_bad = check_headers()
-    tests = [t for t in parse_tests(open(CMAKE).read()) if args.k in t[0]]
+    tests = [t for t in parse_tests(cmake_text) if args.k in t[0]]
     if not tests:
         print("no tests matched", file=sys.stderr)
         return 2
+    # el target agregado se comprueba con TODOS los tests, no solo los filtrados: un test que se queda fuera
+    # del `-k` sigue sin estar en el `DEPENDS` de CI
+    agg_bad = check_aggregate_target(cmake_text, parse_tests(cmake_text))
 
     tmp = tempfile.mkdtemp(prefix="ik2_t_")
     failed = []
@@ -136,7 +161,7 @@ def main() -> int:
             print(f"ok           {name}")
 
     print()
-    if failed or hdr_bad:
+    if failed or hdr_bad or agg_bad:
         if failed:
             print(f"{len(failed)} of {len(tests)} FAILED:")
             for name, kind, lines in failed:
@@ -145,6 +170,8 @@ def main() -> int:
                     print(f"      {l}")
         if hdr_bad:
             print(f"{hdr_bad} header(s) with an #include inside a namespace (see above)")
+        if agg_bad:
+            print(f"{agg_bad} test(s) not in the `ik2_host_tests` target (see above): CI would not run them")
         return 1
     print(f"all {len(tests)} host tests OK")
     return 0
