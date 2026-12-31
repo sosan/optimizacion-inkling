@@ -207,12 +207,17 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         gdn_l2(bs.conv, B, gg, eps, stream);
         strata::kernels::set_last_stage((int) s.layer_index, "gdn (recurrencia, lote)");
         gdn_recurrence(gdn_st->state, bs.conv, bs.gate, bs.beta, bs.oc, B, gg, stream);
+        // EL PROBE DENTRO DE LA MITAD GDN: `bs.oc` es la lectura de la RECURRENCIA, antes de la norma de
+        // cierre.  Con este probe, un NaN aqui significa "la recurrencia", y un `bs.y` malo con este
+        // limpio significa "la norma de cierre".
+        probe_finite(s.layer_index, "lote: gdn (recurrencia) oc", bs.oc, B * vd, stream);
         // el norm de cierre: y = rms_norm(o) * ssm_norm * sigmoid(z)
         {
             dim3 grid((unsigned) hv, (unsigned) B);
             gdn_out_norm_batch_kernel<<<grid, threads, 0, (cudaStream_t) stream>>>(bs.oc, bs.z, w.ssm_norm, bs.y,
                                                                                   (int) S, hv, eps, B);
         }
+        probe_finite(s.layer_index, "lote: gdn (norm de cierre) y", bs.y, B * vd, stream);
         strata::kernels::f32_to_f16_bulk(bs.y, bs.y16, (size_t) B * (size_t) vd, stream);
         k::gemm16(blas, w.gdn.w_out, (int) ne, (int) vd, bs.y16, (int) B, bs.attn_out, (int) ne);
     }

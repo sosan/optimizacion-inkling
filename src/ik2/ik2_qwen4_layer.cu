@@ -98,8 +98,13 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
         strata::kernels::set_last_stage((int) s.layer_index, "gdn (recurrencia)");
         gdn_layer_step(p, w.ssm_conv, w.ssm_norm, w.ssm_dt, w.ssm_a, s.gdn.qkv, s.gdn.alpha, s.gdn.beta, s.gdn.z,
                        *gdn_st, s.gdn, eps, stream);
+        // EL PROBE DENTRO DE LA MITAD GDN: `s.gdn.y` es la salida de la RECURRENCIA (con su norma de
+        // cierre).  Con este probe, un NaN aqui significa "la recurrencia o su norma", y un `s.proj` malo
+        // con este limpio significa "la proyeccion de salida".
+        probe_finite(s.layer_index, "gdn (recurrencia) y", s.gdn.y, (int64_t) p.value_dim(), stream);
         strata::kernels::set_last_stage((int) s.layer_index, "gdn (proyeccion de salida)");
         gdn_project_out(blas, p, w.gdn, s.gdn.y, s.proj16, s.proj, stream);
+        probe_finite(s.layer_index, "gdn (proyeccion de salida) proj", s.proj, ne, stream);
         // and the projection's output is the layer's contribution
         cudaMemcpyAsync(s.attn_out, s.proj, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     }

@@ -287,32 +287,42 @@ static void test_every_activation_stage_is_probed() {
 
     // The stages that WRITE an activation.  Each one has to be followed by a probe, or a NaN that starts
     // there cannot be named: the next probe would report the NEXT stage and point at the wrong thing.
+    //
+    // Y los probes tienen que seguir el ORDEN DE LA TUBERIA.  Un probe fuera de sitio (uno que midiese la
+    // activacion antes de que la etapa la escribiera) no es un probe: es una lectura del estado viejo.
     const char* kStages[] = {
+        "gdn (recurrencia) y",    // the recurrence's output, before the closing projection
+        "gdn (proyeccion de salida) proj",   // the closing projection's output
         "residuo (atencion)",     // the first residual: h_mid
         "moe (ruta + compartido + ruteados)",   // the MoE's contribution
         "gr_write (ffn)",         // the second write-back
     };
-    int checked = 0;
+    size_t previous = 0;
     for (const char* stage : kStages) {
-        size_t at = src.find(stage);
-        if (at == std::string::npos) {
-            std::printf("FAIL %s: the stage '%s' is not in %s (the layer changed and this test no longer "
-                        "checks what it thinks)\n",
+        // the probe that NAMES this stage
+        size_t probe = std::string::npos;
+        size_t at = 0;
+        while ((at = src.find("probe_finite(", at)) != std::string::npos) {
+            const size_t end = src.find(';', at);
+            const size_t name = src.find(stage, at);
+            if (name != std::string::npos && end != std::string::npos && name < end) {
+                probe = at;
+                break;
+            }
+            if (end == std::string::npos) break;
+            at = end + 1;
+        }
+        if (probe == std::string::npos) {
+            std::printf("FAIL %s: the stage '%s' is not probed in %s (the layer changed and this test no "
+                        "longer checks what it thinks)\n",
                         __FILE__, stage, kLayerSource);
             ++g_fails;
             continue;
         }
-        // the probe must be AFTER the stage's own stage_ok, and BEFORE the next one
-        const size_t next = src.find("stage_ok(", at + 1);
-        const size_t probe = src.find("probe_finite(", at);
-        CHECK(probe != std::string::npos);
-        if (probe != std::string::npos && next != std::string::npos) {
-            // the probe that belongs to this stage is the one before the NEXT stage's
-            CHECK(probe < next);
-        }
-        ++checked;
+        // the probe of this stage comes AFTER the probe of the previous one: the pipeline order
+        CHECK(probe > previous);
+        previous = probe;
     }
-    CHECK(checked == 3);
 
     // The probe lives in a shared header (both paths use it), so THAT is where its properties are checked.
     const std::string probe = slurp(kProbeSource);
@@ -411,6 +421,8 @@ static void test_the_prefill_path_is_probed_too() {
     // The stages of the batched path that write an activation.  Each one has to be probed, or a NaN that
     // starts there cannot be named.
     const char* kStages[] = {
+        "lote: gdn (recurrencia) oc",           // the recurrence's readout, BEFORE the closing norm
+        "lote: gdn (norm de cierre) y",         // the closing norm's output
         "lote: atencion attn_out",              // the attention half's contribution
         "lote: moe (entrada) f_norm",           // the MoE half's input, normalised
         "lote: router logits",                  // the router's scores, BEFORE the softmax
@@ -418,13 +430,31 @@ static void test_the_prefill_path_is_probed_too() {
         "lote: moe (ruteados) acc",             // the routed experts' contribution
         "lote: moe (compartido + ruteados) moe_out",   // the MoE half's contribution
     };
+    size_t previous = 0;
     for (const char* stage : kStages) {
-        if (src.find(stage) == std::string::npos) {
+        // the probe that NAMES this stage
+        size_t probe = std::string::npos;
+        size_t at = 0;
+        while ((at = src.find("probe_finite(", at)) != std::string::npos) {
+            const size_t end = src.find(';', at);
+            const size_t name = src.find(stage, at);
+            if (name != std::string::npos && end != std::string::npos && name < end) {
+                probe = at;
+                break;
+            }
+            if (end == std::string::npos) break;
+            at = end + 1;
+        }
+        if (probe == std::string::npos) {
             std::printf("FAIL %s: the stage '%s' is not probed in %s (the batched path changed and this "
                         "test no longer checks what it thinks)\n",
                         __FILE__, stage, kBatchSource);
             ++g_fails;
+            continue;
         }
+        // the probes follow the pipeline's order
+        CHECK(probe > previous);
+        previous = probe;
     }
 
     // The router's SCORES are probed BEFORE the softmax and its WEIGHTS after it: the two are what tells
