@@ -153,6 +153,40 @@ fichero truncado abre bien (la cabecera cabe) y revienta a mitad de carga; `--ch
 
 Si falla, el mensaje es el mismo que daría la carga, pero llega antes de gastar un `cudaMalloc`.
 
+### 5.1 El barrido de pesos (`--scan-weights`)
+
+`--check` dice que el fichero está **atado**; no dice que sus **pesos** estén sanos.  Y esa es la otra
+mitad de la pregunta del `probe` (que dice *qué etapa* se rompió, nunca *qué peso*): un peso no-finito
+en el fichero produce activaciones no-finitas, sea cual sea el kernel — y el fichero se mira **sin GPU**.
+`--scan-weights` (que implica `--check`) recorre los tensores que el cargador lee — los globales, las
+capas, el bloque MTP y el PLE — y busca valores no-finitos:
+
+```bash
+./inkling-custom-engine --model trunk40.gguf --scan-weights
+# maya-ik2: weight sweep: 1234 tensors, 45678901 quantized blocks
+# maya-ik2: weight sweep: the biggest block scale is 0.0234 (a healthy model's is ~1e-2)
+```
+
+Un tensor **plano** (F32, F16, BF16) se recorre elemento a elemento: es el tensor entero, exacto.  Uno
+**cuantizado** (Q4_K, Q8_0, IQ3_XXS...) se recorre bloque a bloque, y de cada bloque solo se leen como
+número sus **campos de escala**: la carga útil es un entero, y un entero no puede ser no-finito.  Una
+escala NaN o Inf es un NaN en todos los valores de ese bloque.
+
+El barrido señala además los pesos cuyo valor **no cabe en un F16**: el cargador los dequantiza a F32 y
+los redondea a F16, y ese redondeo **no** satura — un peso de 1e5 sale como Inf, y el Inf es un NaN en
+el primer producto.  Y da la **escala más grande** del fichero: la de un modelo sano ronda 1e-2, y la de
+uno corrupto aparece como 1e4.
+
+Cuesta lo que cuesta **leer el fichero entero** (el barrido lo recorre todo): con el modelo en RAM son
+unos segundos; con 20 GB en disco, del orden de un minuto.
+
+Si encuentra algo, **falla** (código de salida 1) y dice en qué tensor:
+
+```
+maya-ik2: weight sweep: blk.7.ffn_gate_exps.weight: a not-finite scale (first at 1234, value -nan) x1
+maya-ik2: qwen4exp: the weight sweep found a not-finite weight
+```
+
 ## 6. Cuando algo falla: el diagnostico por etapa
 
 Un `an illegal memory access was encountered` en un kernel no dice **que** kernel faulta: CUDA lo

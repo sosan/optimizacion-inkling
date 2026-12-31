@@ -96,6 +96,18 @@ std::vector<const char*> load_names_for(bool qsa, const Geometry& g);
 /// halves.
 std::vector<Want> ple_wants_for(const Geometry& g);
 
+/// The GLOBALS the load reads: the embedding, the output matrix, and the final norm (or the output
+/// mixer's hyper-connections, which replace the norm when the geometry has them).  Their names are the
+/// FILE's own - they are not "blk.N." names.
+///
+/// They live here, and not only inside `check_globals`, because the weight sweep needs the same list:
+/// one list, two readers.
+std::vector<Want> global_wants_for(const Geometry& g);
+
+/// The MTP block's OWN six weights, the ones under "blk.<mtp_layer>.nextn.".  The block's LAYER is an
+/// ordinary full-attention layer and comes from `layer_wants_for(g, true)`.
+std::vector<Want> mtp_wants_for(const Geometry& g);
+
 /// Checks the PLE's tensors: every one present, with the right shape and a type its reader can accept.
 bool check_ple(const TensorSource& src, const Geometry& g, std::string& err);
 

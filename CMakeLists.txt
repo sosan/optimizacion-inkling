@@ -368,6 +368,23 @@ add_test(NAME ik2_qwen4_sample_test COMMAND ik2_qwen4_sample_test)
 add_executable(ik2_qwen4_finite_test tests/ik2_qwen4_finite_test.cpp)
 target_include_directories(ik2_qwen4_finite_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_finite_test COMMAND ik2_qwen4_finite_test)
+# este test MIRA EL FUENTE del motor (dónde están las sondas): tiene que correr desde la raiz del repo, o
+# se salta la comprobacion y CI no la hace
+set_tests_properties(ik2_qwen4_finite_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
+
+# El BARRIDO DE PESOS: que un peso no-finito en el fichero se encuentre SIN GPU (la otra mitad de la
+# pregunta del probe, que dice QUE ETAPA se rompio pero nunca QUE PESO), y que los offsets de las escalas
+# sean los del decodificador del motor - el test los mira en su fuente, porque el decodificador es una
+# unidad CUDA que aqui no se puede llamar.  Host-only C++, sin CUDA / sin GPU.
+add_executable(ik2_qwen4_wscan_test
+  tests/ik2_qwen4_wscan_test.cpp
+  src/ik2/ik2_qwen4_geom.cpp
+  src/ik2/ik2_qwen4_bind.cpp)
+target_include_directories(ik2_qwen4_wscan_test PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2" "${CMAKE_CURRENT_SOURCE_DIR}/include")
+add_test(NAME ik2_qwen4_wscan_test COMMAND ik2_qwen4_wscan_test)
+# idem: el test lee el fuente del decodificador
+set_tests_properties(ik2_qwen4_wscan_test PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(ik2_qwen4_mtp_test tests/ik2_qwen4_mtp_test.cpp)
 target_include_directories(ik2_qwen4_mtp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
@@ -586,4 +603,4 @@ add_custom_target(ik2_host_tests DEPENDS
   ik2_qwen4_scratch_alloc_test ik2_qwen4_plain_types_test
   ik2_qwen4_logit_guard_test ik2_iq_int8_test ik2_qwen4_int8_experts_test
   ik2_qwen4_batch_size_test ik2_qwen4_int8_ref_test ik2_sealkv_viterbi_test
-  ik2_qwen4_serve_test ik2_qwen4_finite_test)
+  ik2_qwen4_serve_test ik2_qwen4_finite_test ik2_qwen4_wscan_test)

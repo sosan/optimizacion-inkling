@@ -200,6 +200,37 @@ std::vector<Want> ple_wants_for(const Geometry& g) {
     return w;
 }
 
+std::vector<Want> global_wants_for(const Geometry& g) {
+    // El orden de las formas es el del fichero (dim 0 = la mas rapida): el embedding y la matriz de salida
+    // son [n_embd, n_vocab].
+    std::vector<Want> w;
+    w.push_back(Want{"token_embd.weight", Read::kMatF16, g.n_embd, g.n_vocab, false, false});
+    w.push_back(Want{"output.weight", Read::kMatF16, g.n_embd, g.n_vocab, false, false});
+    // La norma final y el mixer de hiper-conexiones son MUTUAMENTE EXCLUYENTES: con hc, el gr_read del
+    // mixer final sustituye a la norma y el fichero no trae `output_norm.weight`.
+    if (g.hc > 0) {
+        w.push_back(Want{"output_hc_norm.weight", Read::kVecF32, 0, g.hc_dim(), false, false});
+        w.push_back(Want{"output_hc_down.weight", Read::kMatBF16, g.hc_dim(), g.hc_lr, false, false});
+        w.push_back(Want{"output_hc_up.weight", Read::kMatBF16, g.hc_lr, g.hc_dim(), false, false});
+    } else {
+        w.push_back(Want{"output_norm.weight", Read::kVecF32, 0, g.n_embd, false, false});
+    }
+    return w;
+}
+
+std::vector<Want> mtp_wants_for(const Geometry& g) {
+    // Los seis pesos PROPIOS del bloque MTP.  El nombre completo es "blk.<n>.nextn.<suffix>": el sufijo
+    // es el que sigue a "blk.<n>.", y el bloque lo compone `tensor_name`.
+    std::vector<Want> w;
+    w.push_back(Want{"nextn.eh_proj.weight", Read::kMatF16, 2 * g.n_embd, g.n_embd, false, false});
+    w.push_back(Want{"nextn.enorm.weight", Read::kVecF32, 0, g.n_embd, false, false});
+    w.push_back(Want{"nextn.hnorm.weight", Read::kVecF32, 0, g.hc_dim(), false, false});
+    w.push_back(Want{"nextn.hc_head_norm.weight", Read::kVecF32, 0, g.hc_dim(), false, false});
+    w.push_back(Want{"nextn.hc_head_down.weight", Read::kMatBF16, g.hc_dim(), g.hc_lr, false, false});
+    w.push_back(Want{"nextn.hc_head_up.weight", Read::kMatBF16, g.hc_lr, g.hc_dim(), false, false});
+    return w;
+}
+
 namespace {
 /// The types the load can hand over as BF16 bits: BF16 verbatim, a real block type through the dequantizer,
 /// and F32 widened (the GSQ-RCO pack's router biases are F32; F32 holds a superset of BF16 so the widen is
@@ -361,26 +392,8 @@ bool check_layer(const TensorSource& src, const Geometry& g, int64_t layer, std:
 }
 
 bool check_globals(const TensorSource& src, const Geometry& g, std::string& err) {
-    // El orden de las formas es el del fichero (dim 0 = la mas rapida): el embedding y la matriz de salida
-    // son [n_embd, n_vocab].
-    const Want em{"token_embd.weight", Read::kMatF16, g.n_embd, g.n_vocab, false, false};
-    if (!check_want(src, em.suffix, em, err)) return false;
-
-    const Want ow{"output.weight", Read::kMatF16, g.n_embd, g.n_vocab, false, false};
-    if (!check_want(src, ow.suffix, ow, err)) return false;
-
-    // La norma final y el mixer de hiper-conexiones son MUTUAMENTE EXCLUYENTES: con hc, el gr_read del
-    // mixer final sustituye a la norma y el fichero no trae `output_norm.weight`.
-    if (g.hc > 0) {
-        const Want hn{"output_hc_norm.weight", Read::kVecF32, 0, g.hc_dim(), false, false};
-        if (!check_want(src, hn.suffix, hn, err)) return false;
-        const Want hd{"output_hc_down.weight", Read::kMatBF16, g.hc_dim(), g.hc_lr, false, false};
-        if (!check_want(src, hd.suffix, hd, err)) return false;
-        const Want hu{"output_hc_up.weight", Read::kMatBF16, g.hc_lr, g.hc_dim(), false, false};
-        if (!check_want(src, hu.suffix, hu, err)) return false;
-    } else {
-        const Want on{"output_norm.weight", Read::kVecF32, 0, g.n_embd, false, false};
-        if (!check_want(src, on.suffix, on, err)) return false;
+    for (const Want& w : global_wants_for(g)) {
+        if (!check_want(src, w.suffix, w, err)) return false;
     }
     return true;
 }
@@ -397,18 +410,9 @@ bool check_mtp_block(const TensorSource& src, const Geometry& g, int64_t mtp_lay
     }
     // Sus seis pesos propios.  El nombre completo es "blk.<n>.nextn.<suffix>": `tensor_name` lo compone,
     // y el sufijo es el que sigue a "blk.<n>.".
-    const Want eh{"nextn.eh_proj.weight", Read::kMatF16, 2 * g.n_embd, g.n_embd, false, false};
-    if (!check_want(src, tensor_name(mtp_layer, eh.suffix), eh, err)) return false;
-    const Want en{"nextn.enorm.weight", Read::kVecF32, 0, g.n_embd, false, false};
-    if (!check_want(src, tensor_name(mtp_layer, en.suffix), en, err)) return false;
-    const Want hn{"nextn.hnorm.weight", Read::kVecF32, 0, g.hc_dim(), false, false};
-    if (!check_want(src, tensor_name(mtp_layer, hn.suffix), hn, err)) return false;
-    const Want hcn{"nextn.hc_head_norm.weight", Read::kVecF32, 0, g.hc_dim(), false, false};
-    if (!check_want(src, tensor_name(mtp_layer, hcn.suffix), hcn, err)) return false;
-    const Want hcd{"nextn.hc_head_down.weight", Read::kMatBF16, g.hc_dim(), g.hc_lr, false, false};
-    if (!check_want(src, tensor_name(mtp_layer, hcd.suffix), hcd, err)) return false;
-    const Want hcu{"nextn.hc_head_up.weight", Read::kMatBF16, g.hc_lr, g.hc_dim(), false, false};
-    if (!check_want(src, tensor_name(mtp_layer, hcu.suffix), hcu, err)) return false;
+    for (const Want& w : mtp_wants_for(g)) {
+        if (!check_want(src, tensor_name(mtp_layer, w.suffix), w, err)) return false;
+    }
     return true;
 }
 

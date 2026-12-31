@@ -40,6 +40,7 @@
 #include "ik2_qwen4_sample.cuh"
 #include "ik2_qwen4_sample.hpp"
 #include "ik2_qwen4_serve.cuh"
+#include "ik2_qwen4_wscan.hpp"
 #include "ik2_version.hpp"
 #include "ik2_cvec.cuh"
 #include "ik2_bpe.hpp"
@@ -6729,6 +6730,7 @@ int main(int argc, char** argv) {
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
     bool q4_head_fp16 = false;  // --head-fp16: la cabeza entera en FP16 (970 MiB) en vez de por franjas (414 MiB)
     bool q4_check = false;      // --check: guard + geometria + bind, sin tocar CUDA (dice si el fichero cargara)
+    bool q4_scan_weights = false;  // --scan-weights: --check + el barrido de pesos (hay algo no-finito en el fichero?)
     bool q4_no_mtp = false;     // --no-mtp: apaga el bloque MTP (aisla el target del drafter)
     bool q4_text = false;       // --text: imprime el texto detokenizado, no los ids
     bool q4_int8_experts = false;  // --int8-experts: los expertos IQ se multiplican sobre sus bytes
@@ -6781,6 +6783,9 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") ple_gguf = next();  // la tabla n-gram del PLE (un GGUF con un tensor)
         else if (a == "--head-fp16") q4_head_fp16 = true;   // la cabeza entera dequantizada, no por franjas
         else if (a == "--check") q4_check = true;           // guard + geometria + bind, sin CUDA
+        // el barrido de pesos: ademas del check, mira si algun peso del fichero sale no-finito.  Implica
+        // --check (sin el, el barrido no tiene nada que decir: el fichero tiene que estar bien atado antes).
+        else if (a == "--scan-weights") { q4_check = true; q4_scan_weights = true; }
         else if (a == "--no-mtp") q4_no_mtp = true;          // el target solo: aislar el MTP del drafter
         else if (a == "--text") q4_text = true;              // el texto detokenizado, no los ids
         else if (a == "--int8-experts") q4_int8_experts = true;  // los expertos IQ en int8 (dp4a)
@@ -6926,6 +6931,24 @@ int main(int argc, char** argv) {
                         die("PLE: the metadata's last head ends at row " + std::to_string((long long) need) +
                             " and the table has " + std::to_string((long long) t.rows()) + " rows");
                 }
+            }
+            // el BARRIDO DE PESOS: hay algo en el fichero que sale no-finito?  Un peso no-finito produce
+            // activaciones no-finitas, este sea el kernel que sea, y el fichero se mira sin GPU.
+            if (q4_scan_weights) {
+                ik2::qwen4::WScanReport rep;
+                const bool clean = ik2::qwen4::scan_model(csrc, g, !ple_gguf.empty(), rep);
+                std::printf("maya-ik2: weight sweep: %lld tensors, %lld plain values, %lld quantized blocks\n",
+                            (long long) rep.tensors, (long long) rep.elements, (long long) rep.blocks);
+                for (const ik2::qwen4::WScanHit& h : rep.found) {
+                    std::printf("maya-ik2: weight sweep: %s: %s (first at %lld, value %g) x%lld\n",
+                                h.tensor.c_str(), h.what.c_str(), (long long) h.index, h.value,
+                                (long long) h.count);
+                }
+                if (rep.more) std::printf("maya-ik2: weight sweep: ...and there are more\n");
+                if (rep.max_scale > 0.0)
+                    std::printf("maya-ik2: weight sweep: the biggest block scale is %g (a healthy model's is ~1e-2)\n",
+                                rep.max_scale);
+                if (!clean) die("qwen4exp: the weight sweep found a not-finite weight");
             }
             std::printf("maya-ik2: --check OK: los %d tensores que el cargador lee estan, con su forma y un tipo "
                         "legible; el fichero cargara en GPU\n", (int) g.n_layers);
