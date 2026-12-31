@@ -9,6 +9,8 @@
 // a call to a kernel that already exists, with the chunk's width.
 #include "ik2_qwen4_batch.cuh"
 
+#include "ik2_qwen4_probe.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdio>
@@ -215,6 +217,10 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         k::gemm16(blas, w.gdn.w_out, (int) ne, (int) vd, bs.y16, (int) B, bs.attn_out, (int) ne);
     }
 
+    // EL PROBE DE LA ATENCION: la salida de la mitad de atencion, antes de que se sume a la residual.  Es el
+    // primer sitio donde un numero puede volverse no finito en el PRE-FILL (el camino del lote).
+    probe_finite(s.layer_index, "lote: atencion attn_out", bs.attn_out, B * ne, stream);
+
     // ---- el write-back de la atención: cada pila recibe su propia contribución
     if (hc) {
         const strata::kernels::GrShapes gs{ne, g.hc, g.hc_lr};
@@ -262,12 +268,21 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         strata::kernels::rms_norm_weighted(bs.f_norm, w.ffn_norm, B, (int) ne, eps, stream);
     }
     strata::kernels::f32_to_f16_bulk(bs.f_norm, bs.f_norm16, (size_t) B * (size_t) ne, stream);
+    probe_finite(s.layer_index, "lote: moe (entrada) f_norm", bs.f_norm, B * ne, stream);
 
     // ---- el enrutador, en lote
     strata::kernels::bf16_gemv_fp32_mmvf_multi(bs.f_norm, ne, w.moe.w_router, bs.logits, g.n_expert, ne, g.n_expert,
                                                (int) B, stream);
+    // EL PROBE DE LOS LOGITS DEL ROUTER: antes del softmax.  Un logit no finito aqui es el que el router
+    // convierte en una fila de pesos enteros (el `router_logit` del kernel lo trata como -infinito), y es
+    // el primer indicio de que la activacion que entro al router ya venia mala.
+    probe_finite(s.layer_index, "lote: router logits", bs.logits, B * g.n_expert, stream);
     strata::kernels::router_top10(bs.logits, (int) B, (int) g.n_expert, (int) g.n_expert_used, bs.ids, bs.weights,
                                    stream);
+    // LOS PESOS DEL ROUTER, DESPUES DEL SOFTMAX: si aqui hay un no finito, el router los ha producido (o los
+    // ha traido la activacion que entro).
+    probe_finite(s.layer_index, "lote: router pesos", bs.weights, B * g.n_expert_used, stream);
+
     // LA COPIA DE LOS IDS AL HOST, ENCUENTRA EN ESTE PUNTO.  La agrupación de los expertos vive en el host
     // (la copia del experto la lanza el host), así que el host necesita los ids; y la copia se pide AQUÍ,
     // antes del experto compartido, para que el compartido la rellene mientras viaja: el sincronismo de
@@ -327,6 +342,10 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
                             s.experts.pair_slot, bs.weights, bs.f_norm16, s.experts.xg,
                             (int32_t) (B * g.n_expert_used), s.experts.acc, s.experts, s.pool, s.layer_index,
                             stream);
+        // EL PROBE DE LOS EXPERTOS RUTEADOS: dentro del bloque, porque fuera `acc` es el ZORRO de la capa
+        // anterior (el memset solo ocurre con grupos).  Aqui se distingue "el ruteado salio malo" de "el
+        // compartido salio malo", que son dos fallos distintos.
+        probe_finite(s.layer_index, "lote: moe (ruteados) acc", s.experts.acc, B * ne, stream);
     }
     // la contribución del ruteado se SUMA a la del compartido
     {
@@ -334,6 +353,8 @@ void layer_step_batch(cublasHandle_t blas, const Geometry& g, const LayerWeights
         add_kernel<<<(unsigned) ((total + threads - 1) / threads), threads, 0, (cudaStream_t) stream>>>(
             bs.moe_out, s.experts.acc, bs.moe_out, total);
     }
+
+    probe_finite(s.layer_index, "lote: moe (compartido + ruteados) moe_out", bs.moe_out, B * ne, stream);
 
     // ---- el write-back del MoE
     if (hc) {

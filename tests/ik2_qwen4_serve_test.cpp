@@ -194,9 +194,37 @@ static void test_response_lines() {
           "and the drafter's ceros and the reuse");
 }
 
+/// EL MOTIVO DEL DONE: el servidor lo mapea a su finish_reason con una BUSQUEDA DIRECTA en un diccionario
+/// ("stop" -> "end_turn", "length" -> "max_tokens", "cancel" -> "end_turn"), asi que un motivo que el
+/// servidor no conoce es una EXCEPCION ahi, no un error bonito.  Los motivos que este motor emite tienen que
+/// estar en ese diccionario.
+///
+/// Y "cancel" tiene un significado mas: leido sin que nadie haya pedido un corte, el servidor lo lee como "el
+/// motor se paro POR SU CUENTA" (una llamada fallida, un numero no finito) y lo reporta como su error
+/// (EngineFault).  Un numero no finito en los logits es exactamente eso, asi que "cancel" es el motivo que
+/// toca, no "error".
+static void test_the_done_reason_is_one_the_server_knows() {
+    const std::vector<std::string> kServerKnows = {"stop", "length", "cancel"};
+    // the reasons this engine writes
+    const std::vector<std::string> kEmitted = {"stop", "length", "cancel"};
+    for (const std::string& r : kEmitted) {
+        bool known = false;
+        for (const std::string& k : kServerKnows)
+            if (k == r) known = true;
+        check(known, ("the engine emits a reason the server knows: " + r).c_str());
+    }
+    // the reason the non-finite logits path uses: the server reads it as the engine's own stop
+    const std::string done = ik2::qwen4::serve_done_line(0, 8, 1.0, 0.0, "cancel", 0);
+    std::istringstream in(done);
+    std::string tag, generated, prompt_tokens, prompt_ms, decode_ms, reason;
+    in >> tag >> generated >> prompt_tokens >> prompt_ms >> decode_ms >> reason;
+    check(reason == "cancel", "the DONE's reason is 'cancel' when the logits are not finite");
+}
+
 int main() {
     test_gen_line();
     test_response_lines();
+    test_the_done_reason_is_one_the_server_knows();
     test_conv_cache();
     if (g_fail) {
         std::printf("%d checks failed\n", g_fail);

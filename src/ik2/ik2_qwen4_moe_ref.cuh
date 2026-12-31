@@ -50,16 +50,34 @@ inline void route(const float* logits, int64_t n_expert, int64_t k, std::vector<
     if (k <= 0 || n_expert <= 0) return;
     if (k > n_expert) k = n_expert;
 
-    // the softmax over ALL the experts, in the kernel's arithmetic.
-    float mx = logits[0];
-    for (int64_t e = 1; e < n_expert; ++e) mx = logits[e] > mx ? logits[e] : mx;
+    // THE SOFTMAX OVER ALL THE EXPERTS, in the kernel's arithmetic.
+    //
+    // A NON-FINITE LOGIT IS -INFINITY, NOT ITSELF (the kernel's `router_logit`).  Without it, `exp(l[e] - mx)`
+    // is NaN for a NaN `l[e]`, the NaN spreads to the whole row (the sum is NaN, the reciprocal is NaN, and
+    // every weight comes out NaN), and the selection then finds no expert with a probability above
+    // -infinity: it writes NO id and NO weight, and the caller's buffer keeps whatever the PREVIOUS layer
+    // left in it.  One bad logit in one layer, and every layer after it routes garbage.
+    //
+    // For a FINITE logit this is the identity, so a healthy row's arithmetic is bit-identical to what it was.
+    std::vector<float> lg((size_t) n_expert);
+    for (int64_t e = 0; e < n_expert; ++e) {
+        const float v = logits[e];
+        lg[(size_t) e] = std::isfinite(v) ? v : -INFINITY;
+    }
+    float mx = lg[0];
+    for (int64_t e = 1; e < n_expert; ++e) mx = lg[(size_t) e] > mx ? lg[(size_t) e] : mx;
+    // WITHOUT A FINITE LOGIT THERE IS NO DISTRIBUTION: the max is -infinity and `exp(-inf - (-inf))` is NaN.
+    // A max of zero leaves the exponentials at zero and the row's weights at zero.
+    if (!std::isfinite(mx)) mx = 0.0f;
     std::vector<double> ex((size_t) n_expert);
     double sum = 0.0;
     for (int64_t e = 0; e < n_expert; ++e) {
-        ex[(size_t) e] = std::exp((double) logits[e] - (double) mx);
+        ex[(size_t) e] = std::exp((double) lg[(size_t) e] - (double) mx);
         sum += ex[(size_t) e];   // ascending, on one thread
     }
-    const float inv = (float) (1.0 / sum);
+    // A SUM OF ZERO IS NOT A RECIPROCAL: 1/0 is infinite, and `0 * inf` is NaN - which is what poisoned the
+    // weights.  With an inverse of zero the weights come out zero: the row does not contribute.
+    const float inv = (sum > 0.0 && std::isfinite(sum)) ? (float) (1.0 / sum) : 0.0f;
     std::vector<float> p((size_t) n_expert);
     for (int64_t e = 0; e < n_expert; ++e) p[(size_t) e] = (float) (ex[(size_t) e] * inv);
 

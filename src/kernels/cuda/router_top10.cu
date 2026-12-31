@@ -64,6 +64,19 @@ namespace {
 
 constexpr int RT_MAX_THREADS = 512;
 
+/// A NON-FINITE LOGIT IS -INFINITY, NOT ITSELF.
+///
+/// WHY.  The softmax's max is the largest logit, and `exp(l[e] - mx)` is NaN for a NaN `l[e]` - and the NaN
+/// spreads to the WHOLE ROW: the sum is NaN, the reciprocal is NaN, and every one of the k weights comes out
+/// NaN.  Then the selection finds no expert with a probability above -infinity, so it writes NO id and NO
+/// weight at all, and the caller's buffer keeps whatever the PREVIOUS layer left in it: the wrong experts,
+/// with the wrong weights.  One bad logit in one layer, and every layer after it routes garbage.
+///
+/// Treating it as -infinity says what it means - "this expert does not win" - and leaves the rest of the row
+/// intact.  For a FINITE logit this is the identity, so the arithmetic of a healthy row is bit-identical to
+/// what it was.
+__device__ __forceinline__ float router_logit(float v) { return isfinite(v) ? v : -INFINITY; }
+
 /// One BLOCK per token, so the reductions have somewhere to happen.  `n_tokens` is 1 in decode; the grid keeps
 /// the batch case working without a second code path.
 __global__ void router_top10_kernel(const float* __restrict__ logits, int n_tokens, int n_expert, int k,
@@ -87,7 +100,7 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     // ---- softmax over ALL experts, for stability: the max.  A tree of `fmaxf` is EXACT and order-independent,
     // so this is bit-identical to the serial scan.
     float mx = -INFINITY;
-    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, l[e]);
+    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, router_logit(l[e]));
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
     if ((tid & 31) == 0) s_red[tid >> 5] = mx;
     __syncthreads();
@@ -99,10 +112,13 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
     }
     __syncthreads();
     mx = s_red[0];
+    // SIN UN LOGIT FINITO NO HAY DISTRIBUCION: el max sale -infinito y `exp(-inf - (-inf))` es NaN, lo que
+    // deja la fila entera en NaN.  Un max a cero deja los exponenciales en cero y la fila en pesos cero (abajo).
+    if (!isfinite(mx)) mx = 0.0f;
 
     // ---- THE 512 EXPONENTIALS, ONCE EACH AND IN PARALLEL.  `exp` in double is software-emulated on this die
     // and was 5,632 serial calls before; it is 512 parallel ones now.
-    for (int e = tid; e < n_expert; e += nt) s_ex[e] = exp((double) l[e] - (double) mx);
+    for (int e = tid; e < n_expert; e += nt) s_ex[e] = exp((double) router_logit(l[e]) - (double) mx);
     __syncthreads();
 
     // ---- the sum, ascending, on one thread: see the note above on why this is NOT parallelised.
@@ -112,7 +128,10 @@ __global__ void router_top10_kernel(const float* __restrict__ logits, int n_toke
         s_sum = sum;
     }
     __syncthreads();
-    const float inv = (float) (1.0 / s_sum);
+    // UNA SUMA CERO (una fila sin ningun logit finito) NO ES UN RECIPROCO: 1/0 es infinito, y `0 * inf` es
+    // NaN, que es lo que poisonaba los pesos.  Con un inverso de cero los pesos salen cero: la fila no
+    // contribute, y los ids y los pesos se ESCRIBEN (abajo, la seleccion siempre escribe).
+    const float inv = (s_sum > 0.0 && isfinite(s_sum)) ? (float) (1.0 / s_sum) : 0.0f;
 
     // ---- the selection, by rank.  `p[e] = (float)(s_ex[e] * inv)` reproduces the old expression exactly:
     // `(float)(exp((double) l[e] - (double) mx) * inv)` with `inv` a FLOAT.
@@ -209,11 +228,14 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
 #pragma unroll
     for (int j = 0; j < RW_PER; ++j) {
         const int e = lane + 64 * j;
-        lv[j] = e < n_expert ? l[e] : -INFINITY;
+        lv[j] = e < n_expert ? router_logit(l[e]) : -INFINITY;
         mx = fmaxf(mx, lv[j]);
     }
 #pragma unroll
     for (int off = 32; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_xor(mx, off, 64));
+    // SIN UN LOGIT FINITO NO HAY DISTRIBUCION (el comentario del kernel generico): un max a cero deja los
+    // exponenciales en cero, y un inverso de cero deja los pesos en cero.
+    if (!isfinite(mx)) mx = 0.0f;
 #pragma unroll
     for (int j = 0; j < RW_PER; ++j) {
         const int e = lane + 64 * j;
@@ -226,7 +248,7 @@ __global__ void __launch_bounds__(64) router_top10_wave_kernel(const float* __re
         s_sum = sum;
     }
     __syncthreads();
-    const float inv = (float) (1.0 / s_sum);
+    const float inv = (s_sum > 0.0 && isfinite(s_sum)) ? (float) (1.0 / s_sum) : 0.0f;
     float p[RW_PER];
 #pragma unroll
     for (int j = 0; j < RW_PER; ++j) {
@@ -295,7 +317,7 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     const float* l = logits + (size_t) t * n_expert;
     // the max: as router_top10_kernel (exact, order-independent)
     float mx = -INFINITY;
-    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, l[e]);
+    for (int e = tid; e < n_expert; e += nt) mx = fmaxf(mx, router_logit(l[e]));
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
     if (lane == 0) s_red[warp] = mx;
     __syncthreads();
@@ -306,10 +328,13 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
     }
     __syncthreads();
     mx = s_red[0];
+    // SIN UN LOGIT FINITO NO HAY DISTRIBUCION (el comentario del kernel generico): un max a cero deja los
+    // exponenciales en cero, y un inverso de cero deja los pesos en cero.
+    if (!isfinite(mx)) mx = 0.0f;
     // the exponentials (the same expression), and a tree sum of them for the bracket
     double part = 0.0;
     for (int e = tid; e < n_expert; e += nt) {
-        const double x = exp((double) l[e] - (double) mx);
+        const double x = exp((double) router_logit(l[e]) - (double) mx);
         s_ex[e] = x;
         part += x;
     }
@@ -327,7 +352,8 @@ __global__ void router_top10_fast_kernel(const float* __restrict__ logits, int n
         if (tid == 0) {
             double sum = 0.0;
             for (int e = 0; e < n_expert; ++e) sum += s_ex[e];
-            s_inv = (float) (1.0 / sum);
+            // UNA SUMA CERO NO ES UN RECIPROCO (el comentario del kernel generico).
+            s_inv = (sum > 0.0 && isfinite(sum)) ? (float) (1.0 / sum) : 0.0f;
         }
         __syncthreads();
         inv = s_inv;

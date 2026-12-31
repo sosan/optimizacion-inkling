@@ -44,6 +44,7 @@ ENGINE_CU = [
     "src/ik2/ik2_qwen4_moe.cu",
     "src/ik2/ik2_qwen4_experts.cu",
     "src/ik2/ik2_qwen4_layer.cu",
+    "src/kernels/cuda/router_top10.cu",
     "src/ik2/ik2_qwen4_batch.cu",
     "src/ik2/ik2_qwen4_mtp.cu",
     "src/ik2/ik2_qwen4_prefill.cu",
@@ -77,6 +78,10 @@ CUDA_RUNTIME_STUB = r"""
 #define __restrict__
 #define __constant__
 #define __launch_bounds__(...)
+// CUDA's math_functions.h declares `isfinite` at global scope for device code (the ::isfinite overloads).
+// The stub has only <cmath>'s std::isfinite, so a device kernel that uses the CUDA spelling - the one the
+// engine's own kernels use - would not compile here.
+using std::isfinite;
 typedef int cudaError_t;
 typedef void* cudaStream_t;
 typedef struct cublasContext* cublasHandle_t;

@@ -6351,13 +6351,28 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
     // el token de esta posicion: el greedy, o el muestreo sobre los sesenta mayores logits
     auto pick_token = [&](const float* logits_dev) -> int {
         if (!sampling) {
+            // EL GREEDY TAMBIEN GUARDA LOS LOGITS.  `logits[v] > logits[best]` es FALSO con NaN en los dos
+            // lados, asi que un argmax sobre logits no finitos devuelve SIEMPRE el token 0 - y el texto que
+            // sale es basura que parece texto.  El bucle ya pasa por cada logit, asi que la cuenta de los no
+            // finitos no cuesta una pasada extra.
             int best = 0;
-            for (size_t v = 1; v < logits.size(); ++v)
-                if (logits[v] > logits[best]) best = (int) v;
+            int64_t bad = 0;
+            for (size_t v = 0; v < logits.size(); ++v) {
+                if (!std::isfinite(logits[v])) ++bad;
+                if (v > 0 && logits[v] > logits[best]) best = (int) v;
+            }
+            if (bad > 0)
+                die("maya-ik2: " + std::to_string(bad) + " de " + std::to_string(logits.size()) +
+                    " logits no finitos (NaN o Inf): la pila de capas ha producido numeros no validos.  Con "
+                    "IK2_PROBE_FINITE=1 el log dice en que capa y etapa empieza.");
             return best;
         }
         std::vector<ik2::qwen4::Cand> cs = top_cands(logits_dev);
-        return ik2::qwen4::sample_token(cs, samp, rng);
+        const int tok = ik2::qwen4::sample_token(cs, samp, rng);
+        if (tok < 0)
+            die("maya-ik2: los logits tienen valores no finitos (NaN o Inf): la pila de capas ha producido "
+                "numeros no validos.  Con IK2_PROBE_FINITE=1 el log dice en que capa y etapa empieza.");
+        return tok;
     };
 
     // EL TEXTO Y LOS TOKENS DE PARADA.
@@ -6557,9 +6572,22 @@ static void ik2_qwen4_run(const Shards& S, const std::vector<int>& prompt, int g
                         cudaMemcpy(row.data(), ik2::qwen4::qwen4_batch_logits(M, n), (size_t) g.n_vocab * 4,
                                    cudaMemcpyDeviceToHost);
                         best = 0;
-                        for (size_t v = 1; v < row.size(); ++v)
-                            if (row[v] > row[best]) best = (int) v;
+                        // EL GREEDY DE LA FILA TAMBIEN GUARDA: `row[v] > row[best]` es falso con NaN en los
+                        // dos lados, asi que sin la cuenta el argmax devolveria el token 0 siempre.
+                        int64_t bad_row = 0;
+                        for (size_t v = 0; v < row.size(); ++v) {
+                            if (!std::isfinite(row[v])) ++bad_row;
+                            if (v > 0 && row[v] > row[best]) best = (int) v;
+                        }
+                        if (bad_row > 0) best = -1;
                     }
+                    // UN TOKEN NEGATIVO ES "NO HAY TOKEN": los logits de esta fila traian NaN o Inf (el mismo
+                    // fallo que el camino de un token).  Sin este guardia, `best` valia 0 - el token 0 que el
+                    // argmax sobre NaN deja siempre - y la generacion continuaba con basura.
+                    if (best < 0)
+                        die("maya-ik2: los logits de la fila del lote tienen valores no finitos (NaN o Inf): la "
+                            "pila de capas ha producido numeros no validos.  Con IK2_PROBE_FINITE=1 el log dice "
+                            "en que capa y etapa empieza.");
                     // los taps de lo que se quedó entran al anillo del drafter: la próxima ronda tiene
                     // que saber los tokens que de verdad se quedaron
                     const float* acc_taps = M.taps + (size_t) (pos % M.taps_cap) * (size_t) M.n_taps *

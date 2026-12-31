@@ -1,10 +1,15 @@
 // src/ik2/ik2_qwen4_layer.cu - the complete qwen4exp layer's device half.
 #include "ik2_qwen4_layer.cuh"
 
+#include "ik2_qwen4_finite.hpp"
+#include "ik2_qwen4_probe.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <cmath>
+#include <vector>
 
 #include "ik2_kernels.cuh"
 #include "strata/kernels/cvec.hpp"
@@ -40,10 +45,10 @@ bool sync_each() {
         const char* v = std::getenv("IK2_SYNC_EACH");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
+
     return on;
 }
 
-/// Checks the launches since the last stage and, when `sync_each()`, waits for them.
 void stage_ok(int64_t layer, const char* what, void* stream) {
     // se registra SIEMPRE (un store de un puntero): si un error aparece mas tarde, en el sync de otra
     // etapa, el mensaje dira de donde viene en vez de senalar al que sincronizo primero.
@@ -68,6 +73,7 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
                 float eps, void* stream) {
     const int64_t ne = g.n_embd;
     const int threads = 256;
+    probe_finite(s.layer_index, "layer entry h_in", h_in, ne, stream);
     const int64_t blocks = (ne + threads - 1) / threads;
 
     // ---- the attention half's input: the residual, normalised
@@ -101,11 +107,13 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
     // ---- the first residual
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(h_in, s.attn_out, s.h_mid, ne);
     stage_ok(s.layer_index, "residuo (atencion)", stream);
+    probe_finite(s.layer_index, "residuo (atencion) out h_mid", s.h_mid, ne, stream);
 
     // ---- the MoE half's input: the stream, normalised
     cudaMemcpyAsync(s.f_norm, s.h_mid, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     strata::kernels::rms_norm_weighted(s.f_norm, w.ffn_norm, 1, ne, eps, stream);
     strata::kernels::f32_to_f16_bulk(s.f_norm, s.f_norm16, ne, stream);
+    probe_finite(s.layer_index, "moe (entrada) f_norm", s.f_norm, ne, stream);
 
     // ---- the MoE: the routing, the shared expert and the routed ones
     strata::kernels::set_last_stage((int) s.layer_index, "moe (enrutador)");
@@ -125,9 +133,12 @@ void layer_step(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, b
     experts_run(blas, g, w.experts, s.moe.host_ids.data(), s.moe.weights, g.n_expert_used, s.f_norm, s.f_norm16,
                 s.experts, s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
+    probe_finite(s.layer_index, "moe experts.acc (no-hc)", s.experts.acc, ne, stream);
+    probe_finite(s.layer_index, "moe moe_out (no-hc)", s.moe_out, ne, stream);
 
     // ---- the second residual
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.h_mid, s.moe_out, h_out, ne);
+    probe_finite(s.layer_index, "salida h_out (no-hc)", h_out, ne, stream);
 }
 
 void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w, bool is_qsa, GdnState* gdn_st,
@@ -166,6 +177,7 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
     gr_read(R, w.hc_attn_norm, w.hc_attn_down, w.hc_attn_up, w.hc_attn_inject, (float) eps, gs, s.gr, s.h_norm,
             s.inject, stream);
     stage_ok(s.layer_index, "gr_read (atencion)", stream);
+    probe_finite(s.layer_index, "gr_read (atencion) h_norm", s.h_norm, ne, stream);
     strata::kernels::f32_to_f16_bulk(s.h_norm, s.h_norm16, ne, stream);
 
     if (is_qsa) {
@@ -184,15 +196,18 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
         cudaMemcpyAsync(s.attn_out, s.proj, (size_t) ne * 4, cudaMemcpyDeviceToDevice, (cudaStream_t) stream);
     }
     stage_ok(s.layer_index, is_qsa ? "qsa_layer_step" : "gdn_layer_step", stream);
+    probe_finite(s.layer_index, "gdn/qsa step out attn_out", s.attn_out, ne, stream);
 
     // ---- el write-back de la atención: R[c] += attn_out * 2*sigmoid(inject[c]/hc), in place
     gr_write(R, s.attn_out, s.inject, gs, R, stream);
     stage_ok(s.layer_index, "gr_write (atencion)", stream);
+    probe_finite(s.layer_index, "gr_write (atencion) R", R, (int64_t) g.hc * ne, stream);
 
     // ---- la mitad MoE: el segundo gr_read sobreescribe mixed e inject con los del conector ffn
     gr_read(R, w.hc_ffn_norm, w.hc_ffn_down, w.hc_ffn_up, w.hc_ffn_inject, (float) eps, gs, s.gr, s.h_norm,
             s.inject, stream);
     stage_ok(s.layer_index, "gr_read (ffn)", stream);
+    probe_finite(s.layer_index, "gr_read (ffn) h_norm", s.h_norm, ne, stream);
     strata::kernels::f32_to_f16_bulk(s.h_norm, s.h_norm16, ne, stream);
 
     // ---- el MoE: enrutador, experto compartido y los ruteados (lo que NO cambia: lee h_norm como siempre)
@@ -212,10 +227,13 @@ void layer_step_hc(cublasHandle_t blas, const Geometry& g, const LayerWeights& w
                 s.experts, s.pool, s.layer_index, stream);
     add_kernel<<<(unsigned) blocks, threads, 0, (cudaStream_t) stream>>>(s.moe_out, s.experts.acc, s.moe_out, ne);
     stage_ok(s.layer_index, "moe (ruta + compartido + ruteados)", stream);
+    probe_finite(s.layer_index, "moe experts.acc", s.experts.acc, ne, stream);
+    probe_finite(s.layer_index, "moe (ruta + compartido + ruteados) moe_out", s.moe_out, ne, stream);
 
     // ---- el write-back del MoE
     gr_write(R, s.moe_out, s.inject, gs, R, stream);
     stage_ok(s.layer_index, "gr_write (ffn)", stream);
+    probe_finite(s.layer_index, "gr_write (ffn) R", R, (int64_t) g.hc * ne, stream);
 
     // ---- el vector de control: DESPUES del write del FFN (la referencia: build_cvec, justo detras del
     // segundo build_hc_combine).  Sin vector cargado, `covers` es falso y no se toca la pila.

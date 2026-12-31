@@ -45,13 +45,30 @@ struct SampleCfg {
     int top_k = 0;
 };
 
+/// True when every candidate carries a finite logit.
+///
+/// A NON-FINITE LOGIT SILENTLY WINS THE GREEDY ARGMAX: `a.logit > b.logit` is false for NaN on BOTH sides,
+/// so `std::sort` leaves the list in an arbitrary order and `cands[0].token` is a token nobody asked for
+/// (the observed "sampled token always 0" when the layer stack produced all-NaN logits).  The caller uses
+/// this to fail loudly; `sample_token` itself returns -1 on such a list instead of a bogus token.
+inline bool cands_finite(const std::vector<Cand>& cands) {
+    for (const Cand& c : cands)
+        if (!std::isfinite(c.logit)) return false;
+    return true;
+}
+
 /// The token the sample produces.
 ///
 /// `cands` is sorted IN PLACE (it is the caller's vector, and the sort is what the sampling needs).
 /// `rng` is only touched when the temperature is positive: a greedy run draws no random numbers at all,
 /// so two greedy runs are identical without a seed.
+///
+/// It returns -1 when there is no token to give: an empty list, or one with a non-finite logit.
 inline int sample_token(std::vector<Cand>& cands, const SampleCfg& sc, std::mt19937_64& rng) {
     if (cands.empty()) return -1;
+    // A non-finite logit is a corrupt distribution, not a choice: return the "no token" sentinel so the
+    // caller reports it instead of emitting the token the broken sort happened to leave in front.
+    if (!cands_finite(cands)) return -1;
 
     // THE ORDER: the larger logit first; among equals, the lower token first.  The second clause is what
     // makes the greedy path deterministic when two tokens share the top logit.
@@ -117,6 +134,9 @@ inline int sample_token(std::vector<Cand>& cands, const SampleCfg& sc, std::mt19
 /// `logits` is the candidate list (unsorted is fine); `token` is the one to score.
 inline double token_probability(const std::vector<Cand>& cands, const SampleCfg& sc, int token) {
     if (cands.empty() || !(sc.temp > 0.0)) return 0.0;
+    // A non-finite logit makes the whole distribution NaN, and the verifier would compare NaN with NaN and
+    // believe it: the probability of a token whose distribution is corrupt is zero.
+    if (!cands_finite(cands)) return 0.0;
     std::vector<Cand> sorted = cands;
     std::sort(sorted.begin(), sorted.end(), [](const Cand& a, const Cand& b) {
         return a.logit > b.logit || (a.logit == b.logit && a.token < b.token);

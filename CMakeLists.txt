@@ -360,6 +360,15 @@ add_executable(ik2_qwen4_sample_test tests/ik2_qwen4_sample_test.cpp)
 target_include_directories(ik2_qwen4_sample_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_sample_test COMMAND ik2_qwen4_sample_test)
 
+# The FINITENESS guard: the NaN hunt's arithmetic, without a GPU.  That the scan counts the non-finites, that
+# the sampler REFUSES a non-finite logit instead of silently returning the token 0 (the symptom that started
+# the hunt), that the router survives a non-finite logit (one bad logit used to poison the whole row's
+# weights), that the GDN's gates stay finite at the extremes, and - by inspecting the source - that every
+# stage of the layer that writes an activation has a probe on it.
+add_executable(ik2_qwen4_finite_test tests/ik2_qwen4_finite_test.cpp)
+target_include_directories(ik2_qwen4_finite_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
+add_test(NAME ik2_qwen4_finite_test COMMAND ik2_qwen4_finite_test)
+
 add_executable(ik2_qwen4_mtp_test tests/ik2_qwen4_mtp_test.cpp)
 target_include_directories(ik2_qwen4_mtp_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/ik2")
 add_test(NAME ik2_qwen4_mtp_test COMMAND ik2_qwen4_mtp_test)

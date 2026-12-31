@@ -152,9 +152,23 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
     }
     auto pick_token = [&](double temp, double top_p, int top_k) -> int {
         if (temp <= 0.0 || !samp_scratch || !samp_out) {
+            // EL GREEDY TAMBIEN GUARDA LOS LOGITS: `logits[v] > logits[best]` es falso con NaN en los dos
+            // lados, asi que un argmax sobre logits no finitos devuelve SIEMPRE el token 0 - texto basura
+            // que parece texto.  El bucle ya pasa por cada logit: la cuenta no cuesta una pasada extra.
             int best = 0;
-            for (size_t v = 1; v < logits.size(); ++v)
-                if (logits[v] > logits[best]) best = (int) v;
+            int64_t bad = 0;
+            for (size_t v = 0; v < logits.size(); ++v) {
+                if (!std::isfinite(logits[v])) ++bad;
+                if (v > 0 && logits[v] > logits[best]) best = (int) v;
+            }
+            if (bad > 0) {
+                std::fprintf(stderr,
+                             "maya-ik2: %lld de %zu logits no finitos (NaN o Inf): la pila de capas ha "
+                             "producido numeros no validos.  Con IK2_PROBE_FINITE=1 el log dice en que capa y "
+                             "etapa empieza.\n",
+                             (long long) bad, logits.size());
+                return -1;
+            }
             return best;
         }
         qwen4_topk_candidates(m.logits, (int64_t) g.n_vocab, kSampK, kSampCap, samp_scratch, samp_out, nullptr);
@@ -167,7 +181,13 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
         cfg.temp = temp;
         cfg.top_p = top_p;
         cfg.top_k = top_k;
-        return sample_token(cs, cfg, rng);
+        const int tok = sample_token(cs, cfg, rng);
+        if (tok < 0)
+            std::fprintf(stderr,
+                         "maya-ik2: los logits tienen valores no finitos (NaN o Inf): la pila de capas ha "
+                         "producido numeros no validos.  Con IK2_PROBE_FINITE=1 el log dice en que capa y "
+                         "etapa empieza.\n");
+        return tok;
     };
 
     // EL HILO DE LECTURA: quien lee stdin no puede ser este bucle, que se queda con el prefill y la
@@ -248,6 +268,18 @@ void qwen4_serve(Qwen4Model& m, const Geometry& g, const ServeOptions& opt) {
             const int tok = pick_token(req.p.temperature > 0.0 ? req.p.temperature : opt.temperature,
                                        req.p.top_p > 0.0 ? req.p.top_p : opt.top_p,
                                        req.p.top_k > 0 ? req.p.top_k : opt.top_k);
+            // UN TOKEN NEGATIVO ES "NO HAY TOKEN": los logits traian NaN o Inf.  Decodificarlo seria
+            // codificar un id que no existe, asi que la generacion se corta aqui con el motivo.
+            //
+            // EL MOTIVO ES "cancel", NO "error": el servidor lee un DONE con "cancel" y sin que nadie haya
+            // pedido un corte como el motor parandose POR SU CUENTA (una llamada fallida, un numero no
+            // finito) y lo reporta como su error (EngineFault).  Un motivo que el servidor no conoce
+            // ("error") pasaria al mapeo de finish_reason, que es una busqueda DIRETA: un motivo
+            // desconocido ahi es una excepcion, no un error bonito.
+            if (tok < 0) {
+                reason = "cancel";
+                break;
+            }
             bool stop_token = false;
             for (int32_t id : m.stop_ids)
                 if (id == tok) stop_token = true;
