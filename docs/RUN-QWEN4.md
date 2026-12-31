@@ -49,8 +49,9 @@ que buscar "el último", basta con fijar el `BASE`.
 ```bash
 mkdir -p ~/ik2 && cd ~/ik2
 # Tag fijo: reproducible.  bccc6c7d9 trae --check, --no-mtp, el diagnostico por etapa (IK2_GR_DUMP,
-# IK2_SYNC_EACH), el volcado de la capa 0 del lote SIEMPRE (sin variable), la copia de los pesos a
-# device corregida (HostToDevice) y el camino --serve con el protocolo de serve/server.py completo.
+# IK2_SYNC_EACH), la BUSQUEDA DEL NaN (IK2_PROBE_FINITE: que etapa produce el primer numero no finito),
+# el volcado de la capa 0 del lote SIEMPRE (sin variable), la copia de los pesos a device corregida
+# (HostToDevice) y el camino --serve con el protocolo de serve/server.py completo.
 BASE=https://github.com/sosan/optimizacion-inkling/releases/download/v0.9.2-qwen4-port-bccc6c7d9
 
 wget -O inkling-custom-engine   $BASE/inkling-custom-engine-v0.9.2-qwen4-port-bccc6c7d9-linux
